@@ -82,7 +82,16 @@ const mockApiHead = vi.fn();
 vi.mock('$lib/api/client', () => ({
 	api: {
 		get: (...args: unknown[]) => mockApiGet(...args),
-		head: (...args: unknown[]) => mockApiHead(...args)
+		head: (...args: unknown[]) => mockApiHead(...args),
+		// Every library track is unmeasured.
+		v3: {
+			GET: async () => ({
+				track_gain_db: null,
+				track_peak: null,
+				album_gain_db: null,
+				album_peak: null
+			})
+		}
 	}
 }));
 
@@ -452,6 +461,8 @@ describe('playerStore queue methods', () => {
 				playerStore.queue.findIndex((item) => item.trackSourceId === 'vid-3')
 			);
 			await vi.waitFor(() => expect(playerStore.currentQueueItem?.trackSourceId).toBe('vid-3'));
+			// Loaded once its loudness is read, so its end is heard.
+			await vi.waitFor(() => expect(playerStore.nowPlaying?.trackName).toBe('Track 4'));
 			expect(playerStore.hasNext).toBe(false);
 
 			const queued = playerStore.queue.length;
@@ -827,6 +838,30 @@ describe('track failure reporting', () => {
 		expect(playerStore.currentIndex).toBe(0);
 		expect(reloaded.seekTo).toHaveBeenCalledWith(95);
 		expect(playerStore.progress).toBe(95);
+	});
+
+	it('reloads a paused track that failed without playing it', async () => {
+		playerStore.playQueue(singleSourceItems(2));
+		await vi.advanceTimersByTimeAsync(0);
+		capturedStateCallbacks.forEach((cb) => cb('playing'));
+		capturedProgressCallbacks.forEach((cb) => cb(95, 600));
+		playerStore.pause();
+		capturedStateCallbacks.forEach((cb) => cb('paused'));
+
+		capturedStateCallbacks.forEach((cb) => cb('error'));
+		fireCurrentTrackError();
+		await vi.advanceTimersByTimeAsync(0);
+
+		const reloaded = vi.mocked(createPlaybackSource).mock.results.at(-1)?.value;
+		expect(vi.mocked(createPlaybackSource)).toHaveBeenCalledTimes(2);
+		expect(reloaded.load).toHaveBeenCalled();
+		expect(reloaded.seekTo).toHaveBeenCalledWith(95);
+		expect(reloaded.play).not.toHaveBeenCalled();
+		expect(playerStore.playbackState).toBe('paused');
+
+		// Play resumes it.
+		playerStore.play();
+		expect(reloaded.play).toHaveBeenCalledTimes(1);
 	});
 
 	function playFor(seconds: number): void {

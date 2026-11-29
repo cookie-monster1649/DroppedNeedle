@@ -23,10 +23,11 @@ use droppedneedle_kernel::runtime_config::secret_sections::{
     YouTubeConnection,
 };
 use droppedneedle_kernel::runtime_config::sections::{
-    AppConnect, ConnectApps, EditionPreferences, FilesystemWatcher, GetIt, ImportFolder,
-    ListenBrainzSettings, LyricsSettings, PlainSection, PublicAddress, SecuritySettings,
-    UserPreferences, WantedWatcher,
+    AppConnect, Backups, ConnectApps, DeemixConnection, EditionPreferences, FilesystemWatcher,
+    GetIt, ImportFolder, ListenBrainzSettings, LyricsSettings, PlainSection, PublicAddress,
+    SecuritySettings, SoundAnalysisSettings, UserPreferences, WantedWatcher,
 };
+use droppedneedle_kernel::runtime_config::settings_error::SettingsError;
 use droppedneedle_kernel::runtime_config::{Masked, SecretSection, Section};
 // Fork: live playlist folders.
 use droppedneedle_kernel::runtime_config::sections::PlaylistFolders;
@@ -49,6 +50,47 @@ async fn save_plain<S: PlainSection + Send + 'static>(
         .await
         .map(Json)
         .map_err(ApiError::from)
+}
+
+/// Save the backups section. A second folder that changed is checked
+/// first and marked as the app's ([`SecondFolderSite::accept`]); a refusal
+/// names the field and nothing is saved. An unchanged one is checked where
+/// it is used, so a folder that is away for a while never stops a save.
+///
+/// [`SecondFolderSite::accept`]: crate::admin::backups::SecondFolderSite::accept
+async fn save_backups(settings: &SettingsSetup, body: Backups) -> JsonResult<Backups> {
+    body.validate()
+        .map_err(|error| ApiError::from(SettingsError::from_config(error)))?;
+    let configured = body.second_folder.trim().to_owned();
+    // A stored section that does not read counts as a change, so saving it
+    // again is how it heals.
+    let unchanged = settings
+        .service()
+        .get::<Backups>()
+        .is_ok_and(|stored| stored.second_folder.trim() == configured);
+    if !configured.is_empty() && !unchanged {
+        let site = settings.second_folder().clone();
+        let accepted = tokio::task::spawn_blocking(move || site.accept(&configured))
+            .await
+            .map_err(|error| {
+                ApiError::internal(format_args!("second folder check failed: {error}"))
+            })?;
+        match accepted {
+            Ok(free) => {
+                tracing::info!(
+                    free_mb = free / (1024 * 1024),
+                    "second backups folder accepted"
+                );
+            }
+            Err(refusal) => {
+                return Err(ApiError::from(SettingsError::InvalidField {
+                    field: "second_folder".to_owned(),
+                    reason: refusal.reason(),
+                }));
+            }
+        }
+    }
+    save_plain(settings, body).await
 }
 
 /// Read a secret section with its secrets masked.
@@ -137,10 +179,13 @@ macro_rules! section_routes {
     (@caller admin) => { Admin };
     (@caller user) => { User };
     (@wire plain $ty:ident) => { $ty };
+    (@wire checked $ty:ident) => { $ty };
     (@wire secret $ty:ident) => { Masked<$ty> };
     (@read plain $settings:ident) => { read_plain(&$settings) };
+    (@read checked $settings:ident) => { read_plain(&$settings) };
     (@read secret $settings:ident) => { read_secret(&$settings) };
     (@save plain $settings:ident $body:ident) => { save_plain(&$settings, $body).await };
+    (@save checked $settings:ident $body:ident) => { save_backups(&$settings, $body).await };
     (@save secret $settings:ident $body:ident) => { save_secret(&$settings, $body).await };
 }
 
@@ -162,6 +207,19 @@ section_routes! {
             => "Import folder";
         put put_import_folder: "Save the import folder. Music copied there is imported, then\nremoved from it."
             => "Saved import folder";
+    }
+    plain SoundAnalysisSettings at "/api/v3/settings/library/sound-analysis", read admin, write admin {
+        get get_sound_analysis: "Read the sound analysis switch and pause."
+            => "Sound analysis switch and pause";
+        put put_sound_analysis: "Turn sound analysis on or off, or pause it. It reads only the\nlibrary's own files, in the background, and never writes them."
+            => "Saved switch and pause";
+    }
+    checked Backups at "/api/v3/settings/backups", read admin, write admin {
+        get get_backup_settings: "Read the nightly backups switch and the second backups folder."
+            => "Backup settings";
+        put put_backup_settings: "Save the nightly backups switch and the second backups folder. A new\nfolder must be empty, writable and on another disk, and is marked as the\napp's."
+            => "Saved settings",
+            (status = 400, description = "The second folder is not there, not empty, not writable, on the backups' disk, or inside a folder it must stay clear of");
     }
     plain ListenBrainzSettings at "/api/v3/settings/listenbrainz", read admin, write admin {
         get get_listenbrainz: "Read the ListenBrainz reads switch."
@@ -227,6 +285,12 @@ section_routes! {
             => "Wanted watcher toggles";
         put put_wanted: "Save the wanted watcher toggles."
             => "Saved toggles";
+    }
+    plain DeemixConnection at "/api/v3/settings/download-clients/deemix", read admin, write admin {
+        get get_deemix: "Read the Deemix connection."
+            => "Deemix connection";
+        put put_deemix: "Save the Deemix connection."
+            => "Saved connection";
     }
     secret AdvancedSettings at "/api/v3/settings/advanced", read admin, write admin {
         get get_advanced: "Read the advanced tunables (AudioDB key masked unless unset)."

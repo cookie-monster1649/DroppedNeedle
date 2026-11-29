@@ -219,14 +219,59 @@ pub async fn worker_over(
     plugins: Option<Arc<PluginHost>>,
     events: droppedneedle_kernel::events::EventHub,
 ) -> (Arc<DownloadWorker>, Arc<Targets>) {
+    let catalog = super::bundles::closed_catalog(db.db()).await;
+    worker_on(
+        db,
+        journal,
+        settings,
+        slskd_downloads,
+        lookup,
+        catalog,
+        plugins,
+        events,
+    )
+    .await
+}
+
+/// [`worker_over`] with album pages and editions read from `catalog`, and
+/// no plugins.
+pub async fn worker_over_catalog(
+    db: &AcquireDb,
+    journal: Arc<Journal>,
+    settings: &ConfigStore,
+    slskd_downloads: PathBuf,
+    lookup: Arc<dyn AlbumLookup>,
+    catalog: droppedneedle_catalog::metadata::Catalog,
+    events: droppedneedle_kernel::events::EventHub,
+) -> (Arc<DownloadWorker>, Arc<Targets>) {
+    worker_on(
+        db,
+        journal,
+        settings,
+        slskd_downloads,
+        lookup,
+        catalog,
+        None,
+        events,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn worker_on(
+    db: &AcquireDb,
+    journal: Arc<Journal>,
+    settings: &ConfigStore,
+    slskd_downloads: PathBuf,
+    lookup: Arc<dyn AlbumLookup>,
+    catalog: droppedneedle_catalog::metadata::Catalog,
+    plugins: Option<Arc<PluginHost>>,
+    events: droppedneedle_kernel::events::EventHub,
+) -> (Arc<DownloadWorker>, Arc<Targets>) {
     let dir = db.path().parent().expect("scratch dir").to_path_buf();
     let platform = super::TestPlatform::on(db.db(), &dir).build().await;
     let (library, _) = super::library::library_at(&platform);
-    let targets = Arc::new(Targets::new(
-        journal.clone(),
-        lookup,
-        super::bundles::closed_catalog(db.db()).await,
-    ));
+    let targets = Arc::new(Targets::new(journal.clone(), lookup, catalog));
     let landing = Arc::new(LandingService::new(
         journal.clone(),
         Arc::new(LibraryLanding::new(
@@ -268,6 +313,26 @@ pub fn save_slskd(settings: &ConfigStore, url: &str) {
         .expect("slskd connection saves");
 }
 
+/// Save a SABnzbd connection at `url`, turned on, with its downloads
+/// mount at `mount`.
+pub fn save_sabnzbd(settings: &ConfigStore, url: &str, mount: &Path) {
+    use droppedneedle_kernel::runtime_config::secret_sections::{
+        DownloadClients, SabnzbdConnection,
+    };
+    settings
+        .save_secret_blocking(DownloadClients {
+            sabnzbd: SabnzbdConnection {
+                enabled: true,
+                url: url.to_owned(),
+                api_key: "SABKEY".into(),
+                downloads_mount: mount.display().to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .expect("download clients save");
+}
+
 /// As [`worker_over`], on `platform` with plugins on `plugins`, its own
 /// targets and landing, the cleanup warning shown on `health`, and live
 /// progress sent to `events`.
@@ -284,7 +349,6 @@ pub fn worker_with(
     events: droppedneedle_kernel::events::EventHub,
 ) -> Arc<DownloadWorker> {
     let clients = Arc::new(LiveClients::new(
-        platform.http.shared().clone(),
         platform.http.no_redirect().clone(),
         platform.http.same_host_redirects().clone(),
         droppedneedle_providers::Providers::closed().newznab,
@@ -293,6 +357,12 @@ pub fn worker_with(
         journal.clone(),
         targets.clone(),
         plugins.clone(),
+        droppedneedle_acquire::test_support::deemix_wiring(
+            settings,
+            platform.clock.clone(),
+            &droppedneedle_providers::Providers::closed(),
+        )
+        .expect("deemix wiring"),
     ));
     let worker_settings = Arc::new(WorkerSettings::new(settings, clients));
     Arc::new(DownloadWorker::new(

@@ -11,8 +11,10 @@ use droppedneedle_providers::acoustid::{self, BatchOutcome, Unanswered};
 use droppedneedle_providers::executor::Method;
 use droppedneedle_providers::geocoding::DEFAULT_CITY_COUNT;
 use droppedneedle_providers::lastfm::{ArtistInfo, LastFmCredentials};
-use droppedneedle_providers::listenbrainz::ListenBrainzCredentials;
-use droppedneedle_providers::listenbrainz::models::ListenCountAnswer;
+use droppedneedle_providers::listenbrainz::models::{
+    ListenCountAnswer, ReleaseGroupPopularityAnswer,
+};
+use droppedneedle_providers::listenbrainz::{AskedExport, ExportStatus, ListenBrainzCredentials};
 use droppedneedle_providers::musicbrainz::{self, Criticality, MbSource, SearchTerm};
 use droppedneedle_providers::test_support::{Scripted, ScriptedWire};
 use droppedneedle_providers::youtube::{YouTubeClient, YouTubeSettings, YoutubeError};
@@ -31,11 +33,13 @@ enum Provider {
     DeezerAlbumSearch,
     DeezerAlbumTracks,
     DeezerArtist,
+    DeezerSong,
     WikidataSearch,
     WikidataPictureClaims,
     ItunesAlbum,
     ItunesTrack,
     ItunesAlbumTracks,
+    ItunesSong,
     WikidataEntity,
     WikidataClaims,
     WikipediaExtract,
@@ -67,6 +71,7 @@ enum Provider {
     ListenBrainz(ListenBrainzRead),
     YouTubeSearch,
     YouTubeVideos,
+    YouTubeOEmbed,
 }
 
 /// The Last.fm read a row's answer goes through.
@@ -91,11 +96,16 @@ enum ListenBrainzRead {
     Popularity,
     TopReleaseGroups,
     TopRecordings,
-    Similar,
+    ScoredSimilar,
+    ArtistPopularity,
     SitewideArtists,
     SitewideReleaseGroups,
     ListenCount,
     Listens,
+    ListensAfter,
+    ExportCreate,
+    ExportStatus,
+    ExportList,
     Feedback,
     FreshReleases,
     SimilarUsers,
@@ -133,6 +143,10 @@ const MB_MERGED_ARTIST_MBID: &str = "ffbcb0c1-37ad-4df8-a78d-e31bd590d7ea";
 const MB_RECORDING_MBID: &str = "33ea7e59-3691-4414-92d3-6bce48d5d9cc";
 const MB_OK_COMPUTER_GROUP_MBID: &str = "b1392450-e666-3926-a536-22c65f834433";
 const MB_RADIOHEAD_MBID: &str = "a74b1b7f-71a5-4011-9441-d0b5e4122711";
+/// The sitewide fresh releases: seven of 90 days' rows, as answered.
+const FRESH_RELEASES_PATH: &str = "/1/explore/fresh-releases/";
+const FRESH_RELEASES_BODY: &str =
+    include_str!("../fixtures/listenbrainz/fresh_releases_sitewide.json");
 /// The recording the recorded ListenBrainz metadata answer is about.
 const LB_KARMA_POLICE_MBID: &str = "9e2ad5bc-c6f9-40d2-a36f-3122ee2072a3";
 const MB_RELEASE_INCLUDES: &[&str] = &[
@@ -233,6 +247,13 @@ const ROWS: &[Row] = &[
         identity: "/id",
     },
     Row {
+        name: "deezer /track/{id}, track id",
+        provider: Provider::DeezerSong,
+        body: include_str!("../fixtures/deezer/track.json"),
+        kind: PayloadKind::Decode,
+        identity: "/id",
+    },
+    Row {
         name: "wikidata list=search, item id",
         provider: Provider::WikidataSearch,
         body: include_str!("../fixtures/wikidata/search_p434.json"),
@@ -264,6 +285,13 @@ const ROWS: &[Row] = &[
         name: "itunes /search song, album tracks, track id",
         provider: Provider::ItunesAlbumTracks,
         body: include_str!("../fixtures/itunes/search_album_tracks.json"),
+        kind: PayloadKind::Decode,
+        identity: "/results/0/trackId",
+    },
+    Row {
+        name: "itunes /lookup song, track id",
+        provider: Provider::ItunesSong,
+        body: include_str!("../fixtures/itunes/lookup_song.json"),
         kind: PayloadKind::Decode,
         identity: "/results/0/trackId",
     },
@@ -764,11 +792,18 @@ const ROWS: &[Row] = &[
         identity: "/0/total_listen_count",
     },
     Row {
-        name: "listenbrainz /1/lb-radio/artist, count",
-        provider: Provider::ListenBrainz(ListenBrainzRead::Similar),
-        body: include_str!("../fixtures/listenbrainz/lb_radio_artist.json"),
+        name: "listenbrainz labs similar artists, id",
+        provider: Provider::ListenBrainz(ListenBrainzRead::ScoredSimilar),
+        body: include_str!("../fixtures/listenbrainz/labs_similar_artists_radiohead.json"),
         kind: PayloadKind::Decode,
-        identity: "/ada7a83c-e3e1-40f1-93f9-3e73dbc9298a/0/total_listen_count",
+        identity: "/0/artist_mbid",
+    },
+    Row {
+        name: "listenbrainz /1/popularity/artist, id",
+        provider: Provider::ListenBrainz(ListenBrainzRead::ArtistPopularity),
+        body: include_str!("../fixtures/listenbrainz/popularity_artist_post.json"),
+        kind: PayloadKind::Decode,
+        identity: "/0/artist_mbid",
     },
     Row {
         name: "listenbrainz sitewide artists, list",
@@ -841,6 +876,55 @@ const ROWS: &[Row] = &[
         identity: "/payload/listens/0/listened_at",
     },
     Row {
+        name: "listenbrainz /1/user/{user}/listens after min_ts, list",
+        provider: Provider::ListenBrainz(ListenBrainzRead::ListensAfter),
+        body: include_str!("../fixtures/listenbrainz/listens_account.json"),
+        kind: PayloadKind::Decode,
+        identity: "/payload/listens",
+    },
+    Row {
+        name: "listenbrainz POST /1/export/, export_id",
+        provider: Provider::ListenBrainz(ListenBrainzRead::ExportCreate),
+        body: include_str!("../fixtures/listenbrainz/export_waiting.json"),
+        kind: PayloadKind::Decode,
+        identity: "/export_id",
+    },
+    Row {
+        name: "listenbrainz POST /1/export/, status",
+        provider: Provider::ListenBrainz(ListenBrainzRead::ExportCreate),
+        body: include_str!("../fixtures/listenbrainz/export_waiting.json"),
+        kind: PayloadKind::Decode,
+        identity: "/status",
+    },
+    Row {
+        name: "listenbrainz /1/export/{id}, export_id",
+        provider: Provider::ListenBrainz(ListenBrainzRead::ExportStatus),
+        body: include_str!("../fixtures/listenbrainz/export_completed.json"),
+        kind: PayloadKind::Decode,
+        identity: "/export_id",
+    },
+    Row {
+        name: "listenbrainz /1/export/{id}, status",
+        provider: Provider::ListenBrainz(ListenBrainzRead::ExportStatus),
+        body: include_str!("../fixtures/listenbrainz/export_completed.json"),
+        kind: PayloadKind::Decode,
+        identity: "/status",
+    },
+    Row {
+        name: "listenbrainz /1/export/list, export_id",
+        provider: Provider::ListenBrainz(ListenBrainzRead::ExportList),
+        body: include_str!("../fixtures/listenbrainz/export_list.json"),
+        kind: PayloadKind::Decode,
+        identity: "/0/export_id",
+    },
+    Row {
+        name: "listenbrainz /1/export/list, status",
+        provider: Provider::ListenBrainz(ListenBrainzRead::ExportList),
+        body: include_str!("../fixtures/listenbrainz/export_list.json"),
+        kind: PayloadKind::Decode,
+        identity: "/1/status",
+    },
+    Row {
         name: "listenbrainz get-feedback, list",
         provider: Provider::ListenBrainz(ListenBrainzRead::Feedback),
         body: include_str!("../fixtures/listenbrainz/feedback_account.json"),
@@ -848,9 +932,9 @@ const ROWS: &[Row] = &[
         identity: "/feedback",
     },
     Row {
-        name: "listenbrainz /1/user/{user}/fresh_releases, list",
+        name: "listenbrainz /1/explore/fresh-releases/, list",
         provider: Provider::ListenBrainz(ListenBrainzRead::FreshReleases),
-        body: include_str!("../fixtures/listenbrainz/fresh_releases_account.json"),
+        body: FRESH_RELEASES_BODY,
         kind: PayloadKind::Decode,
         identity: "/payload/releases",
     },
@@ -881,6 +965,13 @@ const ROWS: &[Row] = &[
         body: include_str!("../fixtures/youtube/search_found.json"),
         kind: PayloadKind::Decode,
         identity: "/items/0/id/videoId",
+    },
+    Row {
+        name: "youtube /oembed, title",
+        provider: Provider::YouTubeOEmbed,
+        body: include_str!("../fixtures/youtube/oembed_video.json"),
+        kind: PayloadKind::Decode,
+        identity: "/title",
     },
     Row {
         name: "youtube /videos, video id",
@@ -1035,6 +1126,20 @@ async fn read(provider: Provider, body: &str) -> Result<bool, ProviderError> {
                 .itunes_track_preview("Nirvana", "Smells Like Teen Spirit", PRIORITY)
                 .await?;
             Ok(found.is_some())
+        }
+        Provider::DeezerSong => {
+            let track = deezer(&[("/track/13791930", body)])
+                .previews
+                .deezer_track(13_791_930, PRIORITY)
+                .await?;
+            Ok(track.is_some())
+        }
+        Provider::ItunesSong => {
+            let song = itunes(body)
+                .itunes
+                .lookup_song(1_440_783_625, "us", PRIORITY)
+                .await?;
+            Ok(song.is_some())
         }
         Provider::DeezerArtist => {
             let picture = deezer(&[("/artist/415", body)])
@@ -1419,6 +1524,22 @@ async fn read(provider: Provider, body: &str) -> Result<bool, ProviderError> {
             youtube_check(200, body).await?;
             Ok(true)
         }
+        Provider::YouTubeOEmbed => {
+            let wire = Arc::new(ScriptedWire::new());
+            wire.answer("http://fake/oembed", 200, &[], body.as_bytes().to_vec());
+            let providers = Providers::unpaced_at(
+                wire,
+                ProviderEndpoints {
+                    youtube_oembed: "http://fake/oembed".to_owned(),
+                    ..ProviderEndpoints::closed()
+                },
+            );
+            Ok(providers
+                .youtube
+                .oembed("hTWKbfoikeg", PRIORITY)
+                .await?
+                .is_some())
+        }
     }
 }
 
@@ -1442,6 +1563,29 @@ fn listenbrainz_answer(method: Method, path: &str, status: u16, body: &str) -> P
             ..ProviderEndpoints::closed()
         },
     )
+}
+
+/// The providers answering the labs similar-artists read with `status`
+/// and `body`, and the wire, to count what was sent.
+fn labs_answer(status: u16, body: &str) -> (Providers, Arc<ScriptedWire>) {
+    let wire = Arc::new(ScriptedWire::new());
+    wire.on(
+        Method::Get,
+        "http://fake/listenbrainz-labs/similar-artists/json",
+        Scripted::Answer {
+            status,
+            headers: Vec::new(),
+            body: body.as_bytes().to_vec(),
+        },
+    );
+    let providers = Providers::unpaced_at(
+        wire.clone(),
+        ProviderEndpoints {
+            listenbrainz_labs: "http://fake/listenbrainz-labs".to_owned(),
+            ..ProviderEndpoints::closed()
+        },
+    );
+    (providers, wire)
 }
 
 /// A linked person's identity: an artist's top release groups and
@@ -1494,11 +1638,16 @@ async fn listenbrainz(read: ListenBrainzRead, body: &str) -> Result<bool, Provid
                 .await?
                 .is_empty()
         }
-        ListenBrainzRead::Similar => {
-            let path = format!("/1/lb-radio/artist/{MB_RADIOHEAD_MBID}");
-            !answer(Method::Get, path)
+        ListenBrainzRead::ScoredSimilar => !labs_answer(200, body)
+            .0
+            .listenbrainz
+            .scored_similar_artists(MB_RADIOHEAD_MBID, PRIORITY)
+            .await?
+            .is_empty(),
+        ListenBrainzRead::ArtistPopularity => {
+            !answer(Method::Post, "/1/popularity/artist".to_owned())
                 .listenbrainz
-                .similar_artists(MB_RADIOHEAD_MBID, 3, &creds, PRIORITY)
+                .artist_popularity(&[MB_RADIOHEAD_MBID.to_owned()], &creds, PRIORITY)
                 .await?
                 .is_empty()
         }
@@ -1535,6 +1684,43 @@ async fn listenbrainz(read: ListenBrainzRead, body: &str) -> Result<bool, Provid
                 .await?
                 .is_empty()
         }
+        ListenBrainzRead::ListensAfter => {
+            let page = answer(Method::Get, "/1/user/DroppedNeedle/listens".to_owned())
+                .listenbrainz
+                .listens_after("DroppedNeedle", 1_793_600_000, 1000, &creds, PRIORITY)
+                .await?;
+            page.read == 3 && page.listens.len() == 3 && page.newest_at == Some(1_793_640_555)
+        }
+        ListenBrainzRead::ExportCreate => {
+            let asked = answer(Method::Post, "/1/export/".to_owned())
+                .listenbrainz
+                .create_export(None, &creds, PRIORITY)
+                .await?;
+            matches!(asked, AskedExport::Asked(export)
+                if export.id == 123
+                    && export.status == ExportStatus::Waiting
+                    && export.kind.as_deref() == Some("export_all_user_data"))
+        }
+        ListenBrainzRead::ExportStatus => {
+            let export = answer(Method::Get, "/1/export/123".to_owned())
+                .listenbrainz
+                .export(123, &creds, PRIORITY)
+                .await?;
+            // 2026-09-17T12:00:00Z and 2026-10-17T12:04:31Z.
+            export.status == ExportStatus::Completed
+                && export.created_at == Some(1_789_646_400)
+                && export.available_until == Some(1_792_238_671)
+        }
+        ListenBrainzRead::ExportList => {
+            let exports = answer(Method::Get, "/1/export/list".to_owned())
+                .listenbrainz
+                .exports(&creds, PRIORITY)
+                .await?;
+            exports.len() == 2
+                && exports[0].status == ExportStatus::InProgress
+                && exports[0].start_time == Some(1_767_225_600)
+                && exports[1].start_time.is_none()
+        }
         ListenBrainzRead::Feedback => {
             answer(
                 Method::Get,
@@ -1545,17 +1731,12 @@ async fn listenbrainz(read: ListenBrainzRead, body: &str) -> Result<bool, Provid
             .await?
                 > 0
         }
-        // The recorded lists are empty for the new account: decoding them is the check.
-        ListenBrainzRead::FreshReleases => {
-            answer(
-                Method::Get,
-                "/1/user/DroppedNeedle/fresh_releases".to_owned(),
-            )
+        ListenBrainzRead::FreshReleases => !answer(Method::Get, FRESH_RELEASES_PATH.to_owned())
             .listenbrainz
-            .user_fresh_releases("DroppedNeedle", PRIORITY)
-            .await?;
-            true
-        }
+            .sitewide_fresh_releases(90, PRIORITY)
+            .await?
+            .is_empty(),
+        // The recorded lists are empty for the new account: decoding them is the check.
         ListenBrainzRead::SimilarUsers => {
             answer(
                 Method::Get,
@@ -1683,16 +1864,13 @@ fn deezer(answers: &[(&str, &str)]) -> Providers {
     )
 }
 
-/// Serves `body` from the iTunes search address and returns the providers that
-/// read it.
+/// Serves `body` from the iTunes search and lookup addresses and returns the
+/// providers that read it.
 fn itunes(body: &str) -> Providers {
     let wire = Arc::new(ScriptedWire::new());
-    wire.answer(
-        "http://fake/itunes/search",
-        200,
-        &[],
-        body.as_bytes().to_vec(),
-    );
+    for url in ["http://fake/itunes/search", "http://fake/itunes/lookup"] {
+        wire.answer(url, 200, &[], body.as_bytes().to_vec());
+    }
     Providers::unpaced_at(
         wire,
         ProviderEndpoints {
@@ -1888,8 +2066,8 @@ async fn a_lastfm_count_that_was_not_sent_reads_as_absent() {
 }
 
 /// What the recorded answers mean once read: the values behind Discover and
-/// the artist page, a row with no release, and the seed artist LB Radio
-/// names among its own similar artists.
+/// the artist page, an album's type, date, listeners and credited artists,
+/// an empty date as no date, and a row with no release.
 #[tokio::test]
 async fn listenbrainz_recorded_values_read_as_answered() {
     let creds = linked();
@@ -1927,20 +2105,144 @@ async fn listenbrainz_recorded_values_read_as_answered() {
     assert_eq!(groups[0].name, "In Rainbows");
     assert_eq!(groups[0].artist_name, "Radiohead");
     assert_eq!(groups[0].listen_count, 27_057_653);
+    assert_eq!(groups[0].listeners, Some(277_665));
+    assert_eq!(groups[0].primary_type.as_deref(), Some("Album"));
+    assert_eq!(groups[0].first_release_date.as_deref(), Some("2007-10-10"));
+    assert_eq!(
+        groups[0].credited_artist_mbids,
+        Some(vec![MB_RADIOHEAD_MBID.to_owned()])
+    );
+    let undated = groups
+        .iter()
+        .find(|group| group.name == "2+2=5, Are You Listening?")
+        .expect("the recorded row with an empty date");
+    assert_eq!(undated.first_release_date, None, "an empty date is no date");
+    let shared = groups
+        .iter()
+        .find(|group| group.name == "Creep (Very 2021 rmx)")
+        .expect("the recorded row with two credited artists");
+    assert_eq!(shared.primary_type.as_deref(), Some("Single"));
+    assert_eq!(
+        shared.credited_artist_mbids,
+        Some(vec![
+            "8ed2e0b3-aa4c-4e13-bec3-dc7393ed4d6b".to_owned(),
+            MB_RADIOHEAD_MBID.to_owned(),
+        ])
+    );
+    let popularity: ReleaseGroupPopularityAnswer = serde_json::from_str(include_str!(
+        "../fixtures/listenbrainz/popularity_release_group_post.json"
+    ))
+    .expect("the recording decodes");
+    assert_eq!(popularity[0].total_user_count, Some(25_280));
+}
 
-    let similar = listenbrainz_answer(
-        Method::Get,
-        &format!("/1/lb-radio/artist/{MB_RADIOHEAD_MBID}"),
+/// The recorded labs lists and artist counts read as answered: the scored
+/// list keeps its order, a null `reference_mbid` (seen on rows of earlier
+/// reads) keeps its row, a row without a score is skipped, and an
+/// unknown artist has no neighbours. A dataset labs no longer offers is a
+/// failure, sent once, never an empty list. An id ListenBrainz does not
+/// know has no counts.
+#[tokio::test]
+async fn listenbrainz_labs_and_artist_counts_read_as_answered() {
+    use droppedneedle_providers::listenbrainz::ArtistPopularity;
+    let recorded = include_str!("../fixtures/listenbrainz/labs_similar_artists_radiohead.json");
+    let similar = labs_answer(200, recorded)
+        .0
+        .listenbrainz
+        .scored_similar_artists(MB_RADIOHEAD_MBID, PRIORITY)
+        .await
+        .expect("the recording decodes");
+    assert_eq!(similar.len(), 100, "no recorded row is dropped");
+    assert_eq!(similar[0].name.as_deref(), Some("Nirvana"));
+    assert_eq!(similar[0].score, 11_156);
+    assert_eq!(
+        similar[0].reference_mbid.as_deref(),
+        Some(MB_RADIOHEAD_MBID)
+    );
+    assert!(
+        similar
+            .windows(2)
+            .all(|pair| pair[0].score >= pair[1].score)
+    );
+
+    let mut rows: serde_json::Value = serde_json::from_str(recorded).expect("recorded body parses");
+    rows[0]["reference_mbid"] = serde_json::Value::Null;
+    rows[1]
+        .as_object_mut()
+        .expect("a row is an object")
+        .remove("score");
+    let edited = labs_answer(200, &rows.to_string())
+        .0
+        .listenbrainz
+        .scored_similar_artists(MB_RADIOHEAD_MBID, PRIORITY)
+        .await
+        .expect("a null reference is not a failure");
+    assert_eq!(edited.len(), 99, "only the row without a score is skipped");
+    assert_eq!(edited[0].name.as_deref(), Some("Nirvana"));
+    assert_eq!(edited[0].reference_mbid, None);
+
+    let unknown = labs_answer(
         200,
-        include_str!("../fixtures/listenbrainz/lb_radio_artist.json"),
+        include_str!("../fixtures/listenbrainz/labs_similar_artists_unknown.json"),
+    )
+    .0
+    .listenbrainz
+    .scored_similar_artists("00000000-0000-4000-8000-000000000000", PRIORITY)
+    .await
+    .expect("an unknown artist is not a failure");
+    assert!(unknown.is_empty());
+
+    let (retired, wire) = labs_answer(
+        400,
+        include_str!("../fixtures/listenbrainz/labs_unknown_algorithm.html"),
+    );
+    let retired = retired
+        .listenbrainz
+        .scored_similar_artists(MB_RADIOHEAD_MBID, PRIORITY)
+        .await;
+    assert!(
+        matches!(
+            retired,
+            Err(ProviderError::Disabled {
+                provider: "listenbrainz-labs",
+                ..
+            })
+        ),
+        "{retired:?}"
+    );
+    assert_eq!(wire.sent().len(), 1, "a retired dataset is not asked again");
+
+    let ids = [
+        "00000000-0000-4000-8000-000000000000",
+        "0383dadf-2a4e-4d10-a46a-e9e041da8eb3",
+        "8bfac288-ccc5-448d-9573-c33ea2aa5c30",
+        MB_RADIOHEAD_MBID,
+        "b071f9fa-14b0-4217-8e97-eb41da73f598",
+    ]
+    .map(str::to_owned);
+    let counts = listenbrainz_answer(
+        Method::Post,
+        "/1/popularity/artist",
+        200,
+        include_str!("../fixtures/listenbrainz/popularity_artist_post.json"),
     )
     .listenbrainz
-    .similar_artists(MB_RADIOHEAD_MBID, 3, &creds, PRIORITY)
+    .artist_popularity(&ids, &ListenBrainzCredentials::default(), PRIORITY)
     .await
     .expect("the recording decodes");
-    let names: Vec<&str> = similar.iter().map(|a| a.artist_name.as_str()).collect();
-    assert_eq!(names.len(), 2, "the seed is dropped: {names:?}");
-    assert!(!names.contains(&"Radiohead"), "{names:?}");
+    assert_eq!(counts.len(), 5, "every asked id is answered");
+    assert_eq!(
+        counts[MB_RADIOHEAD_MBID],
+        ArtistPopularity {
+            listen_count: Some(134_659_628),
+            listeners: Some(461_120),
+        }
+    );
+    assert_eq!(
+        counts["00000000-0000-4000-8000-000000000000"],
+        ArtistPopularity::default(),
+        "an unknown id has no counts"
+    );
 }
 
 /// The recorded sitewide charts keep their MBIDs: the artist list names one
@@ -1989,6 +2291,57 @@ async fn listenbrainz_sitewide_stats_read_as_answered() {
     assert!(computing.is_empty());
 }
 
+/// The sitewide fresh releases read as answered: every recorded row with
+/// its date and types, and a row with no release group, no artist id or no
+/// whole date skipped rather than shown.
+#[tokio::test]
+async fn listenbrainz_fresh_releases_read_as_answered() {
+    let read = |body: String| async move {
+        listenbrainz_answer(Method::Get, FRESH_RELEASES_PATH, 200, &body)
+            .listenbrainz
+            .sitewide_fresh_releases(90, PRIORITY)
+            .await
+            .expect("the answer decodes")
+    };
+    let rows = read(FRESH_RELEASES_BODY.to_owned()).await;
+    assert_eq!(rows.len(), 7, "no recorded row is dropped");
+    assert_eq!(rows[0].release_name, "Load The Beat Up");
+    assert_eq!(rows[0].release_date, "2026-08-27");
+    assert_eq!(rows[0].primary_type.as_deref(), Some("Single"));
+    assert_eq!(
+        rows[0].artist_mbids,
+        ["659c2668-dc06-4ea6-824f-4134394eb0c9"]
+    );
+    assert_eq!(rows[2].primary_type, None, "a row with no primary type");
+    assert_eq!(rows[3].secondary_type.as_deref(), Some("Audiobook"));
+    assert_eq!(rows[3].artist_mbids.len(), 2);
+
+    let mut answer: serde_json::Value =
+        serde_json::from_str(FRESH_RELEASES_BODY).expect("recorded body parses");
+    let releases = answer["payload"]["releases"]
+        .as_array_mut()
+        .expect("the recorded list");
+    let drop = |row: &mut serde_json::Value, field: &str| {
+        row.as_object_mut()
+            .and_then(|row| row.remove(field))
+            .expect("the recorded row has the field");
+    };
+    drop(&mut releases[0], "release_group_mbid");
+    drop(&mut releases[1], "release_date");
+    releases[2]["artist_mbids"] = serde_json::json!([]);
+    releases[4]["release_date"] = serde_json::json!("2026-08");
+    let rows = read(answer.to_string()).await;
+    let names: Vec<&str> = rows.iter().map(|row| row.release_name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "We Have Ways of Making You Talk: New Histories of the Second World War",
+            "Audiotree Live",
+            "Yellow"
+        ]
+    );
+}
+
 /// The recorded answers that are not hits: an unknown release group has no
 /// tags, a made-up token and an unknown user get their own verdicts.
 #[tokio::test]
@@ -2018,6 +2371,33 @@ async fn listenbrainz_recorded_refusals_read_as_refusals() {
     .await;
     assert!(!token.valid, "{token:?}");
     assert_eq!(token.message, "Token invalid or expired");
+
+    // The 400 while an export is pending reads as that; another 400 is a
+    // refusal.
+    let linked = linked();
+    let pending = listenbrainz_answer(
+        Method::Post,
+        "/1/export/",
+        400,
+        include_str!("../fixtures/listenbrainz/export_already_requested.json"),
+    )
+    .listenbrainz
+    .create_export(None, &linked, PRIORITY)
+    .await;
+    assert_eq!(pending, Ok(AskedExport::AlreadyPending));
+    let refused = listenbrainz_answer(
+        Method::Post,
+        "/1/export/",
+        400,
+        r#"{"code": 400, "error": "Request body must be a JSON object."}"#,
+    )
+    .listenbrainz
+    .create_export(None, &linked, PRIORITY)
+    .await;
+    assert!(
+        matches!(refused, Err(ProviderError::BadRequest { status: 400, .. })),
+        "{refused:?}"
+    );
 
     let user = "droppedneedle-no-such-user-fixture";
     let count = listenbrainz_answer(
@@ -2066,4 +2446,126 @@ async fn a_decode_failure_never_quotes_the_answer() {
         "{error:?}"
     );
     assert!(!format!("{error} {error:?}").contains(secret), "{error:?}");
+}
+
+/// The lines of the hand-made ListenBrainz export, read out of its ZIP.
+fn export_lines() -> Vec<String> {
+    use std::io::Read as _;
+    let bytes: &[u8] = include_bytes!("../fixtures/listenbrainz/history_export.zip");
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("the fixture opens");
+    let mut lines = Vec::new();
+    for name in ["listens/2026/1.jsonl", "listens/2026/2.jsonl"] {
+        let mut text = String::new();
+        zip.by_name(name)
+            .expect("the month is there")
+            .read_to_string(&mut text)
+            .expect("the month reads");
+        lines.extend(text.lines().map(str::to_owned));
+    }
+    lines
+}
+
+/// Every line of an export decodes into a listen: ListenBrainz's mapping
+/// names the ids first, the submitter's extras stand in where there is no
+/// mapping, and the first credited artist is the listen's. A line without
+/// its time, track or artist is refused, and so is a blank name.
+#[test]
+fn listenbrainz_export_lines_decode_and_need_their_identity() {
+    use droppedneedle_providers::listenbrainz::history::{HistoryListen, LineError, parse_line};
+    let lines = export_lines();
+    let listens: Vec<HistoryListen> = lines
+        .iter()
+        .map(|line| parse_line(line).expect("the line decodes"))
+        .collect();
+    assert_eq!(listens.len(), 5);
+    assert_eq!(
+        listens[0],
+        HistoryListen {
+            listened_at: 1_767_312_000,
+            track_name: "Paper Lanterns".to_owned(),
+            artist_name: "The Quiet Harbour".to_owned(),
+            release_name: Some("Low Tide".to_owned()),
+            recording_mbid: Some("5dab7e96-c04f-4cbe-9e87-af6d4b5c9a05".to_owned()),
+            release_mbid: Some("6ebc8fa7-d15a-4dcf-8f98-b07e5c6dab06".to_owned()),
+            artist_mbid: Some("1f6d3a52-8c0b-4e7a-9a43-6b2f0d1e5c01".to_owned()),
+        }
+    );
+    assert_eq!(
+        (&listens[1].recording_mbid, &listens[1].artist_mbid),
+        (&listens[0].recording_mbid, &listens[0].artist_mbid),
+        "with no mapping, the submitter's ids"
+    );
+    assert_eq!(
+        listens[2].artist_mbid.as_deref(),
+        Some("2a7e4b63-9d1c-4f8b-8b54-7c3a1e2f6d02"),
+        "the first of two credited artists"
+    );
+    assert_eq!(
+        (&listens[3].recording_mbid, &listens[3].artist_mbid),
+        (&None, &None),
+        "a listen with no ids keeps its names"
+    );
+
+    let first: serde_json::Value = serde_json::from_str(&lines[0]).expect("json");
+    for (path, field) in [
+        ("", "listened_at"),
+        ("track_metadata", "track_name"),
+        ("track_metadata", "artist_name"),
+    ] {
+        let mut line = first.clone();
+        let object = if path.is_empty() {
+            &mut line
+        } else {
+            &mut line[path]
+        };
+        object.as_object_mut().expect("object").remove(field);
+        let refused = parse_line(&line.to_string());
+        assert!(
+            matches!(refused, Err(LineError::Shape(_))),
+            "a line with no {field}: {refused:?}"
+        );
+    }
+    let mut blank = first.clone();
+    blank["track_metadata"]["artist_name"] = serde_json::json!("  ");
+    assert!(
+        matches!(parse_line(&blank.to_string()), Err(LineError::Names)),
+        "a blank artist"
+    );
+}
+
+/// Each row of Deezer's recorded album track list carries its rank, which
+/// the album leg reads; a row without one still decodes, as unranked.
+#[tokio::test]
+async fn a_deezer_album_track_reads_its_rank_and_decodes_without_one() {
+    let tracks = deezer(&[
+        ("/search/album", DEEZER_ALBUM_SEARCH_BODY),
+        (DEEZER_ALBUM_PATH, DEEZER_ALBUM_TRACKS_BODY),
+    ])
+    .previews
+    .deezer_album_tracks("Queen", "A Night At The Opera", 12, PRIORITY)
+    .await
+    .expect("decodes");
+    let bohemian = tracks
+        .iter()
+        .find(|track| track.title == "Bohemian Rhapsody")
+        .expect("on the album");
+    assert_eq!(bohemian.rank, Some(958_949));
+    assert!(tracks.iter().all(|track| track.rank.is_some()));
+
+    let mut answer: serde_json::Value =
+        serde_json::from_str(DEEZER_ALBUM_TRACKS_BODY).expect("json");
+    for row in answer["data"].as_array_mut().expect("rows") {
+        row.as_object_mut().expect("row").remove("rank");
+    }
+    let unranked = answer.to_string();
+    let tracks = deezer(&[
+        ("/search/album", DEEZER_ALBUM_SEARCH_BODY),
+        (DEEZER_ALBUM_PATH, unranked.as_str()),
+    ])
+    .previews
+    .deezer_album_tracks("Queen", "A Night At The Opera", 12, PRIORITY)
+    .await
+    .expect("decodes without a rank");
+    assert_eq!(tracks.len(), 12);
+    assert!(tracks.iter().all(|track| track.rank.is_none()));
 }

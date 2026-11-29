@@ -31,7 +31,10 @@
 	import FavoriteHeart from '$lib/features/library/components/FavoriteHeart.svelte';
 	import LibraryFormatBadge from '$lib/features/library/components/LibraryFormatBadge.svelte';
 	import { playerStore } from '$lib/features/player/state/player.svelte';
-	import { buildDiscoveryQueueFromLocal } from '$lib/features/player/playback/queueHelpers';
+	import {
+		buildDiscoveryQueueFromLocal,
+		withPlayedFrom
+	} from '$lib/features/player/playback/queueHelpers';
 	import { formatBytes, formatDurationSec } from '$lib/utils/formatting';
 	import type { TrackView } from '$lib/features/library/queries/types';
 	import { artistHref } from '$lib/utils/entityRoutes';
@@ -77,7 +80,11 @@
 
 	function playFrom(track: TrackView): void {
 		const index = tracks.findIndex((held) => held.id === track.id);
-		playerStore.playQueue(buildDiscoveryQueueFromLocal(tracks), Math.max(index, 0), false);
+		playerStore.playQueue(
+			withPlayedFrom(buildDiscoveryQueueFromLocal(tracks), { kind: 'album', id: track.album_id }),
+			Math.max(index, 0),
+			false
+		);
 	}
 
 	// On a narrow screen a row's size, stars and heart sit behind its toggle.
@@ -117,7 +124,7 @@
 				<div class="flex min-h-9 flex-wrap items-center gap-x-2 sm:flex-nowrap sm:gap-x-3">
 					<span class="w-8 shrink-0 text-center text-sm text-muted tabular-nums">{row.number}</span>
 					<div class="order-last flex basis-full items-center gap-2 pb-1 pl-10 sm:contents">
-						<div class="shrink-0 sm:order-1 sm:w-11"></div>
+						<div class="shrink-0 sm:order-1 sm:w-[5.5rem]"></div>
 						<span class="shrink-0 sm:order-3">
 							{#if row.missing.wanted}
 								<span class="badge badge-sm badge-info badge-outline">Wanted</span>
@@ -127,17 +134,18 @@
 						</span>
 						<span
 							class="shrink-0 text-xs text-muted tabular-nums sm:order-5 sm:w-10 sm:text-right sm:text-sm sm:text-base-content"
-							>{formatDurationSec(row.missing.duration_seconds)}</span
 						>
+							{formatDurationSec(row.missing.duration_seconds)}
+						</span>
 					</div>
 					<div class="order-2 min-w-0 flex-1 py-1">
 						<p class="text-[0.9375rem] leading-snug font-semibold break-words">
 							{row.missing.title}
 						</p>
 					</div>
-					<span class="order-6 hidden w-16 shrink-0 text-right text-sm tabular-nums sm:block"
-						>—</span
-					>
+					<span class="order-6 hidden w-16 shrink-0 text-right text-sm tabular-nums sm:block">
+						—
+					</span>
 					{#if row.missing.onwant}
 						<div class="order-7 ml-auto flex shrink-0 items-center gap-1">
 							<IconButton
@@ -161,20 +169,23 @@
 				<div class="flex min-h-9 flex-wrap items-center gap-x-2 sm:flex-nowrap sm:gap-x-3">
 					<span class="w-8 shrink-0 text-center text-sm text-muted tabular-nums">{row.number}</span>
 					<div class="order-last flex basis-full items-center gap-2 pb-1 pl-10 sm:contents">
-						<div class="shrink-0 sm:order-1 sm:w-11">
-							<LibraryFormatBadge format={track.format} size="badge-xs" />
+						<div class="shrink-0 sm:order-1 sm:w-[5.5rem]">
+							<LibraryFormatBadge format={track.format} bitrate={track.bit_rate} size="badge-xs" />
 						</div>
 						<span
 							class="shrink-0 text-xs text-muted tabular-nums sm:order-5 sm:w-10 sm:text-right sm:text-sm sm:text-base-content"
-							>{formatDurationSec(track.duration_seconds)}</span
 						>
+							{formatDurationSec(track.duration_seconds)}
+						</span>
 					</div>
 					<div class="order-2 min-w-0 flex-1 py-1">
 						<p class="text-[0.9375rem] leading-snug font-semibold break-words">{track.title}</p>
 						<a
 							href={artistHref(track.artist_mbid ?? track.artist_id ?? '')}
-							class="text-xs text-muted hover:underline">{track.artist_name || 'Unknown artist'}</a
+							class="text-xs text-muted hover:underline"
 						>
+							{track.artist_name || 'Unknown artist'}
+						</a>
 						{#if notes?.get(track.id)}
 							<p class="text-xs text-info">{notes.get(track.id)}</p>
 						{/if}
@@ -184,9 +195,9 @@
 							{@render rateAndHeart(track)}
 						</div>
 					{/if}
-					<span class="order-6 hidden w-16 shrink-0 text-right text-sm tabular-nums sm:block"
-						>{track.file_size_bytes > 0 ? formatBytes(track.file_size_bytes) : '—'}</span
-					>
+					<span class="order-6 hidden w-16 shrink-0 text-right text-sm tabular-nums sm:block">
+						{track.file_size_bytes > 0 ? formatBytes(track.file_size_bytes) : '—'}
+					</span>
 					<Button
 						variant="accent"
 						size="xs"
@@ -217,10 +228,10 @@
 							? 'md:hidden'
 							: 'sm:hidden'}"
 					>
-						<span class="sm:hidden"
-							><span class="text-muted">Size:</span>
-							{track.file_size_bytes > 0 ? formatBytes(track.file_size_bytes) : '—'}</span
-						>
+						<span class="sm:hidden">
+							<span class="text-muted">Size:</span>
+							{track.file_size_bytes > 0 ? formatBytes(track.file_size_bytes) : '—'}
+						</span>
 						{#if rated}
 							<div class="flex items-center">{@render rateAndHeart(track)}</div>
 						{/if}

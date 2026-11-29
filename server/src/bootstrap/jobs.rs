@@ -17,6 +17,7 @@
 //! sweep, library precache and the personal mix.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -97,12 +98,13 @@ pub struct PrecacheTrigger {
     status: CacheSyncStatus,
     sources: Arc<dyn PrecacheSources>,
     scans: ScansEnded,
+    clock: Arc<dyn droppedneedle_kernel::clock::Clock>,
 }
 
 impl PrecacheTrigger {
-    /// Start one supervised run, started by `user_id` when a person asked
-    /// for it. Rejected while a run is live, like any duplicate job name.
-    /// The status settles when the run lands, however it ends.
+    /// Start one supervised full-library run, started by `user_id` when a
+    /// person asked for it. Rejected while a run is live, like any duplicate
+    /// job name. The status settles when the run lands, however it ends.
     pub async fn run(
         &self,
         user_id: Option<String>,
@@ -110,6 +112,26 @@ impl PrecacheTrigger {
         let work = LibraryPrecache::new(self.sources.clone(), self.status.clone(), user_id);
         let settler = work.settler();
         precache::spawn_run(&self.supervisor, work, self.limits(), move |outcome| {
+            settler.settle(outcome);
+        })
+    }
+
+    /// Start one supervised automatic post-scan run scoped only to artists
+    /// and albums added or identified at or after `since_ms` (unix ms).
+    /// Advances `watermark` to `next_watermark` only when the run finishes
+    /// cleanly (`PrecacheOutcome::Done`).
+    async fn run_since(
+        &self,
+        since_ms: i64,
+        watermark: Arc<AtomicI64>,
+        next_watermark: i64,
+    ) -> Result<precache::PrecacheHandle, AlreadyRunning> {
+        let work = LibraryPrecache::new_since(self.sources.clone(), self.status.clone(), since_ms);
+        let settler = work.settler();
+        precache::spawn_run(&self.supervisor, work, self.limits(), move |outcome| {
+            if matches!(outcome, precache::PrecacheOutcome::Done) {
+                watermark.fetch_max(next_watermark, Ordering::SeqCst);
+            }
             settler.settle(outcome);
         })
     }
@@ -138,6 +160,7 @@ impl PrecacheTrigger {
     /// scans go quiet for [`SCAN_PRECACHE_DEBOUNCE`]. A run already going
     /// is left alone.
     pub fn spawn_after_scan(&self) -> Result<(), AlreadyRunning> {
+        let watermark_ms = Arc::new(AtomicI64::new(self.clock.now_ms()));
         self.supervisor.on_wakeup(
             precache::AFTER_SCAN_JOB,
             self.scans.0.subscribe(),
@@ -145,6 +168,7 @@ impl PrecacheTrigger {
             AfterScanTick {
                 trigger: self.clone(),
                 folded: *self.scans.0.borrow(),
+                watermark_ms,
             },
         )
     }
@@ -153,9 +177,13 @@ impl PrecacheTrigger {
 /// One turn of the post-scan wait. `folded` is the scan count the last run
 /// already covered: scans that ended during a quiet wait restart that wait
 /// and leave the loop woken, and the turn that follows finds nothing new.
+/// `watermark_ms` scopes each automatic run to artists and albums added or
+/// identified since the last run that completed cleanly (initialized at boot
+/// so a restart does not re-precache an existing library).
 struct AfterScanTick {
     trigger: PrecacheTrigger,
     folded: u64,
+    watermark_ms: Arc<AtomicI64>,
 }
 
 impl Tick for AfterScanTick {
@@ -178,7 +206,13 @@ impl Tick for AfterScanTick {
             }
         }
         self.folded = *later.borrow_and_update();
-        match self.trigger.run(None).await {
+        let since_ms = self.watermark_ms.load(Ordering::SeqCst);
+        let next_watermark = self.trigger.clock.now_ms();
+        match self
+            .trigger
+            .run_since(since_ms, Arc::clone(&self.watermark_ms), next_watermark)
+            .await
+        {
             Ok(_) => tracing::info!("library image refresh started after a scan"),
             Err(_) => tracing::debug!("library image refresh already running; scan kick skipped"),
         }
@@ -388,6 +422,7 @@ impl JobsSetup {
             status: self.cache_sync.clone(),
             sources: Arc::clone(&self.precache_sources),
             scans: self.scans.clone(),
+            clock: self.queues.clock(),
         }
     }
 
@@ -604,12 +639,16 @@ fn already_running(name: &'static str) -> impl FnOnce(AlreadyRunning) -> String 
 
 /// The provider cache sweep's loop name.
 pub const PROVIDER_CACHE_SWEEP: &str = "provider-cache-sweep";
-/// How often rows past their keep time are deleted.
-pub const PROVIDER_CACHE_SWEEP_EVERY: Duration = Duration::from_secs(3_600);
+/// How often rows past their keep time are deleted: once a day, so an idle
+/// install's disk is left alone between passes.
+pub const PROVIDER_CACHE_SWEEP_EVERY: Duration = Duration::from_secs(24 * 3_600);
+/// The wait before the first sweep after a start.
+pub const PROVIDER_CACHE_SWEEP_FIRST: Duration = Duration::from_secs(3_600);
 
-/// Start the hourly sweep of the provider cache file: rows past their keep
-/// time go, then the file's journal is cut back. The first pass waits a
-/// whole interval, so boot never pays for it.
+/// Start the daily sweep of the provider cache file: rows past their keep
+/// time go, then the file's journal is cut back. The first pass runs an
+/// hour after start, so boot never pays for it and an install that
+/// restarts every night still sweeps.
 pub fn spawn_provider_cache_sweep(
     supervisor: &Supervisor,
     cache: ProviderCacheStore,
@@ -617,7 +656,7 @@ pub fn spawn_provider_cache_sweep(
     supervisor.periodic(
         PROVIDER_CACHE_SWEEP,
         Schedule::new(PROVIDER_CACHE_SWEEP_EVERY)
-            .with_initial_delay(PROVIDER_CACHE_SWEEP_EVERY)
+            .with_initial_delay(PROVIDER_CACHE_SWEEP_FIRST)
             .with_jitter(Duration::from_secs(60))
             .with_jittered_start(),
         FnTick(move |_| {
@@ -637,5 +676,22 @@ pub fn spawn_provider_cache_sweep(
                 }
             }
         }),
+    )
+}
+
+/// Start the sound analysis loop over the library's service and wakeups,
+/// waiting while `transcodes` (media's count of running ffmpeg jobs) is
+/// above zero. It starts here, where both areas are in hand: the library
+/// sits below media and cannot ask it.
+pub fn spawn_sound_analysis(
+    supervisor: &Supervisor,
+    library: &droppedneedle_library::wiring::LibraryServices,
+    transcodes: impl Fn() -> usize + Send + Sync + 'static,
+) -> Result<(), AlreadyRunning> {
+    droppedneedle_library::sound::spawn_on(
+        supervisor,
+        library.sound.clone(),
+        &library.setup.wakeups,
+        move || transcodes() > 0,
     )
 }

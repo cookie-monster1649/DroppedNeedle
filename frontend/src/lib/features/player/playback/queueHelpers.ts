@@ -1,5 +1,7 @@
 import type {
+	AudioQuality,
 	LocalTrackInfo,
+	PlayedFrom,
 	TrackView,
 	QueueItem,
 	SourceType,
@@ -20,6 +22,16 @@ export interface TrackMeta {
 	artistName: string;
 	coverUrl: string | null;
 	artistId?: string;
+}
+
+/** Marks every item of a queue with what it was started from. */
+export function withPlayedFrom(items: QueueItem[], playedFrom: PlayedFrom): QueueItem[] {
+	return items.map((item) => ({ ...item, playedFrom }));
+}
+
+/** An album's queue says it was started from that album. */
+function fromAlbum(meta: TrackMeta): PlayedFrom {
+	return meta.albumId ? { kind: 'album', id: meta.albumId } : { kind: 'album' };
 }
 
 export interface TrackSourceData {
@@ -124,6 +136,19 @@ export function buildQueueItem(meta: TrackMeta, data: TrackSourceData): QueueIte
 	if (data.jellyfinTrack?.format) sourceFormats.jellyfin = data.jellyfinTrack.format;
 	if (data.plexTrack?.part_key && data.plexTrack.format) sourceFormats.plex = data.plexTrack.format;
 
+	const sourceQuality: Partial<Record<SourceType, AudioQuality>> = {};
+	if (data.localTrack) {
+		const quality: AudioQuality = {
+			bitRate: data.localTrack.bitrate ?? null,
+			sampleRate: data.localTrack.sample_rate ?? null,
+			audioChannels: data.localTrack.channels ?? null
+		};
+		if (quality.bitRate != null || quality.sampleRate != null || quality.audioChannels != null) {
+			sourceQuality.local = quality;
+		}
+	}
+	const activeQuality = sourceQuality[best.sourceType];
+
 	return {
 		trackSourceId: best.trackSourceId,
 		trackName: data.trackTitle,
@@ -136,12 +161,17 @@ export function buildQueueItem(meta: TrackMeta, data: TrackSourceData): QueueIte
 		sourceType: best.sourceType,
 		artistId: meta.artistId,
 		format: best.format,
+		bitRate: activeQuality?.bitRate ?? null,
+		sampleRate: activeQuality?.sampleRate ?? null,
+		audioChannels: activeQuality?.audioChannels ?? null,
 		availableSources: getAvailableSources(data),
 		sourceIds,
 		sourceFormats,
+		sourceQuality: Object.keys(sourceQuality).length > 0 ? sourceQuality : undefined,
 		recordingIds: Object.keys(recordingIds).length > 0 ? recordingIds : undefined,
 		duration: data.trackLength,
-		plexRatingKey: data.plexTrack?.id
+		plexRatingKey: data.plexTrack?.id,
+		playedFrom: fromAlbum(meta)
 	};
 }
 
@@ -167,7 +197,8 @@ export function buildRemoteQueueItems(tracks: RemoteTrack[], meta: TrackMeta): Q
 				availableSources: [t.source] as SourceType[],
 				recordingIds: recordingFor(t.source, t.recording_mbid),
 				duration: t.duration_secs ?? 0,
-				plexRatingKey: t.source === 'plex' ? t.id : undefined
+				plexRatingKey: t.source === 'plex' ? t.id : undefined,
+				playedFrom: fromAlbum(meta)
 			}
 		];
 	});
@@ -188,8 +219,12 @@ export function buildQueueItemsFromLocal(tracks: LocalTrackInfo[], meta: TrackMe
 		sourceType: 'local' as const,
 		artistId: meta.artistId,
 		format: t.format.toLowerCase(),
+		bitRate: t.bitrate ?? null,
+		sampleRate: t.sample_rate ?? null,
+		audioChannels: t.channels ?? null,
 		availableSources: ['local'] as SourceType[],
-		duration: t.duration_seconds ?? undefined
+		duration: t.duration_seconds ?? undefined,
+		playedFrom: fromAlbum(meta)
 	}));
 }
 
@@ -207,7 +242,8 @@ export function buildQueueItemFromYouTube(track: YouTubeTrackLink, meta: TrackMe
 		sourceType: 'youtube' as const,
 		artistId: meta.artistId,
 		availableSources: ['youtube'] as SourceType[],
-		recordingIds: recordingFor('youtube', track.recording_mbid)
+		recordingIds: recordingFor('youtube', track.recording_mbid),
+		playedFrom: fromAlbum(meta)
 	};
 }
 
@@ -218,19 +254,29 @@ export function buildQueueItemsFromYouTube(
 	return tracks.map((t) => buildQueueItemFromYouTube(t, meta));
 }
 
-export function playlistTrackToQueueItem(track: PlaylistTrack): QueueItem | null {
-	const availableSources: SourceType[] = track.available_sources
-		? (track.available_sources as SourceType[])
-		: [track.source_type as SourceType];
+function rowSources(track: PlaylistTrack): SourceType[] {
+	return (track.available_sources ?? [track.source_type]) as SourceType[];
+}
 
-	// Local-first, mirroring selectBestSource: a resolved local file plays from
-	// the library while sourceIds keeps the imported source for manual switch.
-	// Healed/legacy linked rows may have an empty track_source_id with
-	// library_file_id + available_sources ['local']; fall back to local there.
-	const prefersLocal = Boolean(track.library_file_id) && availableSources.includes('local');
-	if (!track.track_source_id && !(prefersLocal && track.library_file_id)) return null;
-	const sourceType = (prefersLocal ? 'local' : track.source_type) as SourceType;
-	const trackSourceId = prefersLocal ? track.library_file_id! : track.track_source_id!;
+/**
+ * The source a playlist row plays from, which its source chip shows, or null
+ * when it has nothing to play. A row with a library file that lists local
+ * plays the file, whatever its own source; the source it came from stays in
+ * `sourceIds`.
+ */
+export function playlistRowSource(track: PlaylistTrack): SourceType | null {
+	if (track.library_file_id && rowSources(track).includes('local')) return 'local';
+	return track.track_source_id ? (track.source_type as SourceType) : null;
+}
+
+export function playlistTrackToQueueItem(track: PlaylistTrack): QueueItem | null {
+	const availableSources = rowSources(track);
+	const sourceType = playlistRowSource(track);
+	if (!sourceType) return null;
+	const trackSourceId =
+		sourceType === 'local' && track.library_file_id
+			? track.library_file_id
+			: track.track_source_id!;
 
 	const sourceIds: Partial<Record<SourceType, string>> = {};
 	if (track.track_source_id) sourceIds[track.source_type as SourceType] = track.track_source_id;
@@ -271,6 +317,9 @@ export function buildDiscoveryQueueFromLocal(tracks: TrackView[]): QueueItem[] {
 		sourceType: 'local' as const,
 		artistId: t.artist_id ?? undefined,
 		format: (t.format ?? '').toLowerCase(),
+		bitRate: t.bit_rate ?? null,
+		sampleRate: t.sample_rate ?? null,
+		audioChannels: t.channels ?? null,
 		availableSources: ['local'] as SourceType[],
 		duration: t.duration_seconds ?? undefined
 	}));

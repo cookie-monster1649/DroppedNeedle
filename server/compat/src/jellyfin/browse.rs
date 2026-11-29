@@ -8,13 +8,15 @@ use axum::response::Response;
 use droppedneedle_auth::compat_auth::jellyfin::server_id;
 use droppedneedle_kernel::error::ApiError;
 
+use crate::library::SoundSeed;
+
 use super::builders::{self, Builder, LIBRARY_INTERNAL_ID};
 use super::models::{BaseItemDto, BaseItemDtoQueryResult};
 use super::params::{self, CiParams, SortKey};
-use super::query::{page, primary_type};
+use super::query::{capped, page, primary_type};
 use super::router::*;
 use super::views::{
-    ALL, AlbumFilter, AlbumView, ArtistScope, ArtistView, ItemSort, ReadFailed, TrackFilter,
+    AlbumFilter, AlbumView, ArtistScope, ArtistView, ItemSort, MAX_ITEMS, ReadFailed, TrackFilter,
     TrackView,
 };
 
@@ -152,9 +154,32 @@ fn nothing(start: usize) -> Response {
     result(Vec::new(), Some(0), start)
 }
 
-/// `Limit=0` means everything from `start`.
-fn or_all(limit: usize) -> usize {
-    if limit == 0 { ALL } else { limit }
+/// The page size of a whole-library list: `Limit=0` gives 100, and no
+/// page is longer than [`MAX_ITEMS`].
+fn unscoped(limit: usize) -> usize {
+    if limit == 0 {
+        100
+    } else {
+        limit.min(MAX_ITEMS)
+    }
+}
+
+/// The page size when a request sends no `Limit`. Jellyfin then answers
+/// every match, and Finamp's library download relies on it, so a list
+/// under the library view or an album, an `Ids` list, or a recursive list
+/// with no parent gets everything up to [`MAX_ITEMS`]. Any other list
+/// keeps 100: an app asking for the whole library with no type, or for an
+/// artist's albums, with no `Limit` gets one page.
+fn missing_limit(ids: &[String], parent: Option<Option<&str>>, recursive: Option<bool>) -> i64 {
+    let every = match parent {
+        Some(kind) => matches!(kind, Some("library" | "album")),
+        None => recursive == Some(true),
+    };
+    if every || !ids.is_empty() {
+        MAX_ITEMS as i64
+    } else {
+        100
+    }
 }
 
 /// One page as a request asks for it: `start` is `StartIndex`, the offset
@@ -223,23 +248,21 @@ pub(super) async fn browse(
     let q = CiParams::parse(raw_query.as_deref());
     let b = builder(&state);
     let start = params::qint(&q, "StartIndex", 0).max(0) as usize;
-    let limit = params::qint(&q, "Limit", 100).max(0) as usize;
     let search = q.get("SearchTerm").map(str::to_owned);
     let types = params::csv_param(&q, "IncludeItemTypes");
     let ids = params::csv_param(&q, "Ids");
+    let recursive = q
+        .get("Recursive")
+        .map(|value| value.trim().eq_ignore_ascii_case("true"));
     let album_artist_ids = params::csv_param(&q, "AlbumArtistIds");
     let artist_ids = params::csv_param(&q, "ArtistIds");
     let contributing_ids = params::csv_param(&q, "ContributingArtistIds");
     let (sort_key, sort_desc) = params::browse_sort(&q);
     let played = params::played_filter(&q);
     let counted = params::wants_total(&q);
-    let paging = Paging {
-        start,
-        limit,
-        counted,
-    };
 
     if !ids.is_empty() {
+        let limit = params::qint(&q, "Limit", missing_limit(&ids, None, recursive)).max(0) as usize;
         let mut built = Vec::new();
         for (kind, internal) in state.ids.from_jf_many(&ids).await?.into_iter().flatten() {
             if let Some(item) = fetch_item(&state, &user_id, &kind, &internal).await? {
@@ -261,9 +284,24 @@ pub(super) async fn browse(
             None => return Ok(nothing(start)),
         }
     }
+    let parent = q.get("ParentId").map(|_| parent_kind.as_deref());
+    let limit = params::qint(&q, "Limit", missing_limit(&ids, parent, recursive)).max(0) as usize;
+    let paging = Paging {
+        start,
+        limit,
+        counted,
+    };
 
     if params::wants_favorites(&q) {
         return favorites_browse(&state, &user_id, &types, played, paging).await;
+    }
+
+    // Only artists sit directly in the library view, as in Jellyfin.
+    if parent_kind.as_deref() == Some("library")
+        && recursive == Some(false)
+        && primary_type(&types) != "MusicArtist"
+    {
+        return Ok(nothing(start));
     }
 
     if parent_kind.as_deref() == Some("album") {
@@ -279,7 +317,7 @@ pub(super) async fn browse(
                 &filter,
                 ItemSort::Disc,
                 start,
-                or_all(limit),
+                capped(limit),
                 counted,
             )
             .await?;
@@ -288,7 +326,7 @@ pub(super) async fn browse(
 
     match primary_type(&types) {
         "MusicArtist" => {
-            let size = if limit == 0 { 100_000 } else { limit };
+            let size = capped(limit);
             let (artists, total) = state
                 .library
                 .artist_page(&user_id, ArtistScope::All, search.as_deref(), start, size)
@@ -394,12 +432,7 @@ pub(super) async fn favorites_browse(
             )
         }
         _ => {
-            let mut artists = Vec::with_capacity(ids.len());
-            for id in &ids {
-                if let Some(artist) = state.library.artist(user_id, id).await? {
-                    artists.push(artist);
-                }
-            }
+            let artists = state.library.artists_by_ids(user_id, &ids).await?;
             let (artists, total) = page(&artists, start, limit);
             result(
                 build_artists(&b, &artists).await,
@@ -439,7 +472,7 @@ pub(super) async fn audio_browse(
             album_artists,
             ..TrackFilter::default()
         };
-        (filter, or_all(limit))
+        (filter, capped(limit))
     } else if !artist_ids.is_empty() {
         let artists = decode_artists(state, artist_ids).await?;
         if artists.is_empty() {
@@ -449,13 +482,13 @@ pub(super) async fn audio_browse(
             artists,
             ..TrackFilter::default()
         };
-        (filter, or_all(limit))
+        (filter, capped(limit))
     } else {
         let filter = TrackFilter {
             search: search.map(str::to_owned),
             ..TrackFilter::default()
         };
-        (filter, if limit == 0 { 100 } else { limit })
+        (filter, unscoped(limit))
     };
     filter.played = played;
     let (tracks, total) = state
@@ -496,7 +529,7 @@ pub(super) async fn album_browse(
             ..AlbumFilter::default()
         };
         let newest = ItemSort::By(SortKey::Recent, true);
-        (filter, sort_or(sort_key, sort_desc, newest), or_all(limit))
+        (filter, sort_or(sort_key, sort_desc, newest), capped(limit))
     } else if !album_artist_ids.is_empty() || !artist_ids.is_empty() {
         let ids = album_artist_ids
             .iter()
@@ -514,7 +547,7 @@ pub(super) async fn album_browse(
         (
             filter,
             sort_or(sort_key, sort_desc, ItemSort::Catalog),
-            or_all(limit),
+            capped(limit),
         )
     } else {
         let filter = AlbumFilter {
@@ -524,7 +557,7 @@ pub(super) async fn album_browse(
         (
             filter,
             sort_or(sort_key, sort_desc, ItemSort::Catalog),
-            if limit == 0 { 100 } else { limit },
+            unscoped(limit),
         )
     };
     let filter = AlbumFilter { played, ..filter };
@@ -554,6 +587,7 @@ pub(super) async fn latest(
     if limit <= 0 {
         limit = 10;
     }
+    let limit = (limit as usize).min(MAX_ITEMS);
     let b = builder(&state);
     let (albums, _) = state
         .library
@@ -562,7 +596,7 @@ pub(super) async fn latest(
             &AlbumFilter::default(),
             ItemSort::By(SortKey::Recent, true),
             0,
-            limit as usize,
+            limit,
             false,
         )
         .await?;
@@ -595,7 +629,7 @@ pub(super) async fn artists_scoped(
     let q = CiParams::parse(raw_query.as_deref());
     let start = params::qint(&q, "StartIndex", 0).max(0) as usize;
     let limit = params::qint(&q, "Limit", 100).max(0) as usize;
-    let size = if limit == 0 { 100_000 } else { limit };
+    let size = capped(limit);
     let (artists, total) = state
         .library
         .artist_page(
@@ -690,10 +724,13 @@ pub(super) async fn single_item_legacy(
 
 // ===== Discovery (owned-only) =====
 
-/// Similar and both InstantMix routes share one handler:
-/// resolves the artist from an artist/track/album id and serves same-artist
-/// tracks. Unknown ids and unresolvable kinds yield an empty result, not a
-/// 404. (No real similarity ranking is bound yet.)
+/// Similar and both InstantMix routes share one handler. While the sound
+/// engine answers apps, a track seeds itself, an album its tracks and an
+/// artist some of its tracks, and the library's tracks that sound like
+/// them answer in a station's walking order. Otherwise, or when nothing
+/// sounds near enough, it resolves the artist from an artist/track/album
+/// id and serves same-artist tracks. Unknown ids and unresolvable kinds
+/// yield an empty result, not a 404.
 pub(super) async fn similar(
     State(state): State<JellyfinState>,
     Path(item_id): Path<String>,
@@ -706,7 +743,7 @@ pub(super) async fn similar(
     if limit == 0 {
         limit = 50;
     }
-    let limit = limit.max(1) as usize;
+    let limit = (limit.max(1) as usize).min(MAX_ITEMS);
     let empty = BaseItemDtoQueryResult {
         items: Vec::new(),
         total_record_count: 0,
@@ -715,6 +752,22 @@ pub(super) async fn similar(
     let Some((kind, internal)) = state.ids.from_jf(&item_id).await? else {
         return Ok(json(StatusCode::OK, &empty));
     };
+    let seed = match kind.as_str() {
+        "track" => Some(SoundSeed::Track(&internal)),
+        "album" => Some(SoundSeed::Album(&internal)),
+        "artist" => Some(SoundSeed::Artist(&internal)),
+        _ => None,
+    };
+    if let Some(seed) = seed {
+        let tracks = state
+            .library
+            .sound_similar(&ctx.principal.id, seed, limit)
+            .await?;
+        if !tracks.is_empty() {
+            let b = builder(&state);
+            return Ok(result(build_tracks(&b, &tracks).await, None, 0));
+        }
+    }
     let artist_id = match kind.as_str() {
         "artist" => Some(internal),
         "track" => state

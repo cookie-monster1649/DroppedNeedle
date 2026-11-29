@@ -7,13 +7,13 @@
 
 use std::collections::HashMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{PayloadKind, ProviderError};
 use crate::executor::decode_failure;
 
 /// One artist-credit entry: credited name, join phrase, and artist.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArtistCreditName {
     /// Name as credited on this release (differs from canonical at times).
     #[serde(default)]
@@ -27,7 +27,7 @@ pub struct ArtistCreditName {
 }
 
 /// Minimal artist reference inside credits.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArtistRef {
     /// Artist MBID: required identity.
     pub id: String,
@@ -56,7 +56,7 @@ pub struct ArtistRef {
 }
 
 /// Release-group reference shared by search hits and release lookups.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReleaseGroupRef {
     /// Release-group MBID: required identity.
     pub id: String,
@@ -89,7 +89,7 @@ pub struct ReleaseGroupRef {
 }
 
 /// One MusicBrainz genre with its vote count.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MbGenre {
     /// Genre MBID.
     #[serde(default)]
@@ -327,7 +327,7 @@ pub struct Tag {
 /// One artist alias. `primary`, `locale` and `type-id` are null on
 /// aliases that have none (seen on 2026-10-15 per
 /// `server/tests/fixtures/musicbrainz/README.md`).
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Alias {
     /// Alias text.
     pub name: String,
@@ -359,7 +359,8 @@ pub struct Alias {
 /// (BrainzMash mirror). The lookups with `inc=release-groups`, `url-rels`,
 /// `recordings`, `labels+recordings+url-rels`,
 /// `artist-credits+labels+recordings+release-groups+url-rels`,
-/// `artist-credits+genres+isrcs+labels+recordings+release-groups` and
+/// `artist-credits+genres+isrcs+labels+recordings+release-groups`,
+/// `artist-credits+isrcs+recordings+release-groups` and
 /// `isrcs+recordings+release-groups` are subsets of that include set, so that
 /// answer covers them as recorded.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -651,7 +652,7 @@ pub struct ReleaseSearchHit {
 /// facet carried no `first-release-date`. The hit's `artist-credit`,
 /// `length` and `video` and each release's `title` are in the same
 /// fixture.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecordingSearchHit {
     /// Recording MBID: required identity.
     pub id: String,
@@ -673,13 +674,23 @@ pub struct RecordingSearchHit {
     /// Namespaced score key.
     #[serde(rename = "ext:score", default)]
     pub ext_score: Option<i64>,
+    /// The recording's ISRCs, sent with no include. Verified against
+    /// musicbrainz.org/ws/2/recording on 2026-11-23, each hit's releases
+    /// cut to two: tests/fixtures/musicbrainz/search_recording_isrc_bohemian_rhapsody.json,
+    /// a search for `isrc:GBUM71029604`, and
+    /// tests/fixtures/musicbrainz/search_recording_title_bohemian_rhapsody.json,
+    /// a title search for `recording:"Bohemian Rhapsody" AND artist:"Queen"`,
+    /// where the one hit with ISRCs carried them and the hits without sent
+    /// no key, which reads as none.
+    #[serde(default)]
+    pub isrcs: Vec<String>,
     /// Releases carrying the recording.
     #[serde(default)]
     pub releases: Vec<RecordingSearchRelease>,
 }
 
 /// One release a recording search hit lists.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecordingSearchRelease {
     /// Release MBID: required identity.
     pub id: String,
@@ -692,6 +703,15 @@ pub struct RecordingSearchRelease {
     /// Release date: the only date a hit has.
     #[serde(default)]
     pub date: Option<String>,
+    /// The release's own artist credit. Verified against
+    /// musicbrainz.org/ws/2/recording on 2026-11-24 with the app's
+    /// User-Agent: a search for `isrc:GBUM71029604` listed 357 releases,
+    /// every one with its `artist-credit`, and every release group with
+    /// its `primary-type` (null on one) and, where it has any, its
+    /// `secondary-types`; cut to six releases in
+    /// tests/fixtures/musicbrainz/sync_isrc_bohemian_rhapsody.json.
+    #[serde(rename = "artist-credit", default)]
+    pub artist_credit: Vec<ArtistCreditName>,
     /// Release-group facet.
     #[serde(rename = "release-group", default)]
     pub release_group: Option<ReleaseGroupRef>,

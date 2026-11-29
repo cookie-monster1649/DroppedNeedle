@@ -188,11 +188,41 @@ impl LocalCatalog {
         .await
     }
 
+    /// Identified artists credited on an owned album added or identified at
+    /// or after `since_ms` (unix ms).
+    pub async fn identified_artists_since(
+        &self,
+        since_ms: i64,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let values = vec![Value::Integer(since_ms)];
+        self.read("catalog.library.identified_artists_since", move |conn| {
+            rows(conn, sql::IDENTIFIED_ARTISTS_SINCE.text(), &values, |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+        })
+        .await
+    }
+
     /// Every identified owned album: (lowercase release-group MBID, title,
     /// album artist name).
     pub async fn identified_albums(&self) -> Result<Vec<(String, String, String)>, StoreError> {
         self.read("catalog.library.identified_albums", |conn| {
             rows(conn, sql::IDENTIFIED_ALBUMS.text(), &[], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+        })
+        .await
+    }
+
+    /// Identified owned albums added or identified at or after `since_ms`
+    /// (unix ms).
+    pub async fn identified_albums_since(
+        &self,
+        since_ms: i64,
+    ) -> Result<Vec<(String, String, String)>, StoreError> {
+        let values = vec![Value::Integer(since_ms)];
+        self.read("catalog.library.identified_albums_since", move |conn| {
+            rows(conn, sql::IDENTIFIED_ALBUMS_SINCE.text(), &values, |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })
         })
@@ -225,6 +255,36 @@ impl LocalCatalog {
         let by_group = self.collect_ids(IdSet::OwnedGroups, mbids).await?;
         let by_release = self.collect_ids(IdSet::OwnedReleases, mbids).await?;
         Ok(by_group.union(&by_release).cloned().collect())
+    }
+
+    /// The ISRCs (uppercase) among `isrcs` and the recordings (lowercase)
+    /// among `recordings` an indexed library track carries or is: a song
+    /// the library holds whatever album its file is on.
+    pub async fn owned_songs(
+        &self,
+        isrcs: &[String],
+        recordings: &[String],
+    ) -> Result<HashSet<String>, StoreError> {
+        let mut found = HashSet::new();
+        let isrcs: Vec<String> = isrcs.iter().map(|isrc| isrc.to_ascii_uppercase()).collect();
+        for (asked, isrc) in [(isrcs, true), (lowered(recordings), false)] {
+            for chunk in asked.chunks(MAX_BINDS) {
+                let values = texts(chunk);
+                let chunk_found: Vec<String> = self
+                    .read("catalog.library.owned_songs", move |conn| {
+                        let len = ListLen::new(values.len());
+                        let text = if isrc {
+                            sql::owned_isrcs_in(len)
+                        } else {
+                            sql::owned_recordings_in(len)
+                        };
+                        rows(conn, &text, &values, |row| row.get::<_, String>(0))
+                    })
+                    .await?;
+                found.extend(chunk_found);
+            }
+        }
+        Ok(found)
     }
 
     /// Every owned release-group MBID (lowercase, sorted): the unfiltered

@@ -425,8 +425,8 @@
 						<SelectField label="Role" options={roleOptions} bind:value={newRole} />
 						{#if !passwordLogin}
 							<p class="sm:col-span-2 text-sm text-muted">
-								Password sign-in is off. This account signs in through SSO, Plex or Jellyfin with
-								the same email.
+								Password sign-in is off. Only single sign-on with a verified email joins this
+								account; Plex and Jellyfin make their own.
 							</p>
 						{/if}
 						{#if createError}
@@ -595,8 +595,10 @@
 						variant="outline"
 						size="sm"
 						disabled={page === 1 || loading}
-						onclick={() => void loadUsers(page - 1)}>Previous</Button
+						onclick={() => void loadUsers(page - 1)}
 					>
+						Previous
+					</Button>
 					<span class="text-sm text-muted">
 						Showing {rangeStart}-{rangeEnd} of {total} users (page {page} of {totalPages})
 					</span>
@@ -604,8 +606,10 @@
 						variant="outline"
 						size="sm"
 						disabled={page >= totalPages || loading}
-						onclick={() => void loadUsers(page + 1)}>Next</Button
+						onclick={() => void loadUsers(page + 1)}
 					>
+						Next
+					</Button>
 				</div>
 			{/if}
 
@@ -677,24 +681,24 @@
 				<div class="grid gap-2.5 text-sm text-muted">
 					<div class="flex gap-2">
 						<ShieldCheck class="h-4 w-4 text-accent shrink-0 mt-0.5" />
-						<span
-							><strong class="text-base-content">Admin</strong>, full access, approves requests,
-							manages users.</span
-						>
+						<span>
+							<strong class="text-base-content">Admin</strong>, full access, approves requests,
+							manages users.
+						</span>
 					</div>
 					<div class="flex gap-2">
 						<UserCheck class="h-4 w-4 text-info shrink-0 mt-0.5" />
-						<span
-							><strong class="text-base-content">Trusted</strong>, requests auto-approved, no admin
-							functions.</span
-						>
+						<span>
+							<strong class="text-base-content">Trusted</strong>, requests auto-approved, no admin
+							functions.
+						</span>
 					</div>
 					<div class="flex gap-2">
 						<UserX class="h-4 w-4 text-muted shrink-0 mt-0.5" />
-						<span
-							><strong class="text-base-content">User</strong>, requests need admin approval before
-							downloading.</span
-						>
+						<span>
+							<strong class="text-base-content">User</strong>, requests need admin approval before
+							downloading.
+						</span>
 					</div>
 				</div>
 			</div>
@@ -712,8 +716,8 @@
 >
 	<p class="text-muted">
 		Delete <span class="font-semibold text-base-content">{userToDelete?.display_name}</span>? This
-		permanently removes their account, login methods, sessions, and playlists, public ones included.
-		This cannot be undone.
+		permanently removes their account, login methods, sessions, play history and playlists, public
+		ones included. This cannot be undone.
 	</p>
 </ConfirmDialog>
 

@@ -76,14 +76,18 @@ impl E2e {
     /// refills while a test counts refusals, however slowly the host runs
     /// the requests.
     pub(crate) async fn open_held(tag: &str) -> Self {
+        Self::with_manual_clock(tag).await.0
+    }
+
+    /// A deployment whose clock can advance between user interactions.
+    pub(crate) async fn with_manual_clock(
+        tag: &str,
+    ) -> (Self, Arc<droppedneedle_kernel::test_support::ManualClock>) {
         let now =
             droppedneedle_kernel::clock::Clock::now_ms(&droppedneedle_kernel::clock::SystemClock);
-        Self::open_on(
-            tag,
-            |config| config,
-            Arc::new(droppedneedle_kernel::test_support::ManualClock::at(now)),
-        )
-        .await
+        let clock = Arc::new(droppedneedle_kernel::test_support::ManualClock::at(now));
+        let e2e = Self::open_on(tag, |config| config, clock.clone()).await;
+        (e2e, clock)
     }
 
     /// As [`E2e::open`], with the database tuned by `tune`.
@@ -238,6 +242,7 @@ impl E2e {
             &library,
             &collections.stores,
         );
+        let playback = crate::common::playback_store(p);
         let catalog_setup = crate::common::bundles::catalog_setup_at(
             p,
             auth.users.clone(),
@@ -253,6 +258,7 @@ impl E2e {
             &library,
             collections.wired(),
             Some(&acquire),
+            playback.clone(),
         );
         let providers = Arc::new(Providers::unpaced(Arc::new(
             droppedneedle_providers::test_support::ScriptedWire::new(),
@@ -273,9 +279,9 @@ impl E2e {
             Arc::new(droppedneedle_acquire::requests::mix::MixGrantHooks::new(
                 acquire.mixer.clone(),
             )),
-            crate::common::listening_store(p),
-            droppedneedle_kernel::jobs::queue::JobQueue::new(p.db.clone(), p.clock.clone()),
+            playback,
             p.clock.clone(),
+            crate::common::history_store(p),
         )
         .expect("media bundle builds");
         let compat = droppedneedle_compat::CompatSetup::build(
@@ -286,6 +292,7 @@ impl E2e {
                 media.stream.engine.clone(),
                 library.scans.clone(),
                 &catalog_setup,
+                library.sound.clone(),
             ),
         );
         let backup_dir = p.config.root_app_dir.join("backups");
@@ -320,9 +327,12 @@ impl E2e {
                 false,
             )),
             self.runtime.checkpoint().clone(),
+            p.supervisor.clone(),
             jobs.precache_trigger(),
             crate::common::bundles::covers_at(p),
             droppedneedle::appearance::store::AppearanceStore::new(p.db.clone(), p.clock.clone()),
+            droppedneedle::admin::disk::disk_watch(p),
+            droppedneedle_kernel::problems_ring::RecentProblems::new(),
         );
         // The production plugins bundle over the scratch plugins folder,
         // launching nothing, reading GitHub through the rig's providers.
@@ -341,6 +351,14 @@ impl E2e {
             providers.github_repos.clone(),
         );
         let settings = crate::common::bundles::settings_closed(p);
+        let setup = Arc::new(droppedneedle::setup::SetupFinder::new(
+            p.http.lan_probe().clone(),
+            droppedneedle::setup::SetupCandidates::all_at("http://127.0.0.1:9"),
+            Vec::new(),
+            acquire.setup_folders.clone(),
+            p.db.clone(),
+            p.settings.live(),
+        ));
         AppState::new(
             Arc::clone(&p.ids),
             p.config.clone(),
@@ -352,6 +370,7 @@ impl E2e {
             compat,
             admin,
             settings,
+            setup,
             jobs,
             plugins,
             concerts,
@@ -518,7 +537,7 @@ fn cookie(token: &str) -> String {
 }
 
 /// Raw session token from a Set-Cookie response.
-fn set_cookie_token(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn set_cookie_token(headers: &HeaderMap) -> Option<String> {
     let value = headers.get(axum::http::header::SET_COOKIE)?.to_str().ok()?;
     let first = value.split(';').next()?.trim();
     first

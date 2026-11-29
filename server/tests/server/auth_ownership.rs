@@ -196,6 +196,27 @@ const PATH_ID_ROWS: &[(Owned, &str, &str, u16, u16)] = &[
     ),
     (
         Owned::Playlist,
+        "GET",
+        "/api/v3/playlists/{playlist_id}/request-state",
+        404,
+        404,
+    ),
+    (
+        Owned::Playlist,
+        "POST",
+        "/api/v3/playlists/{playlist_id}/request-missing",
+        404,
+        404,
+    ),
+    (
+        Owned::Playlist,
+        "POST",
+        "/api/v3/playlists/{playlist_id}/tracks/{track_id}/request-song",
+        404,
+        404,
+    ),
+    (
+        Owned::Playlist,
         "POST",
         "/api/v3/playlists/{playlist_id}/tracks",
         404,
@@ -219,6 +240,20 @@ const PATH_ID_ROWS: &[(Owned, &str, &str, u16, u16)] = &[
         Owned::Playlist,
         "PATCH",
         "/api/v3/playlists/{playlist_id}/visibility",
+        404,
+        404,
+    ),
+    (
+        Owned::Playlist,
+        "PUT",
+        "/api/v3/playlists/{playlist_id}/rotation",
+        404,
+        404,
+    ),
+    (
+        Owned::Playlist,
+        "POST",
+        "/api/v3/playlists/{playlist_id}/rotation/copy",
         404,
         404,
     ),
@@ -333,6 +368,20 @@ const PATH_ID_ROWS: &[(Owned, &str, &str, u16, u16)] = &[
         Owned::PublicPlaylist,
         "PATCH",
         "/api/v3/playlists/{playlist_id}/visibility",
+        403,
+        403,
+    ),
+    (
+        Owned::PublicPlaylist,
+        "PUT",
+        "/api/v3/playlists/{playlist_id}/rotation",
+        403,
+        403,
+    ),
+    (
+        Owned::PublicPlaylist,
+        "POST",
+        "/api/v3/playlists/{playlist_id}/rotation/copy",
         403,
         403,
     ),
@@ -626,11 +675,15 @@ const CALLER_KEYED_OPERATIONS: &[(&str, &str)] = &[
     ("GET", "/api/v3/remotes/{source}/connection"),
     ("PUT", "/api/v3/remotes/{source}/connection"),
     ("DELETE", "/api/v3/remotes/{source}/connection"),
-    (
-        "DELETE",
-        "/api/v3/discover/queue/ignored/{release_group_mbid}",
-    ),
+    ("DELETE", "/api/v3/discover/feedback/{target}/{mbid}"),
+    ("GET", "/api/v3/discover/picks/{release_group_mbid}/why"),
+    ("DELETE", "/api/v3/discover/tunings/{kind}/{target}"),
+    ("PUT", "/api/v3/discover/later/{release_group_mbid}"),
+    ("DELETE", "/api/v3/discover/later/{release_group_mbid}"),
+    ("PUT", "/api/v3/discover/stated-artists/{artist_mbid}"),
+    ("DELETE", "/api/v3/discover/stated-artists/{artist_mbid}"),
     ("PUT", "/api/v3/library/albums/{album_id}/looks-wrong"),
+    ("GET", "/api/v3/me/year-in-review/{year}"),
 ];
 
 /// Operations that take a user-owned id in the body, each driven by
@@ -647,10 +700,6 @@ const EXEMPT_READS: &[(&str, &str)] = &[
     ("/api/v3/albums/", "shared catalog albums"),
     ("/api/v3/artists/", "shared catalog artists"),
     ("/api/v3/covers/", "shared cover art"),
-    (
-        "/api/v3/discover/queue/",
-        "catalog release groups behind the discover deck",
-    ),
     (
         "/api/v3/download/local/",
         "library files, shared by everyone",
@@ -732,11 +781,6 @@ const EXACT_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "POST",
         "/api/v3/albums/{album_id}/refresh",
         "refreshes shared catalog metadata",
-    ),
-    (
-        "POST",
-        "/api/v3/discover/queue/preview/{release_group_mbid}",
-        "looks up a preview for a catalog release group",
     ),
     (
         "PUT",
@@ -1051,6 +1095,8 @@ fn body(method: &str, template: &str, ids: &Ids) -> Option<Value> {
             Some(json!({"source_type": "local"}))
         }
         ("PUT", "/api/v3/playlists/{playlist_id}/members") => Some(json!({"user_ids": []})),
+        ("PUT", "/api/v3/playlists/{playlist_id}/sync") => Some(json!({"enabled": true})),
+        ("PUT", "/api/v3/playlists/{playlist_id}/rotation") => Some(json!({"pinned": true})),
         ("PATCH", "/api/v3/playlists/{playlist_id}/visibility") => {
             Some(json!({"is_public": id("visibility") != "public"}))
         }
@@ -1059,6 +1105,9 @@ fn body(method: &str, template: &str, ids: &Ids) -> Option<Value> {
         }
         ("POST", "/api/v3/held/{entry_id}/match-spotify") => {
             Some(json!({"entry_id": "no-such-song"}))
+        }
+        ("POST", "/api/v3/playlists/{playlist_id}/request-missing") => {
+            Some(json!({"idempotency_key": uuid::Uuid::new_v4().to_string()}))
         }
         ("POST", "/api/v3/held/{entry_id}/match") => {
             Some(json!({"release_group_mbid": "00000000-0000-0000-0000-0000000000aa"}))
@@ -1905,35 +1954,517 @@ async fn caller_keyed_state_stays_with_its_caller() {
         "B's stop ended A's play: {body}"
     );
 
-    // Hidden albums: both hid the same one, and B's un-hide takes only B's.
+    // What each told Discover: both passed on the same album and hid the
+    // same artist, and B's undo takes only B's.
     let hidden_album = "6c5a1c8e-2f0b-4d8a-9b7e-3f1d2c4a5b60";
+    let hidden_artist = "7d6b2d9f-3a1c-4e9b-8c8f-4a2e3d5b6c71";
     for who in [&ada, &bob] {
         app.seed(&format!(
-            "INSERT INTO catalog_ignored_releases (user_id, release_group_mbid_lower, \
-             release_group_mbid, artist_mbid, release_name, artist_name, ignored_at) \
-             VALUES ('{}', '{hidden_album}', '{hidden_album}', '', 'Album', 'Artist', 1000)",
-            who.id
+            "INSERT INTO catalog_discover_feedback (user_id, target, target_mbid_lower, kind, \
+             release_group_mbid, release_name, artist_name, created_at) \
+             VALUES ('{id}', 'album', '{hidden_album}', 'no', '{hidden_album}', 'Album', \
+             'Artist', 1000), ('{id}', 'artist', '{hidden_artist}', 'not_artist', '', '', \
+             'Artist', 2000)",
+            id = who.id
         ))
         .await;
     }
-    let ledger = "/api/v3/discover/queue/ignored";
-    let unhide = format!("{ledger}/{hidden_album}");
-    let (status, body) = call(&app, &bob, "DELETE", &unhide, None).await;
-    ok(status, &body, "B un-hides");
-    let (status, body) = call(&app, &bob, "GET", ledger, None).await;
-    ok(status, &body, "B reads hidden albums");
-    assert_eq!(body["items"], json!([]), "B's album stays hidden: {body}");
-    let (status, body) = call(&app, &ada, "GET", ledger, None).await;
-    ok(status, &body, "A reads hidden albums");
+    let told = "/api/v3/discover/feedback";
+    let undo_album = format!("{told}/album/{hidden_album}");
+    let undo_artist = format!("{told}/artist/{hidden_artist}");
+    for undo in [&undo_album, &undo_artist] {
+        let (status, body) = call(&app, &bob, "DELETE", undo, None).await;
+        ok(status, &body, "B undoes");
+    }
+    let (status, body) = call(&app, &bob, "GET", told, None).await;
+    ok(status, &body, "B reads what B told Discover");
+    assert_eq!(body["items"], json!([]), "B's answers stay: {body}");
+    let (status, body) = call(&app, &ada, "GET", told, None).await;
+    ok(status, &body, "A reads what A told Discover");
     assert_eq!(
-        body["items"][0]["release_group_mbid"], hidden_album,
-        "B's un-hide took A's: {body}"
+        body["items"].as_array().map(|items| items
+            .iter()
+            .map(|item| item["target_mbid"].clone())
+            .collect()),
+        Some(vec![json!(hidden_artist), json!(hidden_album)]),
+        "B's undo took A's: {body}"
     );
-    let (status, body) = call(&app, &bob, "DELETE", &unhide, None).await;
-    ok(status, &body, "B un-hides again, with nothing left to take");
-    let (status, body) = call(&app, &ada, "GET", ledger, None).await;
-    ok(status, &body, "A reads hidden albums");
+    let (status, body) = call(&app, &admin, "DELETE", &undo_album, None).await;
+    ok(
+        status,
+        &body,
+        "an admin undoes their own, of which there is none",
+    );
+    let (status, body) = call(&app, &admin, "GET", told, None).await;
+    ok(status, &body, "an admin reads what they told Discover");
+    assert_eq!(
+        body["items"],
+        json!([]),
+        "an admin sees only their own: {body}"
+    );
+    let (status, body) = call(&app, &bob, "DELETE", &undo_album, None).await;
+    ok(status, &body, "B undoes again, with nothing left to take");
+    let (status, body) = call(&app, &ada, "GET", told, None).await;
+    ok(status, &body, "A reads what A told Discover");
+    assert_eq!(body["items"].as_array().map(Vec::len), Some(2), "{body}");
+
+    // A pick Discover offered A: B's events about the same album stamp
+    // nothing of A's, and A's own do.
+    app.seed(&format!(
+        "INSERT INTO catalog_discover_picks (user_id, release_group_mbid_lower, \
+         release_group_mbid, first_surface, first_offered_at, last_offered_at, evidence) \
+         VALUES ('{id}', '{hidden_album}', '{hidden_album}', 'deck', 1000, 1000, '{{}}')",
+        id = ada.id
+    ))
+    .await;
+    let seen = || {
+        app.db()
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(shown_days), 0), \
+                 COUNT(sampled_at) + COUNT(opened_at) FROM catalog_discover_picks",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .unwrap()
+    };
+    let picks = "/api/v3/discover/picks/events";
+    for event in ["shown", "sampled", "opened"] {
+        let body = json!({"release_group_mbid": hidden_album, "event": event});
+        let (status, answer) = call(&app, &bob, "POST", picks, Some(body)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "B's {event}: {answer}");
+    }
+    assert_eq!(seen(), (1, 0, 0), "B's events stamped A's pick");
+    let body = json!({"release_group_mbid": hidden_album, "event": "shown"});
+    let (status, answer) = call(&app, &ada, "POST", picks, Some(body)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "A's shown: {answer}");
+    assert_eq!(seen(), (1, 1, 0), "A's own event stamps A's pick");
+
+    // A pick in A's pool and A's "Less from this": B and an admin read no
+    // evidence of it, see none of A's tunings and undo nothing of A's.
+    let seed_artist = "8e7c3eaf-4b2d-4f9c-9d9a-5b3f4e6c7d82";
+    app.seed(&format!(
+        "INSERT INTO catalog_taste_builds (user_id, built_at, plays_counted, \
+         imported_listens_counted, artists_played, seeds, incomplete) \
+         VALUES ('{id}', 1000, 3, 0, 1, 1, 0); \
+         INSERT INTO catalog_taste_artists (user_id, artist_mbid_lower, artist_mbid, name, \
+         plays, imported_listens, months_active, weight, is_seed) \
+         VALUES ('{id}', '{seed_artist}', '{seed_artist}', 'Seed', 3, 0, 1, 1.0, 1); \
+         INSERT INTO catalog_discover_candidates (user_id, release_group_mbid_lower, rank, \
+         kind, title, artist_mbid, artist_name, credited_artist_mbids, support, \
+         group_support) VALUES ('{id}', '{hidden_album}', 0, 'new_artist', 'Album', \
+         '{hidden_artist}', 'Artist', '[]', 1.0, 1.0); \
+         INSERT INTO catalog_discover_candidate_paths (user_id, release_group_mbid_lower, \
+         path_no, kind, source, artist_mbid, artist_name, artist_plays, artist_weight, \
+         artist_albums_owned, link_strength, link_rank, link_of, named_by_labs, \
+         named_by_lastfm) VALUES ('{id}', '{hidden_album}', 0, 'seed', 'listenbrainz_labs', \
+         '{seed_artist}', 'Seed', 3, 1.0, 0, 1.0, 1, 10, 1, 0); \
+         INSERT INTO catalog_discover_tunings (user_id, kind, target, target_name, \
+         created_at) VALUES ('{id}', 'less_from_seed', '{seed_artist}', 'Seed', 1000)",
+        id = ada.id
+    ))
+    .await;
+    let why = format!("/api/v3/discover/picks/{hidden_album}/why");
+    for (who, what) in [(&bob, "B"), (&admin, "an admin")] {
+        let (status, body) = call(&app, who, "GET", &why, None).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "{what} read A's pick: {body}"
+        );
+    }
+    let (status, body) = call(&app, &ada, "GET", &why, None).await;
+    ok(status, &body, "A reads A's pick");
+    assert_eq!(body["reason"]["line"], "Close to Seed.", "{body}");
+    let tunings = "/api/v3/discover/tunings";
+    let undo_tuning = format!("{tunings}/less_from_seed/{seed_artist}");
+    for (who, what) in [(&bob, "B"), (&admin, "an admin")] {
+        let (status, body) = call(&app, who, "DELETE", &undo_tuning, None).await;
+        ok(
+            status,
+            &body,
+            &format!("{what} undoes their own, of which there is none"),
+        );
+        let (status, body) = call(&app, who, "GET", tunings, None).await;
+        ok(status, &body, &format!("{what} reads their tunings"));
+        assert_eq!(
+            body["items"],
+            json!([]),
+            "{what} sees only their own: {body}"
+        );
+    }
+    let (status, body) = call(&app, &ada, "GET", tunings, None).await;
+    ok(status, &body, "A reads A's tunings");
     assert_eq!(body["items"].as_array().map(Vec::len), Some(1), "{body}");
+
+    // A's taste: B and an admin read only their own, which is empty, say
+    // nothing about A's group and undo nothing of A's statement on it.
+    app.seed(&format!(
+        "INSERT INTO catalog_taste_groups (user_id, group_no, anchor_artist_mbid, \
+         anchor_name, share, recent_share, trend) VALUES ('{id}', 0, '{seed_artist}', \
+         'Seed', 1.0, 1.0, 'steady'); \
+         UPDATE catalog_taste_artists SET group_no = 0 WHERE user_id = '{id}'; \
+         UPDATE catalog_discover_tunings SET group_anchor_mbid = '{seed_artist}', \
+         group_label = 'Seed' WHERE user_id = '{id}'",
+        id = ada.id
+    ))
+    .await;
+    let taste = "/api/v3/discover/taste";
+    let by_group = json!({"kind": "phase", "group_no": 0});
+    for (who, what) in [(&bob, "B"), (&admin, "an admin")] {
+        let (status, body) = call(&app, who, "GET", taste, None).await;
+        ok(status, &body, &format!("{what} reads their taste"));
+        assert_eq!(
+            (&body["made_from"], &body["groups"]),
+            (&json!(null), &json!([])),
+            "{what} sees only their own: {body}"
+        );
+        let (status, body) = call(&app, who, "POST", tunings, Some(by_group.clone())).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{what} has no group 0: {body}"
+        );
+        let (status, body) = call(
+            &app,
+            who,
+            "DELETE",
+            &format!("{undo_tuning}?group=true"),
+            None,
+        )
+        .await;
+        ok(status, &body, &format!("{what} undoes no group of A's"));
+    }
+    let (status, body) = call(&app, &ada, "GET", taste, None).await;
+    ok(status, &body, "A reads A's taste");
+    assert_eq!(body["groups"][0]["anchor_name"], "Seed", "{body}");
+    assert_eq!(
+        body["groups"][0]["artists"][0]["tuning"],
+        json!({"kind": "less_from_seed", "group_anchor_mbid": seed_artist,
+            "group_label": "Seed"}),
+        "{body}"
+    );
+
+    // A's Later pile: B and an admin see none of it, and marking or
+    // removing the same album touches only their own.
+    let pile = "/api/v3/discover/later";
+    let later_album = format!("{pile}/{hidden_album}");
+    let named = json!({"title": "Album", "artist_name": "Artist"});
+    let (status, body) = call(&app, &ada, "PUT", &later_album, Some(named.clone())).await;
+    ok(status, &body, "A marks an album Later");
+    for (who, what) in [(&bob, "B"), (&admin, "an admin")] {
+        let (status, body) = call(&app, who, "GET", pile, None).await;
+        ok(status, &body, &format!("{what} reads their pile"));
+        assert_eq!(
+            body["items"],
+            json!([]),
+            "{what} sees only their own: {body}"
+        );
+        let (status, body) = call(&app, who, "DELETE", &later_album, None).await;
+        ok(
+            status,
+            &body,
+            &format!("{what} removes their own, of which there is none"),
+        );
+    }
+    let (status, body) = call(&app, &bob, "PUT", &later_album, Some(named)).await;
+    ok(status, &body, "B marks the same album");
+    let (status, body) = call(&app, &bob, "DELETE", &later_album, None).await;
+    ok(status, &body, "B removes it again");
+    let (status, body) = call(&app, &ada, "GET", pile, None).await;
+    ok(status, &body, "A reads A's pile");
+    assert_eq!(
+        body["items"][0]["album"]["musicbrainz_id"],
+        json!(hidden_album),
+        "B's and the admin's changes took A's: {body}"
+    );
+    assert_eq!(body["total"], json!(1), "{body}");
+
+    // The artists A named as ones A loves: B and an admin see none of
+    // them, and naming or removing the same artist touches only their own.
+    let stated = "/api/v3/discover/stated-artists";
+    let stated_artist = format!("{stated}/{seed_artist}");
+    let artist_named = json!({"artist_name": "Seed"});
+    let (status, body) = call(
+        &app,
+        &ada,
+        "PUT",
+        &stated_artist,
+        Some(artist_named.clone()),
+    )
+    .await;
+    ok(status, &body, "A names an artist");
+    for (who, what) in [(&bob, "B"), (&admin, "an admin")] {
+        let (status, body) = call(&app, who, "GET", stated, None).await;
+        ok(status, &body, &format!("{what} reads their named artists"));
+        assert_eq!(
+            body["items"],
+            json!([]),
+            "{what} sees only their own: {body}"
+        );
+        let (status, body) = call(&app, who, "DELETE", &stated_artist, None).await;
+        ok(
+            status,
+            &body,
+            &format!("{what} removes their own, of which there is none"),
+        );
+    }
+    let (status, body) = call(&app, &bob, "PUT", &stated_artist, Some(artist_named)).await;
+    ok(status, &body, "B names the same artist");
+    let (status, body) = call(&app, &bob, "DELETE", &stated_artist, None).await;
+    ok(status, &body, "B removes it again");
+    let (status, body) = call(&app, &ada, "GET", stated, None).await;
+    ok(status, &body, "A reads A's named artists");
+    assert_eq!(
+        body["items"][0]["artist_mbid"],
+        json!(seed_artist),
+        "B's and the admin's changes took A's: {body}"
+    );
+
+    // A's weekly set and set day: B and an admin read no set, no "dig
+    // further" and no evidence of A's pick, and choosing their own day
+    // leaves A's.
+    let set_album = "8f7c3e0a-4b2d-4f9c-9d9a-5b3f4e6c7d93";
+    let evidence = json!({
+        "release_group_mbid": set_album, "title": "Set album", "artist_name": "Artist",
+        "reason": {"kind": "your_artists", "line": "Close to Seed.", "artists": []},
+        "seeds": [], "new_to_you": {"no_plays": true, "not_in_library": true},
+        "found_by": "co_listening", "source": "listenbrainz"
+    });
+    app.seed(&format!(
+        "INSERT INTO catalog_weekly_sets (user_id, week_start_at, built_at, plays_counted, \
+         seeds, shelf_artists, shelf_albums, linked, tastes) VALUES ('{id}', 1000, 1000, 3, \
+         1, 0, 0, 0, '{{\"version\":1,\"tastes\":[]}}'); \
+         INSERT INTO catalog_weekly_set_picks (user_id, week_start_at, pick_no, \
+         release_group_mbid_lower, release_group_mbid, title, artist_mbid, artist_name, \
+         reason_line, evidence) VALUES ('{id}', 1000, 1, '{set_album}', \
+         '{set_album}', 'Set album', '{hidden_artist}', 'Artist', \
+         'Close to Seed.', '{evidence}'); \
+         INSERT INTO request_history (musicbrainz_id_lower, musicbrainz_id, artist_name, \
+         album_title, requested_at, status, user_id) VALUES ('{set_album}', '{set_album}', \
+         'Artist', 'Set album', 1000, 'pending', '{id}'); \
+         INSERT INTO request_history_requesters (user_id, musicbrainz_id_lower, requested_at) \
+         VALUES ('{id}', '{set_album}', 1000)",
+        id = ada.id
+    ))
+    .await;
+    let week = "/api/v3/discover/week";
+    let more = "/api/v3/discover/week/more";
+    let prefs = "/api/v3/discover/prefs";
+    let set_why = format!("/api/v3/discover/picks/{set_album}/why");
+    // A's past weeks and the album A kept from them: B and an admin read
+    // none of either.
+    let past_weeks = "/api/v3/discover/weeks";
+    let found = "/api/v3/discover/found";
+    for (who, what) in [(&bob, "B"), (&admin, "an admin")] {
+        let (status, body) = call(&app, who, "GET", past_weeks, None).await;
+        ok(status, &body, &format!("{what} reads their past weeks"));
+        assert_eq!(body["items"], json!([]), "{what} sees A's weeks: {body}");
+        assert_eq!(body["record"]["picked"], 0, "{what} counts A's: {body}");
+        let (status, body) = call(&app, who, "GET", found, None).await;
+        ok(status, &body, &format!("{what} reads what they kept"));
+        assert_eq!(body["items"], json!([]), "{what} sees A's kept: {body}");
+    }
+    let (status, body) = call(&app, &ada, "GET", past_weeks, None).await;
+    ok(status, &body, "A reads A's past weeks");
+    assert_eq!(
+        body["items"][0]["picks"][0]["album"]["musicbrainz_id"],
+        json!(set_album),
+        "{body}"
+    );
+    let (status, body) = call(&app, &ada, "GET", found, None).await;
+    ok(status, &body, "A reads what A kept");
+    assert_eq!(
+        body["items"][0]["release_group_mbid"],
+        json!(set_album),
+        "{body}"
+    );
+    for (who, what) in [(&bob, "B"), (&admin, "an admin")] {
+        let (status, body) = call(&app, who, "GET", week, None).await;
+        ok(status, &body, &format!("{what} reads their week"));
+        assert_eq!(
+            body["set"],
+            Value::Null,
+            "{what} sees no set of A's: {body}"
+        );
+        let (status, body) = call(&app, who, "GET", more, None).await;
+        ok(status, &body, &format!("{what} digs further"));
+        assert_eq!(
+            body["items"],
+            json!([]),
+            "{what} sees none of A's pool: {body}"
+        );
+        let (status, body) = call(&app, who, "GET", &set_why, None).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "{what} read A's set pick: {body}"
+        );
+        let chosen = json!({"set_day": "monday", "depth": "far_out", "app_playlists": true});
+        let (status, body) = call(&app, who, "PUT", prefs, Some(chosen)).await;
+        ok(
+            status,
+            &body,
+            &format!("{what} chooses their own day and depth"),
+        );
+    }
+    let (status, body) = call(&app, &bob, "PUT", prefs, Some(json!({"set_day": "monday"}))).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a day without a depth is refused: {body}"
+    );
+    let (status, body) = call(&app, &ada, "GET", week, None).await;
+    ok(status, &body, "A reads A's week");
+    assert_eq!(
+        body["set"]["picks"][0]["album"]["musicbrainz_id"],
+        json!(set_album),
+        "{body}"
+    );
+    let (status, body) = call(&app, &ada, "GET", &set_why, None).await;
+    ok(status, &body, "A reads A's set pick");
+    assert_eq!(body["reason"]["line"], "Close to Seed.", "{body}");
+    let (status, body) = call(&app, &ada, "GET", prefs, None).await;
+    ok(status, &body, "A reads A's set day");
+    assert_eq!(
+        (&body["set_day"], &body["depth"]),
+        (&json!("friday"), &json!("next_door")),
+        "B's and the admin's choices left A's: {body}"
+    );
+
+    // A's new releases, from an artist A follows: B's and an admin's lists
+    // hold none of them.
+    let followed = "9a8d4f1b-5c3e-4a0d-8e0b-6c4f5e7d8ea4";
+    let released = "0b9e5a2c-6d4f-4b1e-9f1c-7d5a6f8e9fb5";
+    app.seed(format!(
+        "INSERT INTO acquire_followed_artists (user_id, artist_mbid, artist_mbid_lower, \
+         artist_name, followed_at, updated_at) \
+         VALUES ('{id}', '{followed}', '{followed}', 'Followed', 1, 1); \
+         INSERT INTO acquire_new_release_feed (release_group_mbid_lower, release_group_mbid, \
+         artist_mbid_lower, artist_name, title, primary_type, first_release_date, \
+         discovered_at) VALUES ('{released}', '{released}', '{followed}', 'Followed', \
+         'New album', 'Album', date('now'), 1)",
+        id = ada.id
+    ))
+    .await;
+    let new_releases = "/api/v3/discover/new-releases";
+    for (who, what) in [(&bob, "B"), (&admin, "an admin")] {
+        let (status, body) = call(&app, who, "GET", new_releases, None).await;
+        ok(status, &body, &format!("{what} reads their new releases"));
+        assert_eq!(body["items"], json!([]), "{what} sees none of A's: {body}");
+    }
+    let (status, body) = call(&app, &ada, "GET", new_releases, None).await;
+    ok(status, &body, "A reads A's new releases");
+    assert_eq!(
+        body["items"][0]["album"]["musicbrainz_id"],
+        json!(released),
+        "{body}"
+    );
+
+    // A's listening history from ListenBrainz: B's and an admin's reads
+    // show none of it.
+    app.seed(format!(
+        "INSERT INTO media_imported_listens (user_id, listened_at, artist_name, track_name, \
+         imported_at) VALUES ('{id}', 1000, 'Someone', 'Song', 1000); \
+         INSERT INTO media_history_imports (user_id, state, source, updated_at) \
+         VALUES ('{id}', 'current', 'upload', 1000)",
+        id = ada.id
+    ))
+    .await;
+    let listening = "/api/v3/me/listening-history";
+    for (who, what, listens, state) in [
+        (&ada, "A", 1, json!("current")),
+        (&bob, "B", 0, Value::Null),
+        (&admin, "an admin", 0, Value::Null),
+    ] {
+        let (status, body) = call(&app, who, "GET", listening, None).await;
+        ok(status, &body, "reads their listening history");
+        assert_eq!(body["imported_listens"], listens, "{what}: {body}");
+        assert_eq!(body["state"], state, "{what}: {body}");
+    }
+    // Asking to import again acts on the caller's own history only.
+    let import = "/api/v3/me/listening-history/import";
+    for (who, what) in [(&bob, "B"), (&admin, "an admin")] {
+        let (status, body) = call(&app, who, "POST", import, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{what} has no link: {body}");
+    }
+    let (status, body) = call(&app, &ada, "GET", listening, None).await;
+    ok(status, &body, "reads their listening history");
+    assert_eq!(body["state"], "current", "A's import as it was: {body}");
+
+    // Forgetting takes the caller's history only: B's forget and an
+    // admin's leave A's pick and listens, and A's takes them.
+    let forget = "/api/v3/discover/history";
+    let a_pick = || -> i64 {
+        app.db()
+            .query_row(
+                "SELECT COUNT(*) FROM catalog_discover_picks \
+                 WHERE user_id = ?1 AND release_group_mbid_lower = ?2",
+                [ada.id.as_str(), hidden_album],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let a_listens = || -> i64 {
+        app.db()
+            .query_row(
+                "SELECT COUNT(*) FROM media_imported_listens WHERE user_id = ?1",
+                [ada.id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    for (who, what) in [(&bob, "B"), (&admin, "an admin")] {
+        let (status, answer) = call(&app, who, "DELETE", forget, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{what} forgets: {answer}");
+        assert_eq!(a_pick(), 1, "{what}'s forget took A's pick");
+        assert_eq!(a_listens(), 1, "{what}'s forget took A's listens");
+    }
+    let (status, answer) = call(&app, &ada, "DELETE", forget, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "A forgets: {answer}");
+    assert_eq!(a_pick(), 0, "A's forget takes A's pick");
+    assert_eq!(a_listens(), 0, "A's forget takes A's listens");
+
+    // A's year in review: B and an admin read only their own year, which
+    // has none of A's plays.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after 1970")
+        .as_millis();
+    app.seed(format!(
+        "INSERT INTO library_play_history (id, user_id, track_name, artist_name, played_at) \
+         VALUES ('ada-year-1', '{id}', 'One', 'Someone', {at}), \
+         ('ada-year-2', '{id}', 'Two', 'Someone', {at})",
+        id = ada.id,
+        at = now_ms - 1000
+    ))
+    .await;
+    let years = "/api/v3/me/year-in-review?zone=UTC";
+    let (status, body) = call(&app, &ada, "GET", years, None).await;
+    ok(status, &body, "A lists their years");
+    assert_eq!(body["years"][0]["plays"], 2, "{body}");
+    let year = body["years"][0]["year"].clone();
+    let review = format!("/api/v3/me/year-in-review/{year}?zone=UTC");
+    let (status, body) = call(&app, &ada, "GET", &review, None).await;
+    ok(status, &body, "A reads their year");
+    assert_eq!(body["plays"], 2, "{body}");
+    for (who, what) in [(&bob, "B"), (&admin, "an admin")] {
+        let (status, body) = call(&app, who, "GET", years, None).await;
+        ok(status, &body, &format!("{what} lists their years"));
+        assert_eq!(
+            body["years"],
+            json!([{"year": year, "plays": 0, "state": "too_few_plays"}]),
+            "{what} sees A's plays: {body}"
+        );
+        let (status, body) = call(&app, who, "GET", &review, None).await;
+        ok(status, &body, &format!("{what} reads their year"));
+        assert_eq!(body["plays"], 0, "{what} sees A's plays: {body}");
+    }
 
     // Remote-server links and folder choices, against the mock Navidrome.
     let navidrome = droppedneedle_testkit::remotes::serve_navidrome()

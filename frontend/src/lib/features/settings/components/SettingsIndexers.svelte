@@ -48,6 +48,9 @@
 	];
 	const NEW = '__new__';
 
+	// A Prowlarr address the setup guide found: its section opens with it filled in.
+	let { prowlarrSuggested }: { prowlarrSuggested?: string } = $props();
+
 	const indexersQuery = getIndexersQuery();
 	const backendQuery = getSearchBackendQuery();
 	const prowlarrQuery = getProwlarrConfigQuery();
@@ -72,7 +75,7 @@
 		const selected = backendQuery.data?.backend;
 		if (selected && !seededOpen) {
 			indexersOpen = selected === 'indexers';
-			prowlarrOpen = selected === 'prowlarr';
+			prowlarrOpen = selected === 'prowlarr' || prowlarrSuggested !== undefined;
 			seededOpen = true;
 		}
 	});
@@ -377,9 +380,9 @@
 										</div>
 									</button>
 									<label class="flex cursor-pointer items-center gap-2">
-										<span class="text-sm font-medium"
-											>{indexer.enabled ? 'Enabled' : 'Disabled'}</span
-										>
+										<span class="text-sm font-medium">
+											{indexer.enabled ? 'Enabled' : 'Disabled'}
+										</span>
 										<input
 											type="checkbox"
 											class="toggle toggle-sm toggle-primary"
@@ -469,7 +472,7 @@
 		name="usenet-backend-sections"
 	>
 		{#if prowlarrOpen}
-			<SettingsProwlarr />
+			<SettingsProwlarr suggested={prowlarrSuggested} />
 		{/if}
 	</SettingsSectionCollapse>
 </section>
@@ -542,8 +545,9 @@
 				</Button>
 			{/if}
 			<Button variant="ghost" size="sm" onclick={cancelEdit}>Cancel</Button>
-			<Button variant="primary" size="sm" onclick={saveDraft} disabled={save.isPending}>Save</Button
-			>
+			<Button variant="primary" size="sm" onclick={saveDraft} disabled={save.isPending}>
+				Save
+			</Button>
 		</div>
 	</div>
 {/snippet}

@@ -3,10 +3,14 @@
 	import { CircleCheck, CircleX, DatabaseBackup, TriangleAlert } from 'lucide-svelte';
 	import {
 		createRunBackupMutation,
+		createSaveBackupSettingsMutation,
+		getBackupSettingsQuery,
 		getBackupsQuery,
 		getRestoreReportQuery,
+		type BackupKind,
 		type BackupView
 	} from '$lib/features/settings/queries/system.svelte';
+	import { docsUrl } from '$lib/ui/docsUrl';
 	import { outsideLink } from '$lib/ui/outsideLink';
 	import { toastStore } from '$lib/stores/toast';
 	import { formatBytes } from '$lib/utils/formatting';
@@ -15,14 +19,26 @@
 	import Card from '$lib/ui/Card.svelte';
 	import Modal from '$lib/ui/Modal.svelte';
 	import QueryBoundary from '$lib/ui/QueryBoundary.svelte';
+	import SaveBar from '$lib/ui/SaveBar.svelte';
+	import TextField from '$lib/ui/TextField.svelte';
+	import ToggleRow from '$lib/ui/ToggleRow.svelte';
+	import { createSettingsSection } from '$lib/ui/settingsSection.svelte';
 
-	const RESTORE_DOCS =
-		'https://github.com/DroppedNeedle/DroppedNeedle/blob/main/docs/reverse-proxy-and-security.md#backups';
-	const STORAGE_DOCS =
-		'https://github.com/DroppedNeedle/DroppedNeedle/blob/main/docs/configuration.md#storage-and-permissions';
+	const RESTORE_DOCS = docsUrl('backups-and-restore', 'restoring-a-backup');
+	const STORAGE_DOCS = docsUrl('configuration', 'storage-and-permissions');
 
 	const backupsQuery = getBackupsQuery();
 	const runBackup = createRunBackupMutation();
+	const settings = createSettingsSection(
+		getBackupSettingsQuery(),
+		createSaveBackupSettingsMutation()
+	);
+
+	const KIND_LABELS: Record<BackupKind, string> = {
+		scheduled: 'Nightly',
+		manual: 'By hand',
+		pre_upgrade: 'Before upgrade'
+	};
 
 	let checking = $state<string | null>(null);
 	let checkOpen = $state(false);
@@ -40,6 +56,7 @@
 
 	function details(backup: BackupView): string {
 		return [
+			KIND_LABELS[backup.kind],
 			backup.created_at_unix != null ? formatDate(backup.created_at_unix) : null,
 			formatBytes(backup.size_bytes),
 			backup.user_version != null ? `Schema ${backup.user_version}` : null
@@ -71,7 +88,13 @@
 
 <div class="space-y-5">
 	<SettingsPaneHeader title="Backups" description="Copies of the database, settings included.">
-		{#if backupsQuery.data}<p>The newest {backupsQuery.data.keep} are kept.</p>{/if}
+		{#if backupsQuery.data}
+			{@const keep = backupsQuery.data.keep}
+			<p>
+				Kept: {keep.daily} daily, {keep.weekly} weekly, {keep.pre_upgrade} before an upgrade,
+				{keep.manual} by hand.
+			</p>
+		{/if}
 		{#snippet actions()}
 			<AsyncButton variant="primary" size="display-sm" icon={DatabaseBackup} onclick={backUpNow}>
 				Back up now
@@ -89,12 +112,38 @@
 						class="link whitespace-nowrap"
 						href={outsideLink(STORAGE_DOCS)}
 						target="_blank"
-						rel="noopener noreferrer">How to move it</a
+						rel="noopener noreferrer"
 					>
+						How to move it
+					</a>
 				</p>
 			</div>
 		</div>
 	{/if}
+	<Card variant="bordered" padding="md">
+		<QueryBoundary query={settings} what="the nightly backup setting">
+			{#snippet children(draft)}
+				<div class="space-y-4">
+					<ToggleRow
+						label="Back up every night"
+						description="Once a day, while the server runs."
+						bind:checked={draft.nightly}
+						disabled={settings.saving}
+					/>
+					<TextField
+						label="Second folder"
+						help="Optional. Each backup is also copied here. Use an empty folder on another disk. The key file is not copied, so keep it safe yourself."
+						placeholder="/backups"
+						mono
+						bind:value={draft.second_folder}
+						error={settings.fieldError('second_folder')}
+						disabled={settings.saving}
+					/>
+					<SaveBar {...settings.bar} />
+				</div>
+			{/snippet}
+		</QueryBoundary>
+	</Card>
 	<Card variant="bordered" padding="md">
 		<QueryBoundary
 			query={backupsQuery}
@@ -132,8 +181,10 @@
 				class="link whitespace-nowrap"
 				href={outsideLink(RESTORE_DOCS)}
 				target="_blank"
-				rel="noopener noreferrer">How to restore</a
+				rel="noopener noreferrer"
 			>
+				How to restore
+			</a>
 		</p>
 	</Card>
 </div>

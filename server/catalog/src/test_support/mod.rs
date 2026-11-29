@@ -28,6 +28,62 @@ use crate::artwork::local::LocalArtwork;
 use crate::artwork::{ArtistImageCandidates, ArtistImageSource, ArtworkService};
 use crate::concerts::sweep::ConcertsSweep;
 
+/// The pick record's daily job for `user_id` at `now_ms`, run outside a
+/// job. Answers how many rows the retention removed.
+pub async fn refresh_pick_outcomes(
+    db: &droppedneedle_kernel::db::Db,
+    user_id: &str,
+    now_ms: i64,
+) -> Result<usize, droppedneedle_kernel::jobs::queue::JobError> {
+    crate::discover::record::outcomes::run(db, user_id, now_ms, |_| Ok(())).await
+}
+
+/// A mixes run for `user_id` claimed before they forget their history: it
+/// begins, the forget runs, then `between`, then the run writes what it
+/// built.
+pub async fn mixes_across_a_forget(
+    deps: &crate::discover::services::DiscoverDeps,
+    user_id: &str,
+    between: impl std::future::Future<Output = ()>,
+) -> Result<(), String> {
+    let began = deps.mixes.forgets_now(user_id);
+    crate::discover::forget::forget(deps, user_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    between.await;
+    deps.mixes
+        .run_from(user_id, began, |_| Ok(()))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// `user_id`'s seed artists at `now_ms`, heaviest first, as a page build
+/// weighs them from `listening` and `db` under the default settings: each
+/// one's MusicBrainz id.
+pub async fn seed_artists(
+    listening: &crate::discover::listening::ListeningData,
+    db: &droppedneedle_kernel::db::Db,
+    user_id: &str,
+    now_ms: i64,
+) -> Vec<String> {
+    use crate::discover::queue::{QueueSettings, build::BuildContext, store::QueueDb};
+    let policy = listening.policy(user_id).await;
+    let settings = QueueSettings::from_advanced(&Default::default());
+    let queue_db = QueueDb::new(db.clone());
+    let ctx = BuildContext {
+        listening,
+        db: &queue_db,
+        settings: &settings,
+        ask: crate::discover::listening::Ask::person(),
+        now_ms,
+    };
+    crate::discover::queue::seeds::weighted_seeds(&ctx, user_id, policy.user(), policy.listening())
+        .await
+        .into_iter()
+        .filter_map(|seed| seed.artist.mbid)
+        .collect()
+}
+
 /// Every `sql.rs` of this crate, one line each, for the schema test.
 pub fn statement_files() -> Vec<StatementFile> {
     vec![
@@ -35,12 +91,15 @@ pub fn statement_files() -> Vec<StatementFile> {
         // Fork: the source cover fallback.
         crate::artwork::source_covers::sql::registered(),
         crate::collections::sql::registered(),
+        crate::collections::rotation::sql::registered(),
         crate::concerts::sql::registered(),
+        crate::discover::engine::sql::registered(),
         crate::discover::sql::registered(),
         crate::local::sql::registered(),
         // Fork: artist pages on stand-in ids.
         crate::metadata::source_artist::sql::registered(),
         crate::search::sql::registered(),
+        crate::year::sql::registered(),
         crate::youtube::sql::registered(),
     ]
 }

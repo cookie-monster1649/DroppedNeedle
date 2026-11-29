@@ -282,7 +282,7 @@ async fn envelopes_are_byte_exact() {
         (
             unsigned(&rig, "GET", "getOpenSubsonicExtensions", &[]).await,
             "application/xml",
-            format!("{ok}><openSubsonicExtensions name=\"apiKeyAuthentication\"><versions>1</versions></openSubsonicExtensions><openSubsonicExtensions name=\"formPost\"><versions>1</versions></openSubsonicExtensions><openSubsonicExtensions name=\"transcodeOffset\"><versions>1</versions></openSubsonicExtensions><openSubsonicExtensions name=\"songLyrics\"><versions>1</versions></openSubsonicExtensions><openSubsonicExtensions name=\"playbackReport\"><versions>1</versions></openSubsonicExtensions><openSubsonicExtensions name=\"indexBasedQueue\"><versions>1</versions></openSubsonicExtensions><openSubsonicExtensions name=\"transcoding\"><versions>1</versions></openSubsonicExtensions></subsonic-response>"),
+            format!("{ok}><openSubsonicExtensions name=\"apiKeyAuthentication\"><versions>1</versions></openSubsonicExtensions><openSubsonicExtensions name=\"formPost\"><versions>1</versions></openSubsonicExtensions><openSubsonicExtensions name=\"transcodeOffset\"><versions>1</versions></openSubsonicExtensions><openSubsonicExtensions name=\"songLyrics\"><versions>1</versions><versions>2</versions></openSubsonicExtensions><openSubsonicExtensions name=\"playbackReport\"><versions>1</versions></openSubsonicExtensions><openSubsonicExtensions name=\"indexBasedQueue\"><versions>1</versions></openSubsonicExtensions><openSubsonicExtensions name=\"transcoding\"><versions>1</versions></openSubsonicExtensions></subsonic-response>"),
         ),
         (
             unsigned(&rig, "GET", "ping", &[]).await,
@@ -460,7 +460,8 @@ async fn error_codes() {
         ("startScan", vec![], 50),
         ("getTopSongs", vec![("artist", "Nobody")], 70),
         ("getSimilarSongs", vec![("id", "ar-nope")], 70),
-        ("getSimilarSongs", vec![("id", one)], 70),
+        ("getSimilarSongs", vec![("id", "tr-nope")], 70),
+        ("getSimilarSongs", vec![("id", "ge-rock")], 70),
         (
             "getTranscodeStream",
             vec![("mediaId", one), ("mediaType", "song")],
@@ -518,6 +519,521 @@ async fn error_codes() {
     rig.stop().await;
 }
 
+/// Track radio (Music Assistant sends a song id): a song or album id stands
+/// for its album artist, so both answer the songs the artist's own id does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn similar_songs_take_a_song_or_album_id() {
+    let rig = CompatApp::start("compat-sub-similar").await;
+    let client = Client::player(&rig);
+    let ids = Ids::read(&client).await;
+    let titles = |answer: Value| {
+        let mut titles: Vec<String> = answer["similarSongs"]["song"]
+            .as_array()
+            .expect("songs")
+            .iter()
+            .map(|song| song["title"].as_str().expect("title").to_owned())
+            .collect();
+        titles.sort();
+        titles
+    };
+    let by_artist = titles(
+        client
+            .ok("getSimilarSongs", &[("id", &ids.artist("Radiohead"))])
+            .await,
+    );
+    assert_eq!(by_artist, ["Airbag", "Paranoid Android"]);
+    for id in [ids.song("Airbag"), ids.album("OK Computer")] {
+        let answer = client.ok("getSimilarSongs", &[("id", &id)]).await;
+        assert_eq!(titles(answer), by_artist, "{id}");
+    }
+    rig.stop().await;
+}
+
+/// The library's six tracks planted around Airbag, at these angles: their
+/// distances from it are 0.0038, 0.0055, 0.0152 and 0.0219, and Paranoid
+/// Android, at 60 degrees, is past the cut-off. 桃源へ is left out of
+/// `planted` so a test can plant it last.
+const SOUNDS: [(&str, f64); 5] = [
+    ("Airbag", 0.0),
+    ("Teardrop", 5.0),
+    ("One", -6.0),
+    ("Song A", 10.0),
+    ("Paranoid Android", 60.0),
+];
+const LAST_SOUND: (&str, f64) = ("桃源へ", -12.0);
+
+/// The titles of a list of songs, in order.
+fn titles_of(songs: &Value) -> Vec<String> {
+    songs
+        .as_array()
+        .map(|songs| {
+            songs
+                .iter()
+                .map(|song| song["title"].as_str().expect("title").to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The extension names `getOpenSubsonicExtensions` lists.
+async fn extension_names(rig: &CompatApp) -> Vec<String> {
+    let answer = unsigned(rig, "GET", "getOpenSubsonicExtensions", &[("f", "json")]).await;
+    let body: Value = serde_json::from_slice(&answer.body).expect("json answer");
+    body["subsonic-response"]["openSubsonicExtensions"]
+        .as_array()
+        .expect("extensions")
+        .iter()
+        .map(|extension| extension["name"].as_str().expect("name").to_owned())
+        .collect()
+}
+
+/// While sound analysis is off, or has analysed fewer than nine in ten of
+/// the library's tracks (five of six here), the sound endpoints are unknown
+/// methods, the extension is not listed and similar songs answer the album
+/// artist's tracks. Once it covers nine in ten: similar songs walk by sound from the song, getSonicSimilarTracks
+/// lists the nearest first with `1 - distance`, findSonicPath starts and
+/// ends on the songs it was given, and both answer the shapes pinned in
+/// `subsonic_sonic_match.json` (JSON) and `subsonic_sonic_match_xml.json`
+/// (Navidrome's XML).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sound_answers_similar_songs_and_the_sonic_endpoints() {
+    use crate::common::compat::{Trace, assert_golden};
+
+    let rig = CompatApp::start("compat-sub-sound").await;
+    let client = Client::player(&rig);
+    let ids = Ids::read(&client).await;
+    let airbag = ids.song("Airbag");
+    let not_served = |answer: Answer, case: &str| {
+        assert_eq!(
+            (answer.status, answer.content_type()),
+            (StatusCode::NOT_FOUND, "text/plain"),
+            "{case}"
+        );
+    };
+    let sorted = |mut titles: Vec<String>| {
+        titles.sort();
+        titles
+    };
+    let fallback = ["Airbag", "Paranoid Android"];
+
+    for (title, degrees) in SOUNDS {
+        rig.plant_sound(title, degrees).await;
+    }
+    for on in [false, true] {
+        rig.set_sound_analysis(on).await;
+        assert!(
+            !extension_names(&rig)
+                .await
+                .contains(&"sonicSimilarity".to_owned()),
+            "listed while on is {on} and five of six tracks are analysed"
+        );
+        not_served(
+            client
+                .get("getSonicSimilarTracks", &[("id", &airbag)])
+                .await,
+            "similar tracks not served",
+        );
+        let answer = client.ok("getSimilarSongs", &[("id", &airbag)]).await;
+        assert_eq!(
+            sorted(titles_of(&answer["similarSongs"]["song"])),
+            fallback,
+            "the album artist's songs while on is {on}"
+        );
+    }
+
+    rig.set_sound_analysis(false).await;
+    rig.plant_sound(LAST_SOUND.0, LAST_SOUND.1).await;
+    rig.set_sound_analysis(true).await;
+    assert!(
+        extension_names(&rig)
+            .await
+            .contains(&"sonicSimilarity".to_owned()),
+        "listed once nine in ten are analysed"
+    );
+    for endpoint in ["getSonicSimilarTracks", "findSonicPath"] {
+        let answer = unsigned(&rig, "GET", endpoint, &[("id", &airbag)]).await;
+        assert_code(&answer, 10, &format!("{endpoint} without credentials"));
+    }
+    let walked = ["Teardrop", "Song A", "One", "桃源へ"];
+    for (endpoint, key) in [
+        ("getSimilarSongs", "similarSongs"),
+        ("getSimilarSongs2", "similarSongs2"),
+    ] {
+        let answer = client.ok(endpoint, &[("id", &airbag)]).await;
+        assert_eq!(titles_of(&answer[key]["song"]), walked, "{endpoint}");
+    }
+    let answer = client
+        .ok("getSimilarSongs", &[("id", &ids.song("Paranoid Android"))])
+        .await;
+    assert_eq!(
+        sorted(titles_of(&answer["similarSongs"]["song"])),
+        fallback,
+        "nothing near enough answers the album artist's songs"
+    );
+
+    let mut trace = Trace::new(&rig);
+    let auth = rig.subsonic_auth("golden");
+    let nearest = trace
+        .get(
+            &crate::common::compat::rest(&format!("getSonicSimilarTracks?id={airbag}"), &auth),
+            &[],
+        )
+        .await;
+    let matches = &nearest["subsonic-response"]["sonicMatch"];
+    assert_eq!(
+        matches
+            .as_array()
+            .expect("matches")
+            .iter()
+            .map(|found| found["entry"]["title"].as_str().expect("title"))
+            .collect::<Vec<_>>(),
+        ["Teardrop", "One", "Song A", "桃源へ"],
+        "nearest first"
+    );
+    assert!(
+        (matches[0]["similarity"].as_f64().expect("similarity") - 0.9962).abs() < 1e-4,
+        "{matches}"
+    );
+    let path = trace
+        .get(
+            &crate::common::compat::rest(
+                &format!(
+                    "findSonicPath?startSongId={airbag}&endSongId={}&count=3",
+                    ids.song("桃源へ")
+                ),
+                &auth,
+            ),
+            &[],
+        )
+        .await;
+    let steps = &path["subsonic-response"]["sonicMatch"];
+    assert_eq!(
+        steps
+            .as_array()
+            .expect("path")
+            .iter()
+            .map(|found| found["entry"]["title"].as_str().expect("title"))
+            .collect::<Vec<_>>(),
+        ["Airbag", "One", "桃源へ"],
+        "the path starts and ends on the songs given"
+    );
+    assert_eq!(steps[0]["similarity"], json!(1.0), "{steps}");
+    assert_golden("subsonic_sonic_match.json", &trace.body());
+
+    let id = regex::Regex::new("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+        .expect("id pattern");
+    let time = regex::Regex::new(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z").expect("time");
+    for (method, form) in [("GET", false), ("POST", true)] {
+        let pairs = [("id", airbag.as_str()), ("count", "1")];
+        let answer = if form {
+            client.form("getSonicSimilarTracks", &pairs).await
+        } else {
+            client.get("getSonicSimilarTracks", &pairs).await
+        };
+        assert_eq!(answer.content_type(), "application/xml", "{method}");
+        let xml = answer.text().replace(
+            &format!("serverVersion=\"{}\"", env!("CARGO_PKG_VERSION")),
+            "serverVersion=\"<version>\"",
+        );
+        let xml = time.replace_all(&xml, "<time>");
+        let xml = id.replace_all(&xml, "<id>");
+        assert_golden("subsonic_sonic_match_xml.json", &json!({ "xml": xml }));
+    }
+    rig.stop().await;
+}
+
+/// getArtistInfo lists, from the similar-artists answer Discover keeps,
+/// only the artists the library holds, in that answer's order (score over
+/// listeners, so the famous U2 goes after Massive Attack), in each
+/// endpoint's shape. An artist with no kept answer lists none, and asking
+/// records nothing as wanted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn artist_info_lists_the_library_artists_kept_as_similar() {
+    const RADIOHEAD: &str = "a74b1b7f-71a5-4011-9441-d0b5e4122711";
+    const U2: &str = "a3cb23fc-acd3-4ce0-8f36-1e5aa6a18432";
+    const MASSIVE_ATTACK: &str = "10adbe5e-a2c0-4bf3-8249-2b4cbf6e6ca8";
+    const ELSEWHERE: &str = "00000000-0000-4000-8000-0000000000aa";
+    let rig = CompatApp::start("compat-sub-similar-artists").await;
+    let client = Client::player(&rig);
+    let ids = Ids::read(&client).await;
+    for (name, mbid) in [
+        ("Radiohead", RADIOHEAD),
+        ("U2", U2),
+        ("Massive Attack", MASSIVE_ATTACK),
+    ] {
+        rig.app
+            .seed_with(
+                "INSERT OR REPLACE INTO local_artist_external_identities \
+                 (local_artist_id, provider, provider_artist_id, decision_source, selected_at) \
+                 SELECT id, 'musicbrainz', ?2, 'manual', 1000 FROM local_artists \
+                 WHERE display_name = ?1",
+                [name, mbid],
+            )
+            .await;
+    }
+    rig.app
+        .seed(format!(
+            "INSERT INTO catalog_fact_fetches (artist_mbid, kind, source, outcome, fetched_at, \
+             due_at, read_at) VALUES ('{RADIOHEAD}', 'neighbours', 'listenbrainz_labs', \
+             'found', 1, 1, 1);
+             INSERT INTO catalog_artist_neighbours (artist_mbid, source, rank, neighbour_mbid, \
+             neighbour_name, score) VALUES \
+             ('{RADIOHEAD}', 'listenbrainz_labs', 0, '{U2}', 'U2', 1.0), \
+             ('{RADIOHEAD}', 'listenbrainz_labs', 1, '{ELSEWHERE}', 'Elsewhere', 0.9), \
+             ('{RADIOHEAD}', 'listenbrainz_labs', 2, '{MASSIVE_ATTACK}', 'Massive Attack', 0.5);
+             INSERT INTO catalog_fact_fetches (artist_mbid, kind, source, outcome, fetched_at, \
+             due_at, read_at) VALUES ('{U2}', 'listeners', 'listenbrainz', 'found', 1, 1, 1), \
+             ('{ELSEWHERE}', 'listeners', 'listenbrainz', 'found', 1, 1, 1), \
+             ('{MASSIVE_ATTACK}', 'listeners', 'listenbrainz', 'found', 1, 1, 1);
+             INSERT INTO catalog_artist_listeners (artist_mbid, listeners, listens) VALUES \
+             ('{U2}', 1000000, 1), ('{ELSEWHERE}', 100, 1), ('{MASSIVE_ATTACK}', 10000, 1);"
+        ))
+        .await;
+    let fetch_rows = || {
+        rig.app
+            .db()
+            .query_row("SELECT COUNT(*) FROM catalog_fact_fetches", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("fetch rows count")
+    };
+    let names = |answer: &Value, key: &str| -> Vec<String> {
+        answer[key]["similarArtist"]
+            .as_array()
+            .expect("similar artists")
+            .iter()
+            .map(|artist| artist["name"].as_str().expect("name").to_owned())
+            .collect()
+    };
+    let radiohead = ids.artist("Radiohead");
+    let info2 = client.ok("getArtistInfo2", &[("id", &radiohead)]).await;
+    assert_eq!(names(&info2, "artistInfo2"), ["Massive Attack", "U2"]);
+    assert_eq!(
+        info2["artistInfo2"]["similarArtist"][0]["id"],
+        json!(ids.artist("Massive Attack"))
+    );
+    assert!(
+        info2["artistInfo2"]["similarArtist"][0]["albumCount"].is_number(),
+        "an ID3 artist: {info2}"
+    );
+    let info = client.ok("getArtistInfo", &[("id", &radiohead)]).await;
+    assert_eq!(names(&info, "artistInfo"), ["Massive Attack", "U2"]);
+    assert!(
+        info["artistInfo"]["similarArtist"][0]["albumCount"].is_null(),
+        "a file-structure artist: {info}"
+    );
+    let one = client
+        .ok("getArtistInfo2", &[("id", &radiohead), ("count", "1")])
+        .await;
+    assert_eq!(names(&one, "artistInfo2"), ["Massive Attack"]);
+    let before = fetch_rows();
+    let u2 = client
+        .ok("getArtistInfo2", &[("id", &ids.artist("U2"))])
+        .await;
+    assert_eq!(names(&u2, "artistInfo2"), Vec::<String>::new());
+    assert_eq!(fetch_rows(), before, "nothing is wanted for U2");
+    rig.stop().await;
+}
+
+/// OpenSubsonic requires a start on every line of a synced set, and Music
+/// Assistant drops its whole track sync on a line without one: synced
+/// lyrics with an untimed line go out unsynced, with no times at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn synced_lyrics_with_an_untimed_line_go_out_unsynced() {
+    let rig = CompatApp::start("compat-sub-untimed-lyrics").await;
+    std::fs::write(
+        rig.app
+            .config
+            .root_app_dir
+            .join("music/Radiohead/OK Computer/01 Airbag.lrc"),
+        "[00:00.50]A line with its time\nA line without one\n",
+    )
+    .expect("lyrics file writes");
+    rig.app.scan_library().await;
+    rig.wait_for_lyrics_mark("Airbag").await;
+    let client = Client::player(&rig);
+    let airbag = Ids::read(&client).await.song("Airbag");
+    for enhanced in ["false", "true"] {
+        let answer = client
+            .ok(
+                "getLyricsBySongId",
+                &[("id", &airbag), ("enhanced", enhanced)],
+            )
+            .await;
+        let structured = &answer["lyricsList"]["structuredLyrics"][0];
+        assert_eq!(structured["synced"], json!(false), "{answer}");
+        assert_eq!(
+            structured["line"],
+            json!([
+                {"value": "A line with its time"},
+                {"value": "A line without one"},
+            ]),
+            "{answer}"
+        );
+        assert!(
+            structured
+                .get("cueLine")
+                .is_none_or(|cues| cues.as_array().is_some_and(Vec::is_empty)),
+            "{answer}"
+        );
+    }
+    rig.stop().await;
+}
+
+/// A playlist an app sees as two songs, S1 and S2, holding four entries
+/// `[H1, S1, H2, S2]`: H1 waits for a download (no library file) and H2's
+/// file is gone. A Spotify source row names S1. Returns its Subsonic id
+/// and the entry ids in that order.
+async fn hidden_songs_playlist(rig: &CompatApp, ids: &Ids, name: &str) -> (String, [String; 4]) {
+    let client = Client::player(rig);
+    let songs = ["Airbag", "One", "Teardrop", "Paranoid Android"].map(|title| ids.song(title));
+    let mut pairs = vec![("name", name)];
+    pairs.extend(songs.iter().map(|song| ("songId", song.as_str())));
+    let made = client.ok("createPlaylist", &pairs).await;
+    let playlist = id_of(&made["playlist"]);
+    let pid = playlist.trim_start_matches("pl-").to_owned();
+    let entries = entry_order(rig, &pid);
+    let [h1, s1, h2, s2]: [String; 4] = entries.try_into().expect("four entries");
+    rig.app
+        .seed(format!(
+            "UPDATE catalog_playlist_tracks SET library_file_id = NULL, album_id = NULL, \
+             source_type = 'youtube' WHERE id = '{h1}'; \
+             UPDATE catalog_playlist_tracks SET library_file_id = 'gone-file' WHERE id = '{h2}'; \
+             INSERT INTO catalog_playlist_source_songs (playlist_id, source_song_id, entry_id, \
+             seen_at) VALUES ('{pid}', 'spotify-song-1', '{s1}', 1)"
+        ))
+        .await;
+    let shown = client.ok("getPlaylist", &[("id", &playlist)]).await;
+    let titles: Vec<&str> = shown["playlist"]["entry"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| entry["title"].as_str().expect("title"))
+        .collect();
+    assert_eq!(
+        titles,
+        ["One", "Paranoid Android"],
+        "the app sees S1 and S2"
+    );
+    (playlist, [h1, s1, h2, s2])
+}
+
+/// The entry ids of playlist `pid`, in order.
+fn entry_order(rig: &CompatApp, pid: &str) -> Vec<String> {
+    let db = rig.app.db();
+    let mut stmt = db
+        .prepare("SELECT id FROM catalog_playlist_tracks WHERE playlist_id = ?1 ORDER BY position")
+        .expect("prepares");
+    stmt.query_map([pid], |row| row.get(0))
+        .expect("reads")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+}
+
+/// The entry playlist `pid`'s Spotify source row points at.
+fn source_entry(rig: &CompatApp, pid: &str) -> Option<String> {
+    rig.app
+        .db()
+        .query_row(
+            "SELECT entry_id FROM catalog_playlist_source_songs WHERE playlist_id = ?1",
+            [pid],
+            |row| row.get(0),
+        )
+        .expect("source row reads")
+}
+
+/// A Subsonic app's playlist edits count only the songs it is shown, so
+/// songs waiting for a download and entries whose file is gone are never
+/// removed or moved by them. Removing index 0 removes S1, and an index
+/// past the shown list removes nothing. A rewrite keeps the hidden entries
+/// at their places and the kept songs' entry ids (and so their source
+/// rows), by the owner or by an editor, and dropping a song deletes only
+/// its entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn playlist_edits_change_only_the_songs_an_app_sees() {
+    let rig = CompatApp::start("compat-sub-hidden-songs").await;
+    let owner = Client::player(&rig);
+    let ids = Ids::read(&owner).await;
+    let (one, paranoid) = (ids.song("One"), ids.song("Paranoid Android"));
+    let pid = |playlist: &str| playlist.trim_start_matches("pl-").to_owned();
+
+    let (playlist, [h1, _, h2, s2]) = hidden_songs_playlist(&rig, &ids, "Remove first").await;
+    owner
+        .ok(
+            "updatePlaylist",
+            &[("playlistId", &playlist), ("songIndexToRemove", "0")],
+        )
+        .await;
+    assert_eq!(
+        entry_order(&rig, &pid(&playlist)),
+        [h1.as_str(), h2.as_str(), s2.as_str()]
+    );
+
+    let (playlist, entries) = hidden_songs_playlist(&rig, &ids, "Remove past").await;
+    owner
+        .ok(
+            "updatePlaylist",
+            &[("playlistId", &playlist), ("songIndexToRemove", "2")],
+        )
+        .await;
+    assert_eq!(entry_order(&rig, &pid(&playlist)), entries);
+
+    let (playlist, [h1, s1, h2, s2]) = hidden_songs_playlist(&rig, &ids, "Reversed").await;
+    owner
+        .ok(
+            "createPlaylist",
+            &[
+                ("playlistId", &playlist),
+                ("songId", &paranoid),
+                ("songId", &one),
+            ],
+        )
+        .await;
+    assert_eq!(
+        entry_order(&rig, &pid(&playlist)),
+        [h1.as_str(), s2.as_str(), h2.as_str(), s1.as_str()]
+    );
+    assert_eq!(source_entry(&rig, &pid(&playlist)).as_ref(), Some(&s1));
+
+    let (playlist, [h1, s1, h2, _]) = hidden_songs_playlist(&rig, &ids, "Dropped").await;
+    owner
+        .ok(
+            "createPlaylist",
+            &[("playlistId", &playlist), ("songId", &one)],
+        )
+        .await;
+    assert_eq!(
+        entry_order(&rig, &pid(&playlist)),
+        [h1.as_str(), s1.as_str(), h2.as_str()]
+    );
+
+    let (playlist, [h1, s1, h2, s2]) = hidden_songs_playlist(&rig, &ids, "Edited").await;
+    let editor = Client::admin(&rig).await;
+    rig.app
+        .seed(format!(
+            "INSERT INTO catalog_playlist_members (playlist_id, user_id, can_edit, added_at) \
+             SELECT '{}', id, 1, 1 FROM auth_users WHERE username = 'admin'",
+            pid(&playlist)
+        ))
+        .await;
+    editor
+        .ok(
+            "createPlaylist",
+            &[
+                ("playlistId", &playlist),
+                ("songId", &paranoid),
+                ("songId", &one),
+            ],
+        )
+        .await;
+    assert_eq!(
+        entry_order(&rig, &pid(&playlist)),
+        [h1.as_str(), s2.as_str(), h2.as_str(), s1.as_str()]
+    );
+    assert_eq!(source_entry(&rig, &pid(&playlist)).as_ref(), Some(&s1));
+    rig.stop().await;
+}
+
 /// Syncing clients page search3 through its counts. Artist and album counts of
 /// 1000 and a song count of 2000 answer ok at offsets 0 and 1000; one past the
 /// cap is the parameter error, never a shorter page.
@@ -543,6 +1059,120 @@ async fn search3_counts_go_up_to_the_cap() {
         .get("search3", &[("query", ""), ("artistCount", "2001")])
         .await;
     assert_code(&over, 10, "artistCount above the cap");
+    rig.stop().await;
+}
+
+/// Deezer and MusicBrainz as a song link sees them: Deezer's recorded
+/// track 13791930 (ISRC USGF19942501), and a recording search that names
+/// `rec-link-one` for that ISRC and nothing for any other query.
+async fn song_link_server() -> (String, droppedneedle_testkit::usenet::ServerGuard) {
+    use axum::extract::Query;
+    use axum::http::header::CONTENT_TYPE;
+    use axum::response::IntoResponse;
+    use std::collections::HashMap;
+
+    let deezer = || async {
+        (
+            [(CONTENT_TYPE, "application/json")],
+            include_str!("../fixtures/deezer/track.json"),
+        )
+            .into_response()
+    };
+    let recordings = |Query(query): Query<HashMap<String, String>>| async move {
+        let found = query.get("query").map(String::as_str) == Some("isrc:USGF19942501");
+        let hits = if found {
+            json!([{
+                "id": "rec-link-one",
+                "score": 100,
+                "title": "One",
+                "length": 276_000,
+                "artist-credit": [{"name": "U2", "artist": {"id": "artist-u2", "name": "U2"}}],
+                "releases": [{
+                    "id": "rel-link-one",
+                    "title": "Achtung Baby",
+                    "status": "Official",
+                    "release-group": {"id": "rg-link-one", "title": "Achtung Baby", "primary-type": "Album"},
+                }],
+            }])
+        } else {
+            json!([])
+        };
+        (
+            [(CONTENT_TYPE, "application/json")],
+            json!({"count": hits.as_array().map_or(0, Vec::len), "offset": 0, "recordings": hits})
+                .to_string(),
+        )
+            .into_response()
+    };
+    let router = axum::Router::new()
+        .route("/deezer/track/13791930", axum::routing::get(deezer))
+        // The app reads MusicBrainz through BrainzMash, its default source.
+        .route("/brainzmash/recording", axum::routing::get(recordings));
+    droppedneedle_testkit::usenet::serve_loopback(router)
+        .await
+        .expect("song link server starts")
+}
+
+/// An app searching a song link gets the library's copy of the song it
+/// names, and no artists or albums; a link MusicBrainz knows nothing for
+/// finds nothing, never a text search of the link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search3_finds_a_song_links_library_copy() {
+    let (origin, _server) = song_link_server().await;
+    let rig =
+        CompatApp::start_with("compat-sub-song-link", crate::common::outbound_at(&origin)).await;
+    rig.app
+        .seed(
+            "UPDATE local_tracks SET embedded_recording_mbid = 'rec-link-one' \
+             WHERE relative_path = 'U2/Achtung Baby/03 One.mp3'; \
+             UPDATE local_track_external_identities SET recording_mbid = 'rec-link-one' \
+             WHERE local_track_id = (SELECT id FROM local_tracks \
+             WHERE relative_path = 'U2/Achtung Baby/03 One.mp3')",
+        )
+        .await;
+    let client = Client::player(&rig);
+
+    let found = client
+        .ok(
+            "search3",
+            &[(
+                "query",
+                "https://www.deezer.com/track/13791930?utm_source=x",
+            )],
+        )
+        .await;
+    let result = &found["searchResult3"];
+    let titles: Vec<&str> = result["song"]
+        .as_array()
+        .map(|songs| {
+            songs
+                .iter()
+                .filter_map(|song| song["title"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(titles, vec!["One"], "{found}");
+    assert!(
+        result["artist"].as_array().is_none_or(Vec::is_empty),
+        "{found}"
+    );
+    assert!(
+        result["album"].as_array().is_none_or(Vec::is_empty),
+        "{found}"
+    );
+
+    let other = client
+        .ok(
+            "search3",
+            &[("query", "https://www.deezer.com/track/99999999999")],
+        )
+        .await;
+    assert!(
+        other["searchResult3"]["song"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "{other}"
+    );
     rig.stop().await;
 }
 
@@ -588,9 +1218,23 @@ async fn response_shapes() {
              WHERE relative_path = 'U2/Achtung Baby/03 One.mp3'",
         )
         .await;
+    // Word-timed lyrics beside Teardrop: two singers, background vocals and
+    // a French translation.
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/library/lyrics_words.ttml"),
+        rig.app
+            .config
+            .root_app_dir
+            .join("music/Massive Attack/Mezzanine/04 Teardrop.ttml"),
+    )
+    .expect("lyrics file copies");
+    rig.app.scan_library().await;
+    rig.wait_for_lyrics_mark("Teardrop").await;
     let client = Client::player(&rig);
     let ids = Ids::read(&client).await;
     let (one, airbag) = (ids.song("One"), ids.song("Airbag"));
+    let teardrop = ids.song("Teardrop");
     let ok_computer = ids.album("OK Computer");
     let (u2, radiohead) = (ids.artist("U2"), ids.artist("Radiohead"));
 
@@ -887,15 +1531,62 @@ async fn response_shapes() {
             vec!["<albumInfo "],
             vec![],
         ),
+        // Without `enhanced`, songLyrics 1 exactly: the main track, starts
+        // only.
         (
             "getLyricsBySongId",
             vec![("id", &one)],
-            vec![
-                "lang=\"und\"",
-                "synced=\"true\"",
-                "First line of the song",
-                "displayTitle=\"One\"",
-            ],
+            vec![concat!(
+                "<lyricsList><structuredLyrics lang=\"und\" synced=\"true\" displayArtist=\"U2\" displayTitle=\"One\">",
+                "<line start=\"150\">First line of the song</line>",
+                "<line start=\"7130\">Second line of the song</line>",
+                "</structuredLyrics></lyricsList>",
+            )],
+            vec!["kind=", "end=", "cueLine"],
+        ),
+        (
+            "getLyricsBySongId",
+            vec![("id", &teardrop)],
+            vec!["<line start=\"1000\">Wörding two (echo)</line>"],
+            vec!["kind=", "end=", "cueLine", "<agent", "lang=\"fr\""],
+        ),
+        // With it, songLyrics 2: line, agent and cueLine children in that
+        // order, a cue line's value as an attribute, then the translation.
+        (
+            "getLyricsBySongId",
+            vec![("id", &teardrop), ("enhanced", "true")],
+            vec![concat!(
+                "<lyricsList>",
+                "<structuredLyrics kind=\"main\" lang=\"en\" synced=\"true\" displayArtist=\"Massive Attack\" displayTitle=\"Teardrop\">",
+                "<line start=\"1000\" end=\"4000\">Wörding two (echo)</line>",
+                "<line start=\"5000\" end=\"6500\">Rock &amp; roll</line>",
+                "<line start=\"10000\" end=\"11000\">Exact</line>",
+                "<agent id=\"v1\" role=\"main\" name=\"Singer One\"/>",
+                "<agent id=\"v2\" role=\"voice\" name=\"Singer Two\"/>",
+                "<agent id=\"bg\" role=\"bg\"/>",
+                "<cueLine index=\"0\" agentId=\"v1\" start=\"1000\" end=\"4000\" value=\"Wörding two\">",
+                "<cue start=\"1000\" end=\"1500\" byteStart=\"0\" byteEnd=\"4\">Wörd</cue>",
+                "<cue start=\"1500\" end=\"2000\" byteStart=\"5\" byteEnd=\"7\">ing</cue>",
+                "<cue start=\"2000\" end=\"2500\" byteStart=\"9\" byteEnd=\"11\">two</cue>",
+                "</cueLine>",
+                "<cueLine index=\"0\" agentId=\"bg\" start=\"3000\" end=\"4500\" value=\"(echo)\">",
+                "<cue start=\"3000\" end=\"4500\" byteStart=\"0\" byteEnd=\"5\">(echo)</cue>",
+                "</cueLine>",
+                "<cueLine index=\"1\" agentId=\"v2\" start=\"5500\" end=\"6500\" value=\"Rock &amp; roll\">",
+                "<cue start=\"5500\" end=\"6000\" byteStart=\"0\" byteEnd=\"3\">Rock</cue>",
+                "<cue start=\"6000\" end=\"6500\" byteStart=\"5\" byteEnd=\"10\">&amp; roll</cue>",
+                "</cueLine>",
+                "<cueLine index=\"2\" agentId=\"v1\" start=\"10567\" end=\"11000\" value=\"Exact\">",
+                "<cue start=\"10567\" end=\"10800\" byteStart=\"0\" byteEnd=\"4\">Exact</cue>",
+                "</cueLine>",
+                "</structuredLyrics>",
+                "<structuredLyrics kind=\"translation\" lang=\"fr\" synced=\"true\" displayArtist=\"Massive Attack\" displayTitle=\"Teardrop\">",
+                "<line start=\"1000\" end=\"4000\">Un</line>",
+                "<line start=\"5000\" end=\"6500\">Deux mots</line>",
+                "<line start=\"10000\" end=\"11000\">Exacte</line>",
+                "</structuredLyrics>",
+                "</lyricsList>",
+            )],
             vec![],
         ),
         (
@@ -1014,6 +1705,77 @@ async fn response_shapes() {
             );
         }
     }
+
+    // songLyrics 2 in JSON: the main cue line comes first on a shared
+    // index, a cue's value is its slice of the cue line's value, and the
+    // translation follows with no word timing.
+    let enhanced = client
+        .ok(
+            "getLyricsBySongId",
+            &[("id", &teardrop), ("enhanced", "true")],
+        )
+        .await;
+    let main = json!({
+        "kind": "main",
+        "lang": "en",
+        "synced": true,
+        "line": [
+            {"value": "Wörding two (echo)", "start": 1000, "end": 4000},
+            {"value": "Rock & roll", "start": 5000, "end": 6500},
+            {"value": "Exact", "start": 10000, "end": 11000},
+        ],
+        "agents": [
+            {"id": "v1", "role": "main", "name": "Singer One"},
+            {"id": "v2", "role": "voice", "name": "Singer Two"},
+            {"id": "bg", "role": "bg"},
+        ],
+        "cueLine": [
+            {"index": 0, "agentId": "v1", "start": 1000, "end": 4000, "value": "Wörding two", "cue": [
+                {"start": 1000, "end": 1500, "value": "Wörd", "byteStart": 0, "byteEnd": 4},
+                {"start": 1500, "end": 2000, "value": "ing", "byteStart": 5, "byteEnd": 7},
+                {"start": 2000, "end": 2500, "value": "two", "byteStart": 9, "byteEnd": 11},
+            ]},
+            {"index": 0, "agentId": "bg", "start": 3000, "end": 4500, "value": "(echo)", "cue": [
+                {"start": 3000, "end": 4500, "value": "(echo)", "byteStart": 0, "byteEnd": 5},
+            ]},
+            {"index": 1, "agentId": "v2", "start": 5500, "end": 6500, "value": "Rock & roll", "cue": [
+                {"start": 5500, "end": 6000, "value": "Rock", "byteStart": 0, "byteEnd": 3},
+                {"start": 6000, "end": 6500, "value": "& roll", "byteStart": 5, "byteEnd": 10},
+            ]},
+            {"index": 2, "agentId": "v1", "start": 10567, "end": 11000, "value": "Exact", "cue": [
+                {"start": 10567, "end": 10800, "value": "Exact", "byteStart": 0, "byteEnd": 4},
+            ]},
+        ],
+        "displayArtist": "Massive Attack",
+        "displayTitle": "Teardrop",
+    });
+    let french = json!({
+        "kind": "translation",
+        "lang": "fr",
+        "synced": true,
+        "line": [
+            {"value": "Un", "start": 1000, "end": 4000},
+            {"value": "Deux mots", "start": 5000, "end": 6500},
+            {"value": "Exacte", "start": 10000, "end": 11000},
+        ],
+        "displayArtist": "Massive Attack",
+        "displayTitle": "Teardrop",
+    });
+    assert_eq!(
+        enhanced["lyricsList"]["structuredLyrics"],
+        json!([main, french]),
+        "{enhanced}"
+    );
+    assert_code(
+        &client
+            .get(
+                "getLyricsBySongId",
+                &[("id", &teardrop), ("enhanced", "maybe")],
+            )
+            .await,
+        10,
+        "enhanced=maybe",
+    );
 
     // A scan's time and length are a time and a whole number.
     let status = client.ok("getScanStatus", &[]).await;
@@ -1176,30 +1938,35 @@ async fn cover_art_buckets_caching_and_misses() {
     let client = Client::player(&rig);
     let [album, artist, song] = covered(&rig, &client).await;
     let immutable = Some("public, max-age=31536000, immutable");
-    for (id, size, colour, side) in [
-        (&album, None, SLEEVE, 500),
-        (&album, Some("100"), SLEEVE, 250),
+    // A resized cover is a JPEG; one served at its own size keeps its PNG.
+    for (id, size, colour, side, kind) in [
+        (&album, None, SLEEVE, 500, "image/jpeg"),
+        (&album, Some("100"), SLEEVE, 250, "image/jpeg"),
         // The largest bucket never enlarges a smaller picture.
-        (&album, Some("2000"), SLEEVE, 600),
-        (&song, None, SLEEVE, 500),
-        (&artist, None, PORTRAIT, 500),
+        (&album, Some("2000"), SLEEVE, 600, "image/png"),
+        (&song, None, SLEEVE, 500, "image/jpeg"),
+        (&artist, None, PORTRAIT, 500, "image/jpeg"),
     ] {
         let mut pairs = vec![("id", id.as_str())];
         pairs.extend(size.map(|size| ("size", size)));
         let answer = client.get("getCoverArt", &pairs).await;
         assert_eq!(
             (answer.status, answer.content_type()),
-            (StatusCode::OK, "image/png"),
+            (StatusCode::OK, kind),
             "{id} {size:?}"
         );
         assert_eq!(answer.header("cache-control"), immutable, "{id} {size:?}");
         let picture = image::load_from_memory(&answer.body)
             .expect("a picture")
             .to_rgb8();
-        assert_eq!(
-            (picture.width(), picture.get_pixel(0, 0).0),
-            (side, colour),
-            "{id} {size:?}"
+        let corner = picture.get_pixel(0, 0).0;
+        assert_eq!(picture.width(), side, "{id} {size:?}");
+        assert!(
+            corner
+                .iter()
+                .zip(colour)
+                .all(|(got, want)| got.abs_diff(want) <= 30),
+            "{id} {size:?}: corner {corner:?}, wanted {colour:?}"
         );
     }
     let made = client
@@ -1212,7 +1979,8 @@ async fn cover_art_buckets_caching_and_misses() {
         playlist.header("cache-control"),
         Some("private, max-age=3600")
     );
-    assert_eq!(playlist.content_type(), "image/png");
+    // A playlist mosaic is drawn opaque, so it comes as a JPEG.
+    assert_eq!(playlist.content_type(), "image/jpeg");
     // A known album without art gets a WebP placeholder drawn from its id:
     // the same id always gets the same bytes, another album other colours.
     // An unknown id is code 70, enveloped, as Navidrome 0.62.0 answers it.
@@ -1869,6 +2637,7 @@ async fn a_busy_read_answers_503_with_retry_after_in_both_protocols() {
     let user = auth.seed_user("alice", Role::User).await;
     auth.seed_app_password(&user.id, SECRET).await;
     let (library, _) = crate::common::library::library_at(&platform);
+    let playback = crate::common::playback_store(&platform);
     let catalog_setup = crate::common::bundles::catalog_setup_at(
         &platform,
         auth.deps.clone(),
@@ -1877,8 +2646,13 @@ async fn a_busy_read_answers_503_with_retry_after_in_both_protocols() {
         CollectionsState::new(
             CollectionsDb::new(starved.db().clone(), platform.clock.clone()),
             LocalCatalog::new(runtime.db().clone()),
+            droppedneedle_kernel::jobs::queue::JobQueue::new(
+                starved.db().clone(),
+                platform.clock.clone(),
+            ),
         ),
         None,
+        playback.clone(),
     );
     let collections = crate::common::bundles::collections_at(&platform);
     let acquire = crate::common::bundles::acquire_at(
@@ -1893,6 +2667,7 @@ async fn a_busy_read_answers_503_with_retry_after_in_both_protocols() {
         &library,
         &catalog_setup,
         &acquire,
+        playback,
     );
     platform
         .settings
@@ -1909,6 +2684,7 @@ async fn a_busy_read_answers_503_with_retry_after_in_both_protocols() {
         media.stream.engine.clone(),
         library.scans.clone(),
         &catalog_setup,
+        library.sound.clone(),
     );
     let compat = CompatSetup::build(deps);
     compat
@@ -2058,6 +2834,7 @@ async fn a_busy_playlist_create_writes_nothing_and_asking_again_makes_one() {
         .execute_batch(crate::compat_catalog::LIBRARY)
         .expect("catalog seeds");
     let (library, _) = crate::common::library::library_at(&platform);
+    let playback = crate::common::playback_store(&platform);
     let catalog_setup = crate::common::bundles::catalog_setup_at(
         &platform,
         auth.deps.clone(),
@@ -2066,8 +2843,13 @@ async fn a_busy_playlist_create_writes_nothing_and_asking_again_makes_one() {
         CollectionsState::new(
             CollectionsDb::new(starved.db().clone(), platform.clock.clone()),
             LocalCatalog::new(main.db().clone()),
+            droppedneedle_kernel::jobs::queue::JobQueue::new(
+                starved.db().clone(),
+                platform.clock.clone(),
+            ),
         ),
         None,
+        playback.clone(),
     );
     let collections = crate::common::bundles::collections_at(&platform);
     let acquire = crate::common::bundles::acquire_at(
@@ -2082,6 +2864,7 @@ async fn a_busy_playlist_create_writes_nothing_and_asking_again_makes_one() {
         &library,
         &catalog_setup,
         &acquire,
+        playback,
     );
     platform
         .settings
@@ -2097,6 +2880,7 @@ async fn a_busy_playlist_create_writes_nothing_and_asking_again_makes_one() {
         media.stream.engine.clone(),
         library.scans.clone(),
         &catalog_setup,
+        library.sound.clone(),
     );
     let router = scope.request_scope(CompatSetup::build(deps).router());
     let create = uri(

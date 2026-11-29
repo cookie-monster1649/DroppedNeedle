@@ -5,6 +5,9 @@ mod common;
 
 mod acquire_album_removal;
 mod acquire_bulk;
+mod acquire_deemix;
+mod acquire_deemix_client;
+mod acquire_deemix_source;
 mod acquire_download_tasks;
 mod acquire_downloads;
 mod acquire_drop_import;
@@ -21,3 +24,5 @@ mod acquire_sources;
 mod acquire_track_album;
 mod acquire_usenet;
 mod discover_batches;
+mod playlist_requests;
+mod setup_folders;

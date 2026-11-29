@@ -129,7 +129,7 @@
 							<span>{trackCountLabel(album.track_count, album.expected_track_count)}</span>
 						</p>
 						<div class="mt-3 flex flex-wrap items-center gap-2">
-							<LibraryFormatBadge format={album.format} />
+							<LibraryFormatBadge format={album.format} bitrate={album.bit_rate} />
 							<StatusChip tone="action">In library</StatusChip>
 						</div>
 						<div class="mt-4 flex flex-wrap items-center gap-2">
@@ -139,8 +139,10 @@
 									icon={Play}
 									class="[&_svg]:fill-current"
 									loading={playing}
-									onclick={() => onplay?.(album, kind)}>Play album</Button
+									onclick={() => onplay?.(album, kind)}
 								>
+									Play album
+								</Button>
 							{/if}
 							<Button variant="outline" href={libraryAlbumHref(album)}>View tracks</Button>
 							{#if canPlay && menu}

@@ -6,17 +6,16 @@
 		getDownloadClientStatusQuery
 	} from '$lib/features/downloads/queries/DownloadClientQueries.svelte';
 	import {
+		getDeemixConfigQuery,
 		getNzbgetConfigQuery,
 		getSabnzbdConfigQuery
 	} from '$lib/features/downloads/queries/DownloadClientsQueries.svelte';
-	import {
-		getIndexersQuery,
-		getSearchBackendQuery
-	} from '$lib/features/downloads/queries/IndexerQueries.svelte';
-	import { getProwlarrConfigQuery } from '$lib/features/downloads/queries/ProwlarrQueries.svelte';
 	import { getLibraryRunHistoryQuery } from '$lib/features/library-management/queries/LibraryOperationQueries.svelte';
 	import { getTargetLibrarySettingsQuery } from '$lib/features/library-management/queries/LibraryPolicyQueries.svelte';
+	import { useIntegrationStatus } from '$lib/features/home/queries/home.svelte';
+	import Button from '$lib/ui/Button.svelte';
 	import Card from '$lib/ui/Card.svelte';
+	import { withBasePath } from '$lib/utils/basePath';
 
 	const libQuery = getTargetLibrarySettingsQuery();
 	const runHistoryQuery = getLibraryRunHistoryQuery();
@@ -24,9 +23,8 @@
 	const statusQuery = getDownloadClientStatusQuery();
 	const sabQuery = getSabnzbdConfigQuery();
 	const nzbgetQuery = getNzbgetConfigQuery();
-	const indexersQuery = getIndexersQuery();
-	const backendQuery = getSearchBackendQuery();
-	const prowlarrQuery = getProwlarrConfigQuery();
+	const deemixQuery = getDeemixConfigQuery();
+	const integration = useIntegrationStatus();
 
 	const hasLibraryPath = $derived((libQuery.data?.library_roots.length ?? 0) > 0);
 	const slskdConfigured = $derived(Boolean(dcQuery.data?.url && dcQuery.data?.api_key));
@@ -34,15 +32,8 @@
 	const nzbgetEnabled = $derived(
 		nzbgetQuery.data?.enabled === true && Boolean(nzbgetQuery.data?.url)
 	);
-	const usenetClient = $derived(sabnzbdEnabled ? 'SABnzbd' : nzbgetEnabled ? 'NZBGet' : null);
-	// Either/or backends, backend-aware like is_usenet_ready: the SELECTED side is
-	// what counts, so a Prowlarr-only install with backend=indexers still shows the
-	// item (readiness is genuinely false there). Presence-loose like the pre-existing
-	// rows check (enabled flags and masked-vs-real keys are backend-side concerns).
-	const hasIndexer = $derived(
-		backendQuery.data?.backend === 'prowlarr'
-			? Boolean(prowlarrQuery.data?.url && prowlarrQuery.data?.api_key)
-			: (indexersQuery.data?.length ?? 0) > 0
+	const deemixEnabled = $derived(
+		deemixQuery.data?.enabled === true && Boolean(deemixQuery.data?.url)
 	);
 	const mountOk = $derived(statusQuery.data?.mount?.ok === true);
 	const hasAcoustid = $derived(Boolean(libQuery.data?.acoustid_api_key));
@@ -62,22 +53,23 @@
 		)
 	);
 
-	// Source-agnostic: "configured" if EITHER acquisition path can act, so a Usenet-only
-	// (or Soulseek-only) install isn't nagged about the other. The slskd mount item only
-	// appears once Soulseek is set up.
-	const aSourceConfigured = $derived(slskdConfigured || hasIndexer);
-	const aClientConfigured = $derived(slskdConfigured || usenetClient !== null);
+	// The server's one readiness answer: any source that can fetch, a plugin's
+	// included. The slskd mount item only appears once Soulseek is set up.
+	const aSourceConfigured = $derived(integration.current.download_client);
+	const aClientConfigured = $derived(
+		slskdConfigured || sabnzbdEnabled || nzbgetEnabled || deemixEnabled
+	);
 
 	const items = $derived([
 		{ label: 'Add a library path', done: hasLibraryPath, required: true, optional: false },
 		{
-			label: 'Add an indexer or configure Soulseek',
+			label: 'Add an indexer, or configure Soulseek or Deemix',
 			done: aSourceConfigured,
 			required: true,
 			optional: false
 		},
 		{
-			label: 'Configure a download client (slskd and/or a Usenet client)',
+			label: 'Configure a download client (slskd, a Usenet client or Deemix)',
 			done: aClientConfigured,
 			required: true,
 			optional: false
@@ -89,16 +81,6 @@
 						done: mountOk,
 						required: true,
 						optional: false
-					}
-				]
-			: []),
-		...(usenetClient
-			? [
-					{
-						label: `Mount ${usenetClient}'s downloads folder`,
-						done: true,
-						required: false,
-						optional: true
 					}
 				]
 			: []),
@@ -141,5 +123,10 @@
 				</li>
 			{/each}
 		</ul>
+		<div class="px-6 pb-5">
+			<Button variant="outline" size="sm" href={withBasePath('/settings/setup')}>
+				Open setup guide
+			</Button>
+		</div>
 	{/if}
 </Card>

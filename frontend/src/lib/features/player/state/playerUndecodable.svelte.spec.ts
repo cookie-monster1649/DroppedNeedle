@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { userEvent } from 'vitest/browser';
 
-import { setAudioElement } from '$lib/features/player/playback/audioElement';
+import { setAudioDecks } from '$lib/features/player/playback/audioElement';
 import { launchLocalPlayback } from '$lib/features/player/playback/launchLocalPlayback';
 import { launchRemotePlayback } from '$lib/features/player/playback/launchRemotePlayback';
 import type { PlaybackMeta, QueueItem } from '$lib/features/player/playback/types';
@@ -36,7 +36,7 @@ function fakeElement(plays: (url: string) => boolean) {
 		element.dispatchEvent(new Event('play'));
 		if (!error) setTimeout(() => element.dispatchEvent(new Event('playing')), 2);
 	};
-	setAudioElement(element);
+	setAudioDecks([element, new Audio()]);
 	return { element, loads };
 }
 
@@ -87,6 +87,13 @@ describe('a track the browser cannot play', () => {
 		queryClient.clear();
 		server = fakeApi({
 			'GET /api/v3/playback/conversion': { conversion: 'on' },
+			// Library tracks are not measured yet.
+			'GET /api/v3/library/tracks/{id}/loudness': {
+				track_gain_db: null,
+				track_peak: null,
+				album_gain_db: null,
+				album_peak: null
+			},
 			// A media server track reports its play session.
 			'POST /api/v3/playback/start': { accepted: true, session: 's' },
 			'POST /api/v3/playback/progress': { accepted: true },

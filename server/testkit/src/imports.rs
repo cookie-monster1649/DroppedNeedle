@@ -5,9 +5,9 @@
 //! contract (key in query is ignored, wrong key 401s) and the tolerant
 //! decode shape (extra fields, `mbId` present-but-ignored); the Spotify
 //! mock pins the `/me/playlists` current shape (`items: {total}`, `tracks`
-//! null), the `/items` tracks endpoint (the legacy `/tracks` path 403s, as
-//! it does for dev-mode apps after the March 2026 migration), and the
-//! `track`/`item` entry alias. No test touches a live Lidarr or Spotify.
+//! null, `collaborative`), the `/items` tracks endpoint (the legacy `/tracks`
+//! path 403s, as it does for dev-mode apps after the March 2026 migration),
+//! and the `track`/`item` entry alias. No test touches a live Lidarr or Spotify.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -23,6 +23,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 
+use crate::scripted::ScriptedStatuses;
 use crate::usenet::ServerGuard;
 
 /// API key the Lidarr mock accepts.
@@ -37,6 +38,9 @@ pub const SPOTIFY_REFRESH: &str = "spotify-refresh-token";
 pub const SPOTIFY_USER_ID: &str = "spotify-user-1";
 /// A playlist whose one track arrives without its `id`, a changed answer.
 pub const SPOTIFY_PLAYLIST_NO_TRACK_ID: &str = "sp-playlist-noid";
+/// A collaborative playlist the user follows but has not joined: Spotify
+/// refuses its details and its songs (403).
+pub const SPOTIFY_PLAYLIST_NOT_JOINED: &str = "sp-not-joined";
 /// MBIDs the Lidarr mock serves.
 pub const LIDARR_MBID_ALL: &str = "11111111-1111-1111-1111-111111111111";
 /// Second mock MBID (monitor `none`).
@@ -83,6 +87,36 @@ pub struct RecordedCalls {
 pub const SPOTIFY_REGISTERED_REDIRECT: &str =
     "http://app.test/api/v3/acquire/spotify/auth/callback";
 
+/// The scopes the mock's token answers name: every scope the app asks for.
+pub const SPOTIFY_SCOPES: &str = "playlist-read-private playlist-read-collaborative user-read-private user-library-read user-follow-read";
+
+/// Liked Songs the mock lists until a test sets its own: more than one
+/// page of 50.
+pub const SPOTIFY_LIKED_DEFAULT: usize = 52;
+
+/// What a test sets on the mock's Spotify library: Liked Songs, newest
+/// first, and playlists whose version and songs it changes as it goes.
+#[derive(Debug, Default)]
+struct MockLibrary {
+    liked: Option<Vec<Value>>,
+    playlists: HashMap<String, (String, Vec<Value>)>,
+}
+
+/// One Spotify track in the shape the Web API sends, on an album of its
+/// own artist.
+pub fn spotify_track(id: &str, name: &str, artist: &str, album: (&str, &str), isrc: &str) -> Value {
+    json!({
+        "id": id, "type": "track", "name": name,
+        "artists": [{"name": artist}],
+        "album": {
+            "id": album.0, "name": album.1, "images": [],
+            "artists": [{"name": artist}], "album_type": "album", "total_tracks": 10,
+        },
+        "external_ids": {"isrc": isrc},
+        "track_number": 1, "disc_number": 1, "duration_ms": 200_000,
+    })
+}
+
 /// Cloneable recorder handle shared by a mock app and its test.
 #[derive(Debug, Clone, Default)]
 pub struct MockRecorder {
@@ -94,6 +128,9 @@ pub struct MockRecorder {
     unsaved: Arc<std::sync::atomic::AtomicBool>,
     unfollowed: Arc<std::sync::atomic::AtomicBool>,
     albums_slowed: Arc<std::sync::atomic::AtomicBool>,
+    refuse_refresh: Arc<Mutex<Option<(u16, &'static str)>>>,
+    library: Arc<Mutex<MockLibrary>>,
+    lidarr_statuses: ScriptedStatuses,
 }
 
 impl MockRecorder {
@@ -140,6 +177,50 @@ impl MockRecorder {
 
     fn flag(flag: &std::sync::atomic::AtomicBool) -> bool {
         flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Statuses the Lidarr mock answers its next requests with, ahead of
+    /// its routes, and the requests it saw.
+    pub fn lidarr_statuses(&self) -> &ScriptedStatuses {
+        &self.lidarr_statuses
+    }
+
+    /// Answer every refresh with `status` and the OAuth error `error`:
+    /// 400 `invalid_grant` is how Spotify answers a refresh token it no
+    /// longer honours, `invalid_client` a wrong app id or secret (with 401
+    /// where the server follows RFC 6749 for a client that failed Basic
+    /// authentication).
+    pub fn refuse_refresh(&self, status: u16, error: &'static str) {
+        if let Ok(mut refusal) = self.refuse_refresh.lock() {
+            *refusal = Some((status, error));
+        }
+    }
+
+    fn refresh_refusal(&self) -> Option<(u16, &'static str)> {
+        self.refuse_refresh.lock().ok().and_then(|refusal| *refusal)
+    }
+
+    /// List `tracks` as the Liked Songs, newest first.
+    pub fn set_liked(&self, tracks: Vec<Value>) {
+        if let Ok(mut library) = self.library.lock() {
+            library.liked = Some(tracks);
+        }
+    }
+
+    /// Serve playlist `id` at version `snapshot` with `tracks`, in order.
+    pub fn set_playlist(&self, id: &str, snapshot: &str, tracks: Vec<Value>) {
+        if let Ok(mut library) = self.library.lock() {
+            library
+                .playlists
+                .insert(id.to_owned(), (snapshot.to_owned(), tracks));
+        }
+    }
+
+    fn playlist(&self, id: &str) -> Option<(String, Vec<Value>)> {
+        self.library
+            .lock()
+            .ok()
+            .and_then(|library| library.playlists.get(id).cloned())
     }
 
     /// Answer `/me/playlists` with a 429 asking for seven seconds from now on.
@@ -227,6 +308,7 @@ pub async fn serve_lidarr_with(
         .route("/api/v1/artist", get(lidarr_artists))
         .fallback(lidarr_fallback)
         .with_state(state);
+    let app = recorder.lidarr_statuses().layer(app);
     Ok((serve(app).await?, recorder))
 }
 
@@ -318,7 +400,7 @@ pub async fn serve_spotify()
         .route("/me/tracks", get(spotify_liked))
         .route("/me/albums", get(spotify_saved_albums))
         .route("/me/following", get(spotify_following))
-        .route("/tracks/{id}", get(spotify_track))
+        .route("/tracks/{id}", get(spotify_track_by_id))
         .route("/albums/{id}", get(spotify_album))
         .route("/artists/{id}", get(spotify_artist))
         .route("/artists/{id}/albums", get(spotify_artist_albums))
@@ -435,12 +517,32 @@ async fn spotify_playlist(
     State(state): State<SpotifyState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     state
         .recorder
         .record(|calls| calls.spotify_paths.push(format!("/playlists/{id}")));
     if !spotify_authed(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if id == SPOTIFY_PLAYLIST_NOT_JOINED {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    // The `fields` filter answers only the version, with no id.
+    if params
+        .get("fields")
+        .is_some_and(|fields| fields == "snapshot_id")
+    {
+        return match state.recorder.playlist(&id) {
+            // An empty version stands for one Spotify left out.
+            Some((snapshot, _)) if snapshot.is_empty() => Json(json!({})).into_response(),
+            Some((snapshot, _)) => Json(json!({"snapshot_id": snapshot})).into_response(),
+            None if id == "sp-playlist-1" => Json(json!({"snapshot_id": "snap-1"})).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
+    if state.recorder.playlist(&id).is_some() {
+        return Json(json!({"id": id, "name": "Synced", "images": []})).into_response();
     }
     if id != "sp-playlist-1" && id != SPOTIFY_PLAYLIST_NO_TRACK_ID {
         return StatusCode::NOT_FOUND.into_response();
@@ -468,6 +570,16 @@ async fn spotify_items(
         .record(|calls| calls.spotify_paths.push(format!("/playlists/{id}/items")));
     if !spotify_authed(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if id == SPOTIFY_PLAYLIST_NOT_JOINED {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Some((_, tracks)) = state.recorder.playlist(&id) {
+        let items: Vec<Value> = tracks
+            .into_iter()
+            .map(|track| json!({"item": track}))
+            .collect();
+        return Json(json!({"items": items, "next": null})).into_response();
     }
     if id == SPOTIFY_PLAYLIST_NO_TRACK_ID {
         return Json(json!({
@@ -500,7 +612,11 @@ async fn spotify_items(
             {"track": {
                 "id": "sp-track-1", "type": "track", "name": "Midnight Drive",
                 "artists": [{"name": "Aurora Current"}],
-                "album": {"id": "sp-album-1", "name": "Neon Meridian", "images": []},
+                "album": {
+                    "id": "sp-album-1", "name": "Neon Meridian", "images": [],
+                    "artists": [{"name": "Aurora Current"}],
+                    "album_type": "album", "total_tracks": 10,
+                },
                 "external_ids": {"isrc": "USRC17607839"},
                 "track_number": 1, "disc_number": 1, "duration_ms": 183000,
             }},
@@ -648,7 +764,7 @@ async fn spotify_following(State(state): State<SpotifyState>, headers: HeaderMap
     .into_response()
 }
 
-async fn spotify_track(
+async fn spotify_track_by_id(
     State(state): State<SpotifyState>,
     headers: HeaderMap,
     Path(id): Path<String>,
@@ -787,9 +903,17 @@ async fn spotify_token(
                 "access_token": SPOTIFY_TOKEN,
                 "refresh_token": SPOTIFY_REFRESH,
                 "expires_in": 3600,
-                "scope": "playlist-read-private user-library-read user-follow-read",
+                "scope": SPOTIFY_SCOPES,
             }))
             .into_response()
+        }
+        "refresh_token" if state.recorder.refresh_refusal().is_some() => {
+            let (status, error) = state.recorder.refresh_refusal().unwrap_or_default();
+            (
+                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+                Json(json!({"error": error, "error_description": "Refused by the mock"})),
+            )
+                .into_response()
         }
         "refresh_token"
             if params
@@ -799,6 +923,7 @@ async fn spotify_token(
             Json(json!({
                 "access_token": SPOTIFY_TOKEN,
                 "expires_in": 3600,
+                "scope": SPOTIFY_SCOPES,
             }))
             .into_response()
         }

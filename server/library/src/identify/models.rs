@@ -326,9 +326,6 @@ pub struct LocalTrackFacts {
     pub release_track_mbid: Option<String>,
     pub release_mbid: Option<String>,
     pub release_group_mbid: Option<String>,
-    /// Fork: ISRCs linked to the track (upper case).
-    #[serde(default)]
-    pub isrcs: Vec<String>,
     /// Where the file lives, for fingerprinting.
     #[serde(default)]
     pub root_id: String,
@@ -356,6 +353,10 @@ pub struct LocalTrackFacts {
     pub release_country: Option<String>,
     #[serde(default)]
     pub total_discs: Option<u32>,
+    /// The file's ISRCs, as the scan stored them, and (fork) those linked
+    /// to the track from a provider, upper case.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub isrcs: Vec<String>,
 }
 
 /// How sure identification is of an album's match, when it is not sure.

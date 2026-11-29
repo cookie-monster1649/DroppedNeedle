@@ -12,6 +12,10 @@ use crate::discover::models::{
 use crate::discover::queue::build::cover_url;
 use crate::discover::sections::{self, Dedupe, Page};
 
+/// The most mix tracks whose covers one page warms, so the mixes leave the
+/// warm room for the sections after them.
+const MIX_COVERS_WARMED: usize = 60;
+
 /// Rows a shelf shows at most.
 pub const SHELF_SIZE: usize = 15;
 
@@ -87,13 +91,18 @@ pub enum RowMut<'a> {
 }
 
 impl SectionContent {
-    /// The section's shelves; none for Top Picks and the weekly playlist.
+    /// The section's shelves; none for the weekly playlist, the new
+    /// releases, the gaps, the person's own shelves or the mixes.
     pub fn shelves(&self) -> Vec<&ChartSection> {
         match self {
             Self::Shelf { shelf } => vec![shelf],
             Self::Shelves { shelves } => shelves.iter().collect(),
-            Self::Because { entries } => entries.iter().map(|entry| &entry.section).collect(),
-            Self::Picks { .. } | Self::Weekly { .. } => Vec::new(),
+            Self::Weekly { .. }
+            | Self::NewReleases { .. }
+            | Self::Gaps { .. }
+            | Self::OwnShelves { .. }
+            | Self::SoundBench { .. }
+            | Self::Mixes { .. } => Vec::new(),
         }
     }
 
@@ -102,21 +111,47 @@ impl SectionContent {
         match self {
             Self::Shelf { shelf } => vec![shelf],
             Self::Shelves { shelves } => shelves.iter_mut().collect(),
-            Self::Because { entries } => {
-                entries.iter_mut().map(|entry| &mut entry.section).collect()
-            }
-            Self::Picks { .. } | Self::Weekly { .. } => Vec::new(),
+            Self::Weekly { .. }
+            | Self::NewReleases { .. }
+            | Self::Gaps { .. }
+            | Self::OwnShelves { .. }
+            | Self::SoundBench { .. }
+            | Self::Mixes { .. } => Vec::new(),
         }
     }
 
-    /// Every album and artist row, Top Picks' albums included.
+    /// Every album and artist row: for the gaps, the missing albums.
     pub fn rows_mut(&mut self) -> Vec<RowMut<'_>> {
-        if let Self::Picks { picks } = self {
-            return picks
-                .items
-                .iter_mut()
-                .map(|pick| RowMut::Album(&mut pick.album))
-                .collect();
+        match self {
+            Self::NewReleases { new_releases } => {
+                return new_releases
+                    .releases
+                    .iter_mut()
+                    .map(|row| RowMut::Album(&mut row.album))
+                    .collect();
+            }
+            Self::Gaps { gaps } => {
+                return gaps
+                    .iter_mut()
+                    .map(|gap| RowMut::Album(&mut gap.album))
+                    .collect();
+            }
+            Self::OwnShelves { own_shelves } => {
+                return own_shelves
+                    .played_a_lot
+                    .iter_mut()
+                    .chain(own_shelves.never_played.iter_mut())
+                    .map(|row| RowMut::Album(&mut row.album))
+                    .collect();
+            }
+            Self::Mixes { mixes } => {
+                return mixes
+                    .iter_mut()
+                    .flat_map(|mix| mix.tracks.iter_mut())
+                    .map(|track| RowMut::Album(&mut track.album))
+                    .collect();
+            }
+            _ => {}
         }
         self.shelves_mut()
             .into_iter()
@@ -132,8 +167,15 @@ impl SectionContent {
     /// Whether it has nothing to show: no rows, and no shelf saying why.
     pub fn is_empty(&self) -> bool {
         match self {
-            Self::Picks { picks } => picks.items.is_empty(),
             Self::Weekly { weekly } => weekly.tracks.is_empty(),
+            Self::NewReleases { new_releases } => new_releases.releases.is_empty(),
+            Self::Gaps { gaps } => gaps.is_empty(),
+            Self::OwnShelves { own_shelves } => {
+                own_shelves.played_a_lot.is_empty() && own_shelves.never_played.is_empty()
+            }
+            // With no seed the bench still shows, asking for a track.
+            Self::SoundBench { .. } => false,
+            Self::Mixes { mixes } => mixes.is_empty(),
             _ => self
                 .shelves()
                 .iter()
@@ -144,14 +186,40 @@ impl SectionContent {
     /// Queue the covers and artist images it shows.
     pub fn warm(&self, targets: &mut WarmTargets) {
         match self {
-            Self::Picks { picks } => {
-                for pick in &picks.items {
-                    targets.cover(pick.album.musicbrainz_id.as_deref());
-                }
-            }
             Self::Weekly { weekly } => {
                 for track in &weekly.tracks {
                     targets.cover(track.release_group_mbid.as_deref());
+                }
+            }
+            Self::NewReleases { new_releases } => {
+                for row in &new_releases.releases {
+                    targets.cover(row.album.musicbrainz_id.as_deref());
+                }
+            }
+            Self::Gaps { gaps } => {
+                for gap in gaps {
+                    targets.cover(gap.album.musicbrainz_id.as_deref());
+                    for held in &gap.held {
+                        targets.cover(held.musicbrainz_id.as_deref());
+                    }
+                }
+            }
+            Self::OwnShelves { own_shelves } => {
+                for row in own_shelves
+                    .played_a_lot
+                    .iter()
+                    .chain(&own_shelves.never_played)
+                {
+                    targets.cover(row.album.musicbrainz_id.as_deref());
+                }
+            }
+            Self::Mixes { mixes } => {
+                for track in mixes
+                    .iter()
+                    .flat_map(|mix| &mix.tracks)
+                    .take(MIX_COVERS_WARMED)
+                {
+                    targets.cover(track.album.musicbrainz_id.as_deref());
                 }
             }
             _ => {
@@ -191,7 +259,7 @@ pub fn shelf_of(sections: &[PageSection], key: SectionKey) -> Option<&ChartSecti
 }
 
 /// Prefer variety across album shelves: in rank order, drop albums a
-/// section of a lower rank (or Top Picks) already shows, unless that
+/// section of a lower rank already shows, unless that
 /// would leave a shelf with fewer than three of its albums, in which case
 /// the shelf stays as it was.
 pub fn dedupe_albums(page: &mut [PageSection]) {
@@ -201,25 +269,14 @@ pub fn dedupe_albums(page: &mut [PageSection]) {
         .filter_map(
             |(at, section)| match sections::find(Page::Discover, section.key)?.dedupe {
                 Dedupe::Albums(rank) => Some((rank, at)),
-                Dedupe::None | Dedupe::Artists => None,
+                Dedupe::None => None,
             },
         )
         .collect();
     ranked.sort_unstable();
     let mut seen: HashSet<String> = HashSet::new();
     for (_, at) in ranked {
-        let content = &mut page[at].content;
-        if let SectionContent::Picks { picks } = content {
-            seen.extend(
-                picks
-                    .items
-                    .iter()
-                    .filter_map(|pick| pick.album.musicbrainz_id.as_deref())
-                    .map(str::to_lowercase),
-            );
-            continue;
-        }
-        for shelf in content.shelves_mut() {
+        for shelf in page[at].content.shelves_mut() {
             dedupe(shelf, &mut seen);
         }
     }
@@ -281,11 +338,14 @@ fn prompt(
 
 /// The connect-a-service cards for what the user has not linked yet.
 /// `listenbrainz` is true when there is nothing to ask of ListenBrainz:
-/// the person linked it, or its reads are switched off.
+/// the person linked it, or its reads are switched off. The Last.fm card
+/// shows only while the server has Last.fm on (`lastfm_on`) and the
+/// person cannot read it (`lastfm`).
 pub fn service_prompts(
     listenbrainz: bool,
     jellyfin: bool,
     download_client: bool,
+    lastfm_on: bool,
     lastfm: bool,
 ) -> Vec<ServicePrompt> {
     let mut prompts = Vec::new();
@@ -308,11 +368,11 @@ pub fn service_prompts(
         prompts.push(prompt(
             PromptService::Jellyfin,
             "Connect Jellyfin",
-            "Uses your play history to bring back old favorites and improve recommendations.",
+            "Uses your play history to improve recommendations.",
             "JF",
             "secondary",
             [
-                "Rediscover favorites",
+                "Seed artists from your plays",
                 "Play statistics",
                 "Listening history",
                 "Better recommendations",
@@ -334,7 +394,7 @@ pub fn service_prompts(
             ],
         ));
     }
-    if !lastfm {
+    if lastfm_on && !lastfm {
         prompts.push(prompt(
             PromptService::Lastfm,
             "Connect Last.fm",

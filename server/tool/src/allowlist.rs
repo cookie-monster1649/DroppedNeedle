@@ -106,16 +106,7 @@ pub(crate) fn is_removed_section(section: &str) -> bool {
 
 /// The `advanced_settings` fields v3 still reads.
 pub(crate) const ADVANCED_KEPT: &[&str] = &[
-    "discover_queue_size",
-    "discover_queue_auto_generate",
-    "discover_queue_seed_artists",
-    "discover_queue_wildcard_slots",
-    "discover_queue_warm_cycle_build",
-    "discover_queue_similar_artists_limit",
-    "discover_queue_albums_per_similar",
     "discover_queue_lastfm_mbid_max_lookups",
-    "discover_picks_count",
-    "discover_picks_genre_affinity_weight",
     "audiodb_enabled",
     "audiodb_name_search_fallback",
     "audiodb_api_key",
@@ -158,9 +149,18 @@ pub(crate) const REMOVED_FIELDS: &[&str] = &[
     "advanced_settings.recent_metadata_max_size_mb",
     "advanced_settings.recent_covers_max_size_mb",
     "advanced_settings.persistent_metadata_ttl_hours",
+    "advanced_settings.discover_queue_size",
+    "advanced_settings.discover_queue_auto_generate",
+    "advanced_settings.discover_queue_warm_cycle_build",
     "advanced_settings.discover_queue_ttl",
     "advanced_settings.discover_queue_polling_interval",
     "advanced_settings.discover_queue_enrich_ttl",
+    "advanced_settings.discover_queue_seed_artists",
+    "advanced_settings.discover_queue_wildcard_slots",
+    "advanced_settings.discover_queue_similar_artists_limit",
+    "advanced_settings.discover_queue_albums_per_similar",
+    "advanced_settings.discover_picks_genre_affinity_weight",
+    "advanced_settings.discover_picks_count",
     "advanced_settings.genre_section_ttl",
     "advanced_settings.request_concurrency",
     "advanced_settings.orphan_cover_demote_interval_hours",
@@ -308,9 +308,12 @@ mod tests {
             "edition_preferences",
             "app_connect",
             "library_import_folder",
+            "library_sound_analysis",
             "appearance",
             // Fork: live playlist folders, v3 only.
             "fork_playlist_folders",
+            "deemix",
+            "backups",
             // This install's own id.
             "instance_id",
         ];

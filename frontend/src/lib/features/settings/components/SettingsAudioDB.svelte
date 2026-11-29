@@ -8,10 +8,10 @@
 </script>
 
 <div class="alert alert-info alert-soft mb-4">
-	<span class="text-sm"
-		>AudioDB provides rich artist and album images (fanart, banners, logos, CD art). The free tier
-		allows 30 requests/minute. A premium API key removes this limit.</span
-	>
+	<span class="text-sm">
+		AudioDB provides rich artist and album images (fanart, banners, logos, CD art). The free tier
+		allows 30 requests/minute. A premium API key removes this limit.
+	</span>
 </div>
 
 <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-4 pt-2">
@@ -39,11 +39,5 @@
 		label="Direct Remote Images"
 		description="When enabled, your browser loads images directly from TheAudioDB's CDN (faster). Disable to route all images through DroppedNeedle (more private)."
 		bind:checked={data.direct_remote_images_enabled}
-	/>
-
-	<ToggleRow
-		label="Prefer Local Cover Art"
-		description="When enabled, covers come from folder images (cover.jpg and similar) or art embedded in the audio files before any online source is checked. Local art still works when an image provider is down."
-		bind:checked={data.prefer_local_cover_art}
 	/>
 </div>

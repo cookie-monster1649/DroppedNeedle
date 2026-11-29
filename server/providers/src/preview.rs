@@ -1,5 +1,5 @@
 //! 30-second track and album previews via Deezer (primary) and iTunes (fallback),
-//! and Deezer artist pictures by Deezer artist id.
+//! Deezer artist pictures by Deezer artist id, and Deezer album ids by barcode.
 //!
 //! A Rust port of v2's preview repository. Both APIs are keyless. Deezer
 //! matches better (field-scoped query syntax, ordered album track lists);
@@ -26,7 +26,9 @@ use serde::{Deserialize, Serialize};
 use crate::RequestPriority;
 use crate::client::{decode, parse_base, unusable_base};
 use crate::error::{MAX_RETRY_AFTER, ProviderError};
-use crate::executor::{Answer, Backoff, Executor, Reply, Request, Spec, Url, standard_classify};
+use crate::executor::{
+    Answer, Backoff, Executor, Redirects, Reply, Request, Spec, Url, standard_classify,
+};
 use crate::itunes::ITunesClient;
 use crate::itunes::models::SongSearch;
 use crate::web_address::{self, WebAddress};
@@ -38,11 +40,15 @@ pub use self::catalog::{
     ARTIST_ALBUMS_CAP, DeezerAlbum, DeezerAlbumHit, DeezerAlbumTrack, DeezerArtistAlbum,
     DeezerArtistDetail, DeezerSearchHit, NamedRef,
 };
-
-use self::models::{AlbumSearch, AlbumTracks, DeezerArtist, DeezerFault, Track, TrackSearch};
+pub use self::models::SongLookup;
+use self::models::{
+    AlbumByUpc, AlbumSearch, AlbumTracks, DeezerArtist, DeezerFault, Track, TrackSearch,
+};
 
 /// Live Deezer API origin.
 pub const DEEZER_API_BASE: &str = "https://api.deezer.com";
+/// Live Deezer short-link origin.
+pub const DEEZER_LINKS_BASE: &str = "https://link.deezer.com";
 /// The provider name Deezer errors carry, and its rate row.
 pub const DEEZER: &str = "deezer";
 /// Preview length v2 stamps on every result.
@@ -68,7 +74,9 @@ pub static DEEZER_SPEC: Spec = Spec {
 ///
 /// - 800, no data: [`ProviderError::NotFound`], which the lookups read as
 ///   absence. Seen for an unknown album id on 2026-10-20.
-/// - Fork: 4 (quota): [`ProviderError::RateLimited`].
+/// - 4, quota: [`ProviderError::RateLimited`], which the executor paces and
+///   retries like a 429, never absence. Deezer's quota code, not yet seen on
+///   the wire.
 /// - any other code: [`ProviderError::BadRequest`] with the status, never
 ///   retried. Only 800 has been seen on the wire, so the other codes are
 ///   refused rather than mapped to a guessed meaning.
@@ -87,11 +95,9 @@ fn classify(answer: &Answer<'_>) -> Result<(), ProviderError> {
     };
     Err(match error.code {
         800 => ProviderError::NotFound { provider: DEEZER },
-        // Fork: 4 "Quota limit exceeded" is a limit, not a refusal: waited
-        // out and asked again.
         4 => ProviderError::RateLimited {
             provider: DEEZER,
-            retry_after: None,
+            retry_after: answer.retry_after(),
         },
         _ => ProviderError::BadRequest {
             provider: DEEZER,
@@ -115,8 +121,24 @@ pub struct PreviewTrack {
     pub preview_url: String,
     /// Preview length in seconds (always 30 from these legs).
     pub duration_s: Option<u32>,
-    /// Position within the album, when known.
+    /// Position within its disc, when known.
     pub position: Option<i64>,
+    /// The disc it is on, when known; none reads as disc 1.
+    #[serde(default)]
+    pub disc: Option<i64>,
+    /// Deezer's popularity score, higher is better known. None from iTunes,
+    /// which publishes no such number.
+    #[serde(default)]
+    pub rank: Option<i64>,
+}
+
+/// The service an album's previews came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewProvider {
+    /// Deezer, asked first.
+    Deezer,
+    /// iTunes, asked when Deezer has nothing.
+    Itunes,
 }
 
 // ---------------------------------------------------------------------------
@@ -148,6 +170,39 @@ pub fn names_match(wanted: &str, got: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Barcodes
+// ---------------------------------------------------------------------------
+
+/// A barcode as a 14-digit GTIN, padded with leading zeros, or `None` when it
+/// is not one: digits only, a GTIN length (8, 12, 13 or 14), at least eight
+/// significant digits and a valid check digit. Surrounding whitespace is
+/// ignored.
+fn gtin14(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if !matches!(raw.len(), 8 | 12 | 13 | 14) || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let gtin = format!("{raw:0>14}");
+    if gtin.trim_start_matches('0').len() < 8 {
+        return None;
+    }
+    // The check digit is the last one. Counting from the left, the digits
+    // before it weigh 3, 1, 3, and so on; with the check digit added, the
+    // weighted sum is a multiple of 10.
+    let digits: Vec<u32> = gtin.bytes().map(|b| u32::from(b - b'0')).collect();
+    let (check, body) = digits.split_last()?;
+    let sum: u32 = body
+        .iter()
+        .enumerate()
+        .map(|(at, digit)| {
+            let weight = if at % 2 == 0 { 3 } else { 1 };
+            digit * weight
+        })
+        .sum();
+    (sum + check).is_multiple_of(10).then_some(gtin)
+}
+
+// ---------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------
 
@@ -157,6 +212,7 @@ pub fn names_match(wanted: &str, got: &str) -> bool {
 pub struct PreviewClient {
     deezer: Executor,
     deezer_base: Option<Url>,
+    deezer_links: Option<Url>,
     itunes: ITunesClient,
 }
 
@@ -190,12 +246,19 @@ fn deezer_preview(hit: &Track) -> Option<&str> {
 
 impl PreviewClient {
     /// The client sending Deezer requests through `deezer` to the origin
-    /// at `deezer_base`, and iTunes requests through `itunes`.
+    /// at `deezer_base` and the short links at `deezer_links`, and iTunes
+    /// requests through `itunes`.
     #[must_use]
-    pub fn new(deezer: Executor, deezer_base: &str, itunes: ITunesClient) -> Self {
+    pub fn new(
+        deezer: Executor,
+        deezer_base: &str,
+        deezer_links: &str,
+        itunes: ITunesClient,
+    ) -> Self {
         Self {
             deezer,
             deezer_base: parse_base(deezer_base, DEEZER),
+            deezer_links: parse_base(deezer_links, DEEZER),
             itunes,
         }
     }
@@ -264,6 +327,112 @@ impl PreviewClient {
         Ok(artist.picture_xl.filter(|url| has_picture(url)))
     }
 
+    /// Deezer track `track_id`, `None` when Deezer does not hold it or
+    /// answers another id.
+    ///
+    /// # Errors
+    ///
+    /// The typed failure of the call or of its answer.
+    pub async fn deezer_track(
+        &self,
+        track_id: u64,
+        priority: RequestPriority,
+    ) -> Result<Option<SongLookup>, ProviderError> {
+        let id = track_id.to_string();
+        let Some(reply) = self
+            .deezer_get(&["track", id.as_str()], &[], priority)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let track: SongLookup = decode(&reply)?;
+        Ok((u64::try_from(track.id).ok() == Some(track_id)).then_some(track))
+    }
+
+    /// The Deezer id of the album whose barcode is `barcode`. `None` when no
+    /// answer names an album whose barcode equals it once both are padded to
+    /// 14 digits, or when `barcode` is not a GTIN. When the GTIN-13 starts with
+    /// 0, the 12-digit form is asked first and the GTIN-13 form second; otherwise
+    /// only the GTIN-13 form is asked. The 14-digit form is never asked: Deezer
+    /// answers it with code 800. A GTIN-14 whose first (indicator) digit is not
+    /// 0 names a pack of items, never an album, so nothing is asked for it.
+    ///
+    /// # Errors
+    ///
+    /// The typed failure of a call or of its answer, quota included.
+    pub async fn deezer_album_by_upc(
+        &self,
+        barcode: &str,
+        priority: RequestPriority,
+    ) -> Result<Option<u64>, ProviderError> {
+        let Some(gtin) = gtin14(barcode).filter(|gtin| gtin.starts_with('0')) else {
+            return Ok(None);
+        };
+        let gtin13 = &gtin[1..];
+        // Deezer answers the leading-zero GTIN-13 of a UPC-A with code 800
+        // (probed), so the 12-digit form is asked first.
+        let forms = if gtin13.starts_with('0') {
+            vec![&gtin[2..], gtin13]
+        } else {
+            vec![gtin13]
+        };
+        for form in forms {
+            let segment = format!("upc:{form}");
+            let Some(reply) = self
+                .deezer_get(&["album", segment.as_str()], &[], priority)
+                .await?
+            else {
+                continue;
+            };
+            let album: AlbumByUpc = decode(&reply)?;
+            if format!("{:0>14}", album.upc) == gtin {
+                return Ok(Some(album.id));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Where Deezer short link `code` (`link.deezer.com/s/{code}`) leads:
+    /// the address in its redirect's `dest`, else the redirect itself;
+    /// `None` when it does not redirect. The redirect is read, never
+    /// followed.
+    ///
+    /// Checked on 2026-11-20: a short link answers a 301 to
+    /// `link.deezer.com/?dest=<the deezer.com address>&...`.
+    ///
+    /// # Errors
+    ///
+    /// The typed failure of the call.
+    pub async fn deezer_short_link(
+        &self,
+        code: &str,
+        priority: RequestPriority,
+    ) -> Result<Option<String>, ProviderError> {
+        let base = self
+            .deezer_links
+            .as_ref()
+            .ok_or_else(|| unusable_base(DEEZER))?;
+        let request = Request::get(base, &["s", code], &[])
+            .map_err(|_| unusable_base(DEEZER))?
+            .redirects(Redirects::Return);
+        let reply = match self.deezer.send(request, priority).await {
+            Ok(reply) => reply,
+            Err(ProviderError::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !(300..400).contains(&reply.status()) {
+            return Ok(None);
+        }
+        let Some(location) = reply.header("location").and_then(|at| base.join(at).ok()) else {
+            return Ok(None);
+        };
+        let dest = location
+            .query_pairs()
+            .find(|(key, _)| key == "dest")
+            .map(|(_, value)| value.into_owned());
+        Ok(Some(dest.unwrap_or_else(|| location.to_string())))
+    }
+
     /// One track preview via Deezer's field-scoped search.
     /// The first hit carrying a preview URL wins.
     ///
@@ -299,6 +468,8 @@ impl PreviewClient {
                 preview_url: preview_url.to_owned(),
                 duration_s: Some(PREVIEW_DURATION_S),
                 position: hit.track_position,
+                disc: hit.disk_number,
+                rank: hit.rank,
             })
         }))
     }
@@ -373,6 +544,8 @@ impl PreviewClient {
                 preview_url: preview_url.to_owned(),
                 duration_s: Some(PREVIEW_DURATION_S),
                 position,
+                disc: hit.disk_number,
+                rank: hit.rank,
             });
             if results.len() >= limit {
                 break;
@@ -431,6 +604,8 @@ impl PreviewClient {
                 preview_url: preview_url.to_string(),
                 duration_s: Some(PREVIEW_DURATION_S),
                 position: None,
+                disc: hit.disc_number,
+                rank: None,
             }))
     }
 
@@ -470,6 +645,8 @@ impl PreviewClient {
                 preview_url: preview_url.to_string(),
                 duration_s: Some(PREVIEW_DURATION_S),
                 position,
+                disc: hit.disc_number,
+                rank: None,
             });
             if results.len() >= limit {
                 break;
@@ -529,6 +706,8 @@ impl PreviewClient {
                 preview_url: web_address::or_empty(hit.preview.clone()),
                 duration_s: Some(PREVIEW_DURATION_S),
                 position: None,
+                disc: hit.disk_number,
+                rank: hit.rank,
             });
             if results.len() >= limit {
                 break;
@@ -556,27 +735,27 @@ impl PreviewClient {
         }
     }
 
-    /// Ordered 30s samples of an album's first tracks with Deezer-to-iTunes
-    /// fallback.
+    /// Ordered 30s samples of an album's first `limit` tracks with
+    /// Deezer-to-iTunes fallback, and the service that had them.
     pub async fn get_album_preview_tracks(
         &self,
         artist: &str,
         album: &str,
         limit: usize,
         priority: RequestPriority,
-    ) -> (Vec<PreviewTrack>, Option<&'static str>) {
+    ) -> (Vec<PreviewTrack>, Option<PreviewProvider>) {
         match self
             .deezer_album_tracks(artist, album, limit, priority)
             .await
         {
-            Ok(tracks) if !tracks.is_empty() => return (tracks, Some("deezer")),
+            Ok(tracks) if !tracks.is_empty() => return (tracks, Some(PreviewProvider::Deezer)),
             _ => {}
         }
         match self
             .itunes_album_tracks(artist, album, limit, priority)
             .await
         {
-            Ok(tracks) if !tracks.is_empty() => (tracks, Some("itunes")),
+            Ok(tracks) if !tracks.is_empty() => (tracks, Some(PreviewProvider::Itunes)),
             _ => (Vec::new(), None),
         }
     }
@@ -622,5 +801,194 @@ mod fork_deezer_tests {
     fn search_text_drops_brackets_and_quotes() {
         assert_eq!(search_safe(r#"No Sleep (001) "x""#), "No Sleep  001   x ");
         assert!(!search_safe("Bailando (1)").contains(['(', ')']));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::gtin14;
+    use crate::test_support::ScriptedWire;
+    use crate::{ProviderEndpoints, Providers, RequestPriority};
+
+    const BASE: &str = "https://api.deezer.com";
+    /// In Rainbows, UPC 634904032463.
+    const IN_RAINBOWS: &str = include_str!("../../tests/fixtures/deezer/album_upc_12.json");
+    /// Mellon Collie (Remastered), EAN 5099997855354.
+    const MELLON_COLLIE: &str = include_str!("../../tests/fixtures/deezer/album_upc_13.json");
+    const UNKNOWN_14: &str = include_str!("../../tests/fixtures/deezer/album_upc_14.json");
+    /// In Rainbows' GTIN-13 form with a leading zero: code 800.
+    const LEADING_ZERO_800: &str =
+        include_str!("../../tests/fixtures/deezer/album_upc_13_leading_zero.json");
+    const UNKNOWN: &str = include_str!("../../tests/fixtures/deezer/album_upc_unknown.json");
+    /// Synthetic: no quota answer has been recorded, so this body is written by
+    /// hand. Only its code is read; Deezer's quota code is 4.
+    const QUOTA: &str = r#"{"error":{"code":4}}"#;
+
+    /// Providers with Deezer at [`BASE`], answering from `wire`.
+    fn providers(wire: &Arc<ScriptedWire>) -> Providers {
+        Providers::unpaced_at(
+            wire.clone(),
+            ProviderEndpoints {
+                deezer: BASE.to_owned(),
+                ..ProviderEndpoints::closed()
+            },
+        )
+    }
+
+    /// The paths the wire was asked for, in order.
+    fn asked(wire: &ScriptedWire) -> Vec<String> {
+        wire.sent()
+            .iter()
+            .map(|sent| sent.url.path().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn barcode_normaliser_table() {
+        let cases = [
+            ("634904032463", Some("00634904032463")),
+            ("0634904032463", Some("00634904032463")),
+            ("00634904032463", Some("00634904032463")),
+            ("5099997855354", Some("05099997855354")),
+            ("05099997855354", Some("05099997855354")),
+            (" 634904032463 ", Some("00634904032463")),
+            ("634904032464", None),
+            ("5099997855355", None),
+            ("000000000017", None),
+            ("00000017", None),
+            ("63490403246X", None),
+            ("6349 0403 2463", None),
+            ("123456789", None),
+            ("123456789012345", None),
+            ("", None),
+        ];
+        for (barcode, expected) in cases {
+            assert_eq!(gtin14(barcode).as_deref(), expected, "barcode {barcode:?}");
+        }
+    }
+
+    /// A 14-digit barcode asks only its GTIN-13 form. A 12-digit barcode asks its
+    /// 12-digit form first, and the hit ends the lookup. The leading-zero GTIN-13
+    /// form is scripted with its recorded 800 and must not be asked, so a lookup
+    /// that asked it would show in the request list.
+    #[tokio::test]
+    async fn barcode_lookup_takes_the_album_whose_barcode_matches() {
+        let wire = Arc::new(ScriptedWire::new());
+        wire.answer(
+            &format!("{BASE}/album/upc:5099997855354"),
+            200,
+            &[],
+            MELLON_COLLIE,
+        );
+        let found = providers(&wire)
+            .previews
+            .deezer_album_by_upc("05099997855354", RequestPriority::UserInitiated)
+            .await;
+        assert_eq!(found, Ok(Some(6158273)));
+        assert_eq!(asked(&wire), ["/album/upc:5099997855354"]);
+
+        let wire = Arc::new(ScriptedWire::new());
+        wire.answer(
+            &format!("{BASE}/album/upc:0634904032463"),
+            200,
+            &[],
+            LEADING_ZERO_800,
+        );
+        wire.answer(
+            &format!("{BASE}/album/upc:634904032463"),
+            200,
+            &[],
+            IN_RAINBOWS,
+        );
+        let found = providers(&wire)
+            .previews
+            .deezer_album_by_upc("634904032463", RequestPriority::UserInitiated)
+            .await;
+        assert_eq!(found, Ok(Some(14880659)));
+        assert_eq!(asked(&wire), ["/album/upc:634904032463"]);
+    }
+
+    /// Code 800 and an answer naming another barcode are both absence. The
+    /// 14-digit form is scripted too, so a lookup that asked it would show. In
+    /// the second case the 12-digit answer is a scripted mismatch (another
+    /// album's recorded answer, given at the path asked); the leading-zero
+    /// answer is recorded.
+    #[tokio::test]
+    async fn barcode_lookup_is_absence_for_code_800_and_for_a_miss() {
+        let wire = Arc::new(ScriptedWire::new());
+        wire.answer(
+            &format!("{BASE}/album/upc:05099997855354"),
+            200,
+            &[],
+            UNKNOWN_14,
+        );
+        wire.answer(
+            &format!("{BASE}/album/upc:5099997855354"),
+            200,
+            &[],
+            UNKNOWN,
+        );
+        let found = providers(&wire)
+            .previews
+            .deezer_album_by_upc("05099997855354", RequestPriority::UserInitiated)
+            .await;
+        assert_eq!(found, Ok(None));
+        assert_eq!(asked(&wire), ["/album/upc:5099997855354"]);
+
+        let wire = Arc::new(ScriptedWire::new());
+        // The mismatch is scripted: Mellon Collie's recorded answer, given at
+        // the 12-digit path that In Rainbows' barcode asks first.
+        wire.answer(
+            &format!("{BASE}/album/upc:634904032463"),
+            200,
+            &[],
+            MELLON_COLLIE,
+        );
+        wire.answer(
+            &format!("{BASE}/album/upc:0634904032463"),
+            200,
+            &[],
+            LEADING_ZERO_800,
+        );
+        let found = providers(&wire)
+            .previews
+            .deezer_album_by_upc("634904032463", RequestPriority::UserInitiated)
+            .await;
+        assert_eq!(found, Ok(None));
+        assert_eq!(
+            asked(&wire),
+            ["/album/upc:634904032463", "/album/upc:0634904032463"]
+        );
+
+        // A GTIN-14 with indicator digit 1 is a pack of In Rainbows, not the
+        // album: nothing is asked.
+        let wire = Arc::new(ScriptedWire::new());
+        let found = providers(&wire)
+            .previews
+            .deezer_album_by_upc("10634904032460", RequestPriority::UserInitiated)
+            .await;
+        assert_eq!(found, Ok(None));
+        assert!(asked(&wire).is_empty());
+    }
+
+    /// A quota answer is a failure the executor paces and retries, never
+    /// absence: the retry's album is the answer.
+    #[tokio::test(start_paused = true)]
+    async fn barcode_lookup_paces_a_quota_answer_and_retries_it() {
+        let wire = Arc::new(ScriptedWire::new());
+        let url = format!("{BASE}/album/upc:5099997855354");
+        wire.answer(&url, 200, &[], QUOTA);
+        wire.answer(&url, 200, &[], MELLON_COLLIE);
+        let found = providers(&wire)
+            .previews
+            .deezer_album_by_upc("5099997855354", RequestPriority::BackgroundSync)
+            .await;
+        assert_eq!(found, Ok(Some(6158273)));
+        assert_eq!(
+            asked(&wire),
+            ["/album/upc:5099997855354", "/album/upc:5099997855354"]
+        );
     }
 }

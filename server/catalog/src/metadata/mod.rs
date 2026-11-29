@@ -31,6 +31,7 @@ pub mod ports;
 pub mod precache;
 pub mod search;
 // Fork: artist pages on stand-in ids.
+pub mod song_links;
 pub mod source_artist;
 pub mod source_search;
 pub mod upstream;
@@ -50,6 +51,7 @@ use self::error::CatalogError;
 use self::library::LocalCatalog;
 use self::upstream::Upstream;
 use crate::artwork::warm::{CoverWarm, WarmTargets};
+use crate::discover::facts::KeptFacts;
 
 /// The catalog service. Clone shares everything.
 #[derive(Clone)]
@@ -59,6 +61,7 @@ pub struct Catalog {
     purchase_links: Arc<dyn ports::PurchaseLinkSource>,
     details: Arc<dyn ports::DetailsSource>,
     cover_warm: CoverWarm,
+    facts: KeptFacts,
 }
 
 /// What the pages read beyond MusicBrainz and the library, built before
@@ -73,6 +76,8 @@ pub struct PageSources {
     pub details: Arc<dyn ports::DetailsSource>,
     /// Where pages queue the background warm of the images they show.
     pub cover_warm: CoverWarm,
+    /// The kept provider facts: similar artists and album lists.
+    pub facts: KeptFacts,
 }
 
 struct Inner {
@@ -95,6 +100,7 @@ impl Catalog {
             purchase_links,
             details,
             cover_warm,
+            facts,
         } = sources;
         Self {
             inner: Arc::new(Inner {
@@ -107,7 +113,13 @@ impl Catalog {
             purchase_links,
             details,
             cover_warm,
+            facts,
         }
+    }
+
+    /// The kept provider facts the pages read.
+    pub(crate) fn facts(&self) -> &KeptFacts {
+        &self.facts
     }
 
     /// Queue a background warm of `targets`.
@@ -339,15 +351,15 @@ const PLUGIN_DETAILS: Policy = Policy {
     fresh: Duration::from_secs(3600),
     miss: Duration::from_secs(3600),
 };
-/// Last.fm artist and album details: an hour.
+/// Last.fm artist and album details: a day found, six hours missing.
 const LASTFM_DETAILS: Policy = Policy {
-    fresh: Duration::from_secs(3600),
-    miss: Duration::from_secs(3600),
-};
-/// Wikipedia and Wikidata biographies: six hours.
-const BIOGRAPHY: Policy = Policy {
-    fresh: Duration::from_secs(6 * 3600),
+    fresh: Duration::from_secs(24 * 3600),
     miss: Duration::from_secs(6 * 3600),
+};
+/// Wikipedia and Wikidata biographies: a week found, a day missing.
+const BIOGRAPHY: Policy = Policy {
+    fresh: Duration::from_secs(7 * 86400),
+    miss: Duration::from_secs(24 * 3600),
 };
 /// Purchase options: a week.
 const PURCHASE: Policy = Policy {

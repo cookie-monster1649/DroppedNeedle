@@ -5,16 +5,18 @@ use super::browse::validate_music_folder;
 use super::error::{NOT_AUTHORIZED, NOT_FOUND, SubsonicError};
 use super::ids::{IdKind, decode, decode_expect, encode};
 use super::models::{
-    SAlbumInfo, SArtistInfo, SBookmark, SLyrics, SLyricsLine, SPlayQueue, SPlayQueueByIndex,
-    SPlaylist, SScanStatus, SSearchResult, SStructuredLyrics, SUser, Wrap,
+    SAgent, SAlbumInfo, SArtistInfo, SBookmark, SCue, SCueLine, SLyrics, SLyricsLine, SPlayQueue,
+    SPlayQueueByIndex, SPlaylist, SScanStatus, SSearchResult, SSimilarArtist, SSonicMatch,
+    SStructuredLyrics, SUser, Wrap,
 };
 use super::params::SubsonicParameters;
 use super::picture::{INFO_SIZES, PictureKind};
-use super::records::{PlaylistDetail, PlaylistRecord};
+use super::records::{PlaylistDetail, PlaylistEntry, PlaylistRecord};
 use super::views::{ViewTrack, iso};
 use super::{Ctx, Outcome};
-use crate::library::CompatError;
+use crate::library::{CompatError, SoundSeed};
 use crate::subsonic::principal::CompatPrincipal;
+use droppedneedle_library::tags::lyrics::{AgentRole, LyricsKind, LyricsTrack};
 
 /// Max play-queue items.
 pub const MAX_QUEUE_ITEMS: usize = 500;
@@ -31,15 +33,11 @@ pub async fn playlist_detail(
     ctx: &Ctx<'_>,
     detail: &PlaylistDetail,
 ) -> Result<SPlaylist, SubsonicError> {
-    let mut tracks = Vec::new();
-    for entry in &detail.tracks {
-        let Some(file_id) = entry.library_file_id.as_deref() else {
-            continue;
-        };
-        if let Some(track) = ctx.store.get_track(file_id).await.map_err(Ctx::store_err)? {
-            tracks.push(track);
-        }
-    }
+    let tracks: Vec<ViewTrack> = served_entries(ctx, &detail.tracks)
+        .await?
+        .into_iter()
+        .map(|(_, track)| track)
+        .collect();
     let owner = if detail.is_owner {
         ctx.user()?.username().to_owned()
     } else {
@@ -52,6 +50,36 @@ pub async fn playlist_detail(
         owner,
         detail.can_edit,
     ))
+}
+
+/// The entries of `entries` an app is served, in order, with their
+/// tracks: those with a library file whose track is live. An app's
+/// indexes and its rewrites count these alone, so the songs it never sees
+/// (waiting for a download, or a file that is gone) are never touched.
+async fn served_entries(
+    ctx: &Ctx<'_>,
+    entries: &[PlaylistEntry],
+) -> Result<Vec<(String, ViewTrack)>, SubsonicError> {
+    let file_ids: Vec<String> = entries
+        .iter()
+        .filter_map(|entry| entry.library_file_id.clone())
+        .collect();
+    if file_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let by_id = ctx
+        .store
+        .get_tracks_by_file_ids(&file_ids)
+        .await
+        .map_err(Ctx::store_err)?;
+    Ok(entries
+        .iter()
+        .filter_map(|entry| {
+            let file_id = entry.library_file_id.as_deref()?;
+            let track = by_id.get(file_id)?.clone();
+            Some((entry.id.clone(), track))
+        })
+        .collect())
 }
 
 /// A playlist with the tracks it serves.
@@ -134,8 +162,9 @@ pub async fn playlist(ctx: &Ctx<'_>) -> Result<Outcome, SubsonicError> {
     Outcome::keyed("playlist", playlist_detail(ctx, &detail).await?)
 }
 
-/// Create a playlist, or replace its contents when `playlistId` is given.
-/// Every read comes first and the change is one write with nothing read
+/// Create a playlist, or rewrite the songs it serves when `playlistId` is
+/// given: songs the app is not shown stay where they are. Every read comes
+/// first and the change is one write with nothing read
 /// back, so a busy answer means nothing was written and asking again is
 /// safe. The answer lists the songs as read before the write.
 pub async fn create_playlist(ctx: &Ctx<'_>) -> Result<Outcome, SubsonicError> {
@@ -146,12 +175,15 @@ pub async fn create_playlist(ctx: &Ctx<'_>) -> Result<Outcome, SubsonicError> {
         .map(|sid| decode_expect(sid, IdKind::Track))
         .collect::<Result<Vec<_>, _>>()?;
     let song_file_ids = current_tracks(ctx, song_file_ids).await?;
-    let mut tracks = Vec::new();
-    for fid in &song_file_ids {
-        if let Some(track) = ctx.store.get_track(fid).await.map_err(Ctx::store_err)? {
-            tracks.push(track);
-        }
-    }
+    let by_id = ctx
+        .store
+        .get_tracks_by_file_ids(&song_file_ids)
+        .await
+        .map_err(Ctx::store_err)?;
+    let tracks: Vec<ViewTrack> = song_file_ids
+        .iter()
+        .filter_map(|fid| by_id.get(fid).cloned())
+        .collect();
     let mut other_owner = None;
     let record = match ctx.p("playlistId")? {
         Some(playlist_id) => {
@@ -162,8 +194,20 @@ pub async fn create_playlist(ctx: &Ctx<'_>) -> Result<Outcome, SubsonicError> {
                 .other_owner_name(&pid, &user_id)
                 .await
                 .map_err(Ctx::store_err)?;
+            // Only the songs the app was shown are rewritten; on a playlist
+            // the caller may not read, the write refuses as it always has.
+            let shown = match ctx
+                .store
+                .get_playlist_with_tracks(&pid, &user_id)
+                .await
+                .map_err(Ctx::store_err)?
+            {
+                Some(detail) => served_entries(ctx, &detail.tracks).await?,
+                None => Vec::new(),
+            };
+            let served = shown.into_iter().map(|(id, _)| id).collect();
             ctx.store
-                .replace_playlist(&pid, &user_id, name.as_deref(), &song_file_ids)
+                .replace_playlist(&pid, &user_id, name.as_deref(), served, &song_file_ids)
                 .await
                 .map_err(Ctx::store_err)?
         }
@@ -231,14 +275,17 @@ pub async fn update_playlist(ctx: &Ctx<'_>) -> Result<Outcome, SubsonicError> {
             .await
             .map_err(Ctx::store_err)?
         {
-            Some(entries) => (
-                remove_indices
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|index| entries.get(index as usize).map(|entry| entry.id.clone()))
-                    .collect::<Vec<_>>(),
-                false,
-            ),
+            Some(entries) => {
+                let served = served_entries(ctx, &entries).await?;
+                (
+                    remove_indices
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|index| served.get(index as usize).map(|(id, _)| id.clone()))
+                        .collect::<Vec<_>>(),
+                    false,
+                )
+            }
             None => (Vec::new(), true),
         }
     };
@@ -388,44 +435,49 @@ pub async fn starred_lists(
     SubsonicError,
 > {
     let user_id = ctx.user()?.user_id().to_owned();
-    let mut artists = Vec::new();
-    for (mbid, _) in ctx
+    let artist_ids: Vec<String> = ctx
         .store
         .list_favorites(&user_id, IdKind::Artist)
         .await
         .map_err(Ctx::store_err)?
-    {
-        if let Some((artist, _)) = ctx
-            .store
-            .get_artist_with_albums(&mbid)
-            .await
-            .map_err(Ctx::store_err)?
-        {
-            artists.push(artist);
-        }
-    }
-    let mut albums = Vec::new();
-    for (rg, _) in ctx
+        .into_iter()
+        .map(|(mbid, _)| mbid)
+        .collect();
+    let artists = ctx
+        .store
+        .get_artists_by_ids(&artist_ids)
+        .await
+        .map_err(Ctx::store_err)?;
+    let album_ids: Vec<String> = ctx
         .store
         .list_favorites(&user_id, IdKind::Album)
         .await
         .map_err(Ctx::store_err)?
-    {
-        if let Some(album) = ctx.store.get_album(&rg).await.map_err(Ctx::store_err)? {
-            albums.push(album);
-        }
-    }
-    let mut songs = Vec::new();
-    for (fid, _) in ctx
+        .into_iter()
+        .map(|(rg, _)| rg)
+        .collect();
+    let albums = ctx
+        .store
+        .get_albums_by_ids(&album_ids)
+        .await
+        .map_err(Ctx::store_err)?;
+    let track_ids: Vec<String> = ctx
         .store
         .list_favorites(&user_id, IdKind::Track)
         .await
         .map_err(Ctx::store_err)?
-    {
-        if let Some(track) = ctx.store.get_track(&fid).await.map_err(Ctx::store_err)? {
-            songs.push(track);
-        }
-    }
+        .into_iter()
+        .map(|(fid, _)| fid)
+        .collect();
+    let tracks_by_id = ctx
+        .store
+        .get_tracks_by_file_ids(&track_ids)
+        .await
+        .map_err(Ctx::store_err)?;
+    let songs: Vec<super::views::ViewTrack> = track_ids
+        .iter()
+        .filter_map(|fid| tracks_by_id.get(fid).cloned())
+        .collect();
     Ok((artists, albums, songs))
 }
 
@@ -910,12 +962,18 @@ pub fn effective_username(user: &CompatPrincipal) -> String {
 }
 
 /// Artist info: projected MBID or an empty string (else the raw mbid when
-/// it looks like one) plus small/medium/large open picture links. `count`
-/// and `includeNotPresent` are parsed and ignored.
+/// it looks like one) plus small/medium/large open picture links, and up
+/// to `count` similar artists the library holds, from the similar-artists
+/// answer Discover keeps (kept rows only: an artist with none has none,
+/// and nothing is asked for). `includeNotPresent` is parsed and ignored:
+/// an artist the library lacks has nothing to open.
 pub async fn artist_info(ctx: &Ctx<'_>) -> Result<Outcome, SubsonicError> {
     let mbid = decode_expect(&ctx.p("id")?.unwrap_or_default(), IdKind::Artist)?;
     let mbid = current_id(ctx, IdKind::Artist, mbid).await?;
-    ctx.pint("count", Some(20), Some(0), Some(500))?;
+    let count = ctx
+        .pint("count", Some(20), Some(0), Some(500))?
+        .unwrap_or(20)
+        .max(0) as usize;
     ctx.pbool("includeNotPresent", false)?;
     let (artist, _) = ctx
         .store
@@ -932,11 +990,31 @@ pub async fn artist_info(ctx: &Ctx<'_>) -> Result<Outcome, SubsonicError> {
     };
     let [small, medium, large] = INFO_SIZES
         .map(|size| ctx.picture_link(PictureKind::Artist, &artist.artist_mbid, size, None));
-    let key = if ctx.endpoint_name == "getartistinfo2" {
-        "artistInfo2"
-    } else {
-        "artistInfo"
+    let id3 = ctx.endpoint_name == "getartistinfo2";
+    let key = if id3 { "artistInfo2" } else { "artistInfo" };
+    let similar = match artist
+        .musicbrainz_artist_id
+        .as_deref()
+        .filter(|_| artist.provider_identity_projected && count > 0)
+    {
+        Some(artist_mbid) => ctx
+            .store
+            .similar_artists(artist_mbid, count)
+            .await
+            .map_err(Ctx::store_err)?,
+        None => Vec::new(),
     };
+    let similar_artist = similar
+        .iter()
+        .filter(|similar| similar.artist_mbid != artist.artist_mbid)
+        .map(|similar| {
+            if id3 {
+                SSimilarArtist::Id3(ctx.artist_id3(similar))
+            } else {
+                SSimilarArtist::File(ctx.artist_file(similar))
+            }
+        })
+        .collect();
     Outcome::keyed(
         key,
         SArtistInfo {
@@ -946,7 +1024,7 @@ pub async fn artist_info(ctx: &Ctx<'_>) -> Result<Outcome, SubsonicError> {
             smallImageUrl: small,
             mediumImageUrl: medium,
             largeImageUrl: large,
-            similarArtist: Vec::new(),
+            similarArtist: similar_artist,
         },
     )
 }
@@ -988,9 +1066,14 @@ pub async fn album_info(ctx: &Ctx<'_>) -> Result<Outcome, SubsonicError> {
     )
 }
 
-/// Structured lyrics (extension songLyrics:1); no lyrics -> empty list.
+/// Structured lyrics (extension songLyrics:1 and 2); no lyrics -> empty
+/// list. Without `enhanced` the answer is songLyrics:1: the main track
+/// only, lines with their starts. With it, the main track then each
+/// translation and pronunciation, each with its kind, line ends and word
+/// timing.
 pub async fn lyrics_by_song_id(ctx: &Ctx<'_>) -> Result<Outcome, SubsonicError> {
     let file_id = decode_expect(&ctx.p("id")?.unwrap_or_default(), IdKind::Track)?;
+    let enhanced = ctx.pbool("enhanced", false)?;
     let file_id = current_id(ctx, IdKind::Track, file_id).await?;
     let track = ctx
         .store
@@ -1005,23 +1088,119 @@ pub async fn lyrics_by_song_id(ctx: &Ctx<'_>) -> Result<Outcome, SubsonicError> 
         .map_err(Ctx::store_err)?;
     let mut values = Vec::new();
     if let Some(lyrics) = lyrics {
-        values.push(SStructuredLyrics {
-            lang: lyrics.language,
-            synced: lyrics.synced,
-            line: lyrics
-                .lines
-                .into_iter()
-                .map(|line| SLyricsLine {
-                    value: line.value,
-                    start: line.start_ms,
-                })
-                .collect(),
-            displayArtist: (!track.artist_name.is_empty()).then(|| track.artist_name.clone()),
-            displayTitle: (!track.title.is_empty()).then(|| track.title.clone()),
-            offset: None,
-        });
+        let layers = if enhanced {
+            lyrics.layers.as_slice()
+        } else {
+            &[]
+        };
+        for lyrics_track in std::iter::once(&lyrics.main).chain(layers) {
+            values.push(SStructuredLyrics {
+                displayArtist: (!track.artist_name.is_empty()).then(|| track.artist_name.clone()),
+                displayTitle: (!track.title.is_empty()).then(|| track.title.clone()),
+                ..structured_lyrics(lyrics_track, enhanced)
+            });
+        }
     }
     Outcome::keyed("lyricsList", Wrap("structuredLyrics", values))
+}
+
+/// One lyrics track as a `structuredLyrics` entry. Under `enhanced`: its
+/// kind, each line's end when it has a start, and its cue lines when it
+/// is synced, with the agents they name. OpenSubsonic requires a start on
+/// every line of a synced set (Music Assistant 2.10.13 drops its whole
+/// track sync on one without), so a synced set with a line that has none
+/// goes out unsynced, with no times and no cue lines.
+fn structured_lyrics(lyrics: &LyricsTrack, enhanced: bool) -> SStructuredLyrics {
+    let all_timed = lyrics.lines().iter().all(|line| line.start_ms().is_some());
+    let timed = !lyrics.synced() || all_timed;
+    let synced = lyrics.synced() && all_timed;
+    let line = lyrics
+        .lines()
+        .iter()
+        .map(|line| SLyricsLine {
+            value: line.text().to_owned(),
+            start: line.start_ms().filter(|_| timed),
+            end: line
+                .start_ms()
+                .and(line.end_ms())
+                .filter(|_| enhanced && timed),
+        })
+        .collect();
+    let mut cue_lines = Vec::new();
+    if enhanced && synced {
+        for (index, line) in lyrics.lines().iter().enumerate() {
+            for cue_line in line.cue_lines() {
+                let (start, end) = cue_line.span(line.end_ms());
+                let value = cue_line.text();
+                cue_lines.push(SCueLine {
+                    index,
+                    agentId: cue_line
+                        .agent()
+                        .and_then(|agent| lyrics.agents().get(agent))
+                        .map(|agent| agent.id().to_owned()),
+                    start,
+                    end,
+                    value: value.to_owned(),
+                    cue: cue_line
+                        .cues()
+                        .iter()
+                        .map(|cue| SCue {
+                            start: cue.start_ms(),
+                            end: cue.end_ms(),
+                            value: value
+                                .get(cue.byte_start()..=cue.byte_end())
+                                .unwrap_or_default()
+                                .to_owned(),
+                            byteStart: cue.byte_start(),
+                            byteEnd: cue.byte_end(),
+                        })
+                        .collect(),
+                });
+            }
+        }
+    }
+    let agents = if cue_lines.is_empty() {
+        Vec::new()
+    } else {
+        lyrics
+            .agents()
+            .iter()
+            .map(|agent| SAgent {
+                id: agent.id().to_owned(),
+                role: agent_role(agent.role()),
+                name: agent.name().map(str::to_owned),
+            })
+            .collect()
+    };
+    SStructuredLyrics {
+        kind: enhanced.then(|| lyrics_kind(lyrics.kind())),
+        lang: lyrics.lang().unwrap_or("und").to_owned(),
+        synced,
+        line,
+        agents,
+        cueLine: cue_lines,
+        displayArtist: None,
+        displayTitle: None,
+    }
+}
+
+/// A lyrics track's kind as songLyrics:2 spells it.
+fn lyrics_kind(kind: LyricsKind) -> &'static str {
+    match kind {
+        LyricsKind::Main => "main",
+        LyricsKind::Translation => "translation",
+        LyricsKind::Pronunciation => "pronunciation",
+    }
+}
+
+/// An agent's role as songLyrics:2 spells it.
+fn agent_role(role: AgentRole) -> &'static str {
+    match role {
+        AgentRole::Main => "main",
+        AgentRole::Voice => "voice",
+        AgentRole::Bg => "bg",
+        AgentRole::Group => "group",
+    }
 }
 
 /// Legacy flat lyrics: exact title (+artist) match, deterministic by
@@ -1064,9 +1243,10 @@ pub async fn lyrics(ctx: &Ctx<'_>) -> Result<Outcome, SubsonicError> {
     let value = lyrics
         .map(|lyrics| {
             lyrics
-                .lines
-                .into_iter()
-                .map(|line| line.value)
+                .main
+                .lines()
+                .iter()
+                .map(|line| line.text())
                 .collect::<Vec<_>>()
                 .join("\n")
         })
@@ -1079,6 +1259,13 @@ pub async fn lyrics(ctx: &Ctx<'_>) -> Result<Outcome, SubsonicError> {
             value,
         },
     )
+}
+
+/// An empty list under `key`, its items named `item`: podcasts and
+/// internet radio, which the server does not keep. Music Assistant syncs
+/// both and logs a failed step on the unknown-method 404.
+pub async fn nothing_kept(key: &'static str, item: &'static str) -> Result<Outcome, SubsonicError> {
+    Outcome::keyed(key, Wrap(item, Vec::<super::models::SChild>::new()))
 }
 
 /// Genre list.
@@ -1224,12 +1411,19 @@ pub async fn top_songs(ctx: &Ctx<'_>) -> Result<Outcome, SubsonicError> {
     )
 }
 
-/// Similar songs for an artist id (shared by both spellings).
+/// Similar songs for an artist, album or song id (shared by both
+/// spellings). While the sound engine answers apps, the library's tracks
+/// that sound like the song, the album's tracks or some of the artist's,
+/// in a station's walking order. Otherwise, or when nothing sounds near
+/// enough, an album or song stands for its album artist (a song without
+/// one, for its own artist) and the artist's tracks answer; Music
+/// Assistant sends a song id for track radio.
 pub async fn similar_songs_query(
     ctx: &Ctx<'_>,
 ) -> Result<Vec<super::views::ViewTrack>, SubsonicError> {
-    let mbid = decode_expect(&ctx.p("id")?.unwrap_or_default(), IdKind::Artist)?;
-    let mbid = current_id(ctx, IdKind::Artist, mbid).await?;
+    let (kind, internal) = super::ids::decode(&ctx.p("id")?.unwrap_or_default())?;
+    let internal = current_id(ctx, kind, internal).await?;
+    let mbid = similar_seed_artist(ctx, kind, &internal).await?;
     let count = ctx
         .pint("count", Some(50), Some(1), Some(500))?
         .unwrap_or(50)
@@ -1244,10 +1438,171 @@ pub async fn similar_songs_query(
         return Err(SubsonicError::new(NOT_FOUND, "Artist not found"));
     }
     let user_id = ctx.user()?.user_id().to_owned();
+    let seed = match kind {
+        IdKind::Track => Some(SoundSeed::Track(&internal)),
+        IdKind::Album => Some(SoundSeed::Album(&internal)),
+        IdKind::Artist => Some(SoundSeed::Artist(&internal)),
+        IdKind::Playlist | IdKind::Genre => None,
+    };
+    if let Some(seed) = seed {
+        let found = ctx
+            .store
+            .sound_similar(&user_id, seed, count)
+            .await
+            .map_err(Ctx::store_err)?;
+        if !found.is_empty() {
+            return Ok(found);
+        }
+    }
     ctx.store
         .get_similar_songs(&mbid, &user_id, count)
         .await
         .map_err(Ctx::store_err)
+}
+
+/// The artist a getSimilarSongs id stands for; 70 for any other kind of
+/// id, or one that names nothing.
+async fn similar_seed_artist(
+    ctx: &Ctx<'_>,
+    kind: IdKind,
+    internal: &str,
+) -> Result<String, SubsonicError> {
+    let not_found = || SubsonicError::new(NOT_FOUND, "Artist not found");
+    match kind {
+        IdKind::Artist => Ok(internal.to_owned()),
+        IdKind::Album => ctx
+            .store
+            .get_album(internal)
+            .await
+            .map_err(Ctx::store_err)?
+            .and_then(|album| album.artist_mbid)
+            .ok_or_else(not_found),
+        IdKind::Track => ctx
+            .store
+            .get_track(internal)
+            .await
+            .map_err(Ctx::store_err)?
+            .and_then(|track| track.album_artist_mbid.or(track.artist_mbid))
+            .ok_or_else(not_found),
+        IdKind::Playlist | IdKind::Genre => Err(SubsonicError::new(
+            NOT_FOUND,
+            "Expected an artist, album or song id",
+        )),
+    }
+}
+
+/// The song a sonicSimilarity parameter names, as it is now; 10 when it
+/// is missing, 70 for another kind of id or a song the library does not
+/// hold.
+async fn sonic_song(ctx: &Ctx<'_>, key: &str) -> Result<String, SubsonicError> {
+    let raw = ctx
+        .p(key)?
+        .ok_or_else(|| SubsonicError::code_only(super::error::PARAM_MISSING))?;
+    let internal = decode_expect(&raw, IdKind::Track)?;
+    let internal = current_id(ctx, IdKind::Track, internal).await?;
+    if ctx
+        .store
+        .get_track(&internal)
+        .await
+        .map_err(Ctx::store_err)?
+        .is_none()
+    {
+        return Err(SubsonicError::new(NOT_FOUND, "Song not found"));
+    }
+    Ok(internal)
+}
+
+/// `matches` as `sonicMatch` entries, in order.
+async fn sonic_matches(
+    ctx: &Ctx<'_>,
+    matches: Vec<crate::sound::Match>,
+) -> Result<Outcome, SubsonicError> {
+    let ids: Vec<String> = matches.iter().map(|found| found.track_id.clone()).collect();
+    let tracks: std::collections::HashMap<String, ViewTrack> = ctx
+        .store
+        .get_tracks_in_order(&ids)
+        .await
+        .map_err(Ctx::store_err)?
+        .into_iter()
+        .map(|track| (track.file_id.clone(), track))
+        .collect();
+    let entries: Vec<SSonicMatch> = matches
+        .iter()
+        .filter_map(|found| {
+            Some(SSonicMatch {
+                entry: ctx.child(tracks.get(&found.track_id)?),
+                similarity: found.similarity,
+            })
+        })
+        .collect();
+    Outcome::keyed("sonicMatch", entries)
+}
+
+/// OpenSubsonic `getSonicSimilarTracks` (extension `sonicSimilarity` 1):
+/// up to `count` (10) library songs that sound like `id`, nearest first.
+/// Served only while the sound engine answers apps; otherwise a plain 404
+/// as for an unknown method. A song with no sound yet answers none.
+pub async fn sonic_similar_tracks(ctx: &Ctx<'_>) -> Result<Outcome, SubsonicError> {
+    if !ctx.store.sound().serves().await {
+        return Ok(Outcome::NotServed);
+    }
+    let song = sonic_song(ctx, "id").await?;
+    let count = ctx
+        .pint("count", Some(10), Some(1), Some(500))?
+        .unwrap_or(10) as usize;
+    let user_id = ctx.user()?.user_id().to_owned();
+    let matches = ctx
+        .store
+        .sound()
+        .nearest(&user_id, &song, count)
+        .await
+        .map_err(Ctx::store_err)?
+        .unwrap_or_default();
+    sonic_matches(ctx, matches).await
+}
+
+/// The most songs one `findSonicPath` answers, whatever `count` asks: each
+/// step scans every sound.
+const PATH_MOST: i64 = 100;
+
+/// OpenSubsonic `findSonicPath` (extension `sonicSimilarity` 1): up to
+/// `count` (25, at most [`PATH_MOST`]) library songs leading from `startSongId` to `endSongId` by
+/// how they sound, the start first and the end last, each with how alike
+/// it sounds to the start. Served only while the sound engine answers
+/// apps. Either end with no sound yet answers the two ends alone.
+pub async fn find_sonic_path(ctx: &Ctx<'_>) -> Result<Outcome, SubsonicError> {
+    if !ctx.store.sound().serves().await {
+        return Ok(Outcome::NotServed);
+    }
+    let start = sonic_song(ctx, "startSongId").await?;
+    let end = sonic_song(ctx, "endSongId").await?;
+    let count = ctx
+        .pint("count", Some(25), Some(2), Some(500))?
+        .unwrap_or(25)
+        .min(PATH_MOST) as usize;
+    let user_id = ctx.user()?.user_id().to_owned();
+    let matches = match ctx
+        .store
+        .sound()
+        .path(&user_id, &start, &end, count)
+        .await
+        .map_err(Ctx::store_err)?
+    {
+        Some(matches) => matches,
+        None => {
+            let mut ends = vec![start.clone()];
+            if end != start {
+                ends.push(end.clone());
+            }
+            ends.into_iter()
+                .map(|track_id| crate::sound::Match {
+                    similarity: if track_id == start { 1.0 } else { 0.0 },
+                    track_id,
+                })
+                .collect()
+        }
+    };
+    sonic_matches(ctx, matches).await
 }
 
 /// Similar songs (ID3 key).

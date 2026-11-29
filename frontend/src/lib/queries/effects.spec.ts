@@ -16,16 +16,12 @@ const EXPECTED: Record<keyof typeof EFFECTS, Sweep[]> = {
 	catalogChanged: [
 		every('library'),
 		every('library-management'),
-		every('artist'),
 		every('home'),
-		every('discover'),
-		every('genre'),
-		every('lyrics'),
 		every('local'),
-		every('ratings'),
 		every('downloads'),
 		every('drop-import'),
-		key(U, 'search')
+		key(U, 'search'),
+		key(U, 'albums', 'unlinked-copies')
 	],
 	libraryActivityChanged: [key(U, 'library', 'activity')],
 	libraryOperationsChanged: [
@@ -35,7 +31,14 @@ const EXPECTED: Record<keyof typeof EFFECTS, Sweep[]> = {
 	],
 	localChanged: [every('local')],
 	downloadsChanged: [key(U, 'downloads', 'tasks')],
-	requestsChanged: [key(U, 'requests')],
+	requestsChanged: [
+		key(U, 'requests'),
+		key(U, 'discover', 'week'),
+		key(U, 'discover', 'weeks'),
+		key(U, 'discover', 'found'),
+		key(U, 'discover', 'new-releases'),
+		key(U, 'home', 'page')
+	],
 	searchJobChanged: [key(U, 'downloads', 'search', 'job')],
 	searchJobsChanged: [key(U, 'downloads', 'search')],
 	dropImportsChanged: [every('drop-import'), { key: [U, 'downloads', 'tasks', 'anon', 0, 'held'] }],
@@ -43,7 +46,39 @@ const EXPECTED: Record<keyof typeof EFFECTS, Sweep[]> = {
 	newReleasesChanged: [key(U, 'following', 'new-releases-unseen')],
 	concertsChanged: [key(U, 'following', 'concerts-unseen'), key(U, 'following', 'concerts')],
 	wantedChanged: [key(U, 'wanted', 'list')],
-	recommendationsChanged: [key(U, 'discover', 'ignored'), key(U, 'discover', 'home')],
+	recommendationsChanged: [
+		key(U, 'discover', 'feedback'),
+		key(U, 'discover', 'week'),
+		key(U, 'discover', 'weeks'),
+		key(U, 'discover', 'home'),
+		key(U, 'discover', 'new-releases'),
+		key(U, 'discover', 'radio'),
+		key(U, 'discover', 'radio-plan'),
+		key(U, 'discover', 'playlist-suggestions'),
+		key(U, 'home', 'page'),
+		key(U, 'albums', 'similar'),
+		key(U, 'artist')
+	],
+	tuningsChanged: [
+		key(U, 'discover', 'tunings'),
+		key(U, 'discover', 'taste'),
+		key(U, 'discover', 'pick-evidence')
+	],
+	laterChanged: [
+		key(U, 'discover', 'later'),
+		key(U, 'discover', 'home'),
+		key(U, 'discover', 'week'),
+		key(U, 'discover', 'weeks'),
+		key(U, 'home', 'page')
+	],
+	statedArtistsChanged: [
+		key(U, 'discover', 'stated-artists'),
+		key(U, 'discover', 'taste'),
+		key(U, 'discover', 'week'),
+		key(U, 'discover', 'home')
+	],
+	pickHeard: [key(U, 'discover', 'week')],
+	discoverPrefsChanged: [key(U, 'discover', 'prefs'), key(U, 'discover', 'week')],
 	artistDuplicatesChanged: [every('library', 'artist-reconciliation')],
 	usersChanged: [key(U, 'auth', 'admin-users')],
 	userImportCandidatesChanged: [key(U, 'auth', 'import', 'job')],
@@ -65,10 +100,22 @@ const EXPECTED: Record<keyof typeof EFFECTS, Sweep[]> = {
 	myAppearanceChanged: [key(U, 'appearance', 'mine')],
 	siteAppearanceChanged: [key('admin', 'appearance', 'site'), every('appearance', 'mine')],
 	userCustomCssChanged: [key('admin', 'appearance', 'user-custom-css', 'u')],
-	connectionsChanged: [key(U, 'me', 'connections')],
+	connectionsChanged: [key(U, 'me', 'connections'), key(U, 'spotify', 'link')],
 	sourcePlaylistsChanged: [key(U, 'source-playlists', 'job')],
 	spotifyPlaylistsChanged: [key(U, 'spotify', 'playlists'), key(U, 'spotify', 'import-status')],
+	playlistSyncChanged: [
+		key(U, 'playlists', 'sync', 'job'),
+		key(U, 'playlists', 'request-state', 'job')
+	],
+	playlistSyncApprovalsChanged: [key('admin', 'requests', 'playlist-sync-approvals')],
 	discoverHomeChanged: [key(U, 'discover', 'home')],
+	discoverHistoryForgotten: [
+		{ key: [U, 'discover'], dropSaved: true },
+		{ key: [U, 'home', 'page'], dropSaved: true },
+		key(U, 'me', 'listening-history'),
+		key(U, 'year')
+	],
+	listeningHistoryChanged: [key(U, 'me', 'listening-history'), key(U, 'year')],
 	recommendationSourcesChanged: [
 		key(U, 'albums', 'similar'),
 		key(U, 'artist'),
@@ -84,19 +131,30 @@ const EXPECTED: Record<keyof typeof EFFECTS, Sweep[]> = {
 		key('shared', 'downloads', 'client-status'),
 		key('admin', 'downloads', 'sabnzbd-status'),
 		key('admin', 'downloads', 'nzbget-status'),
-		every('home')
+		key('admin', 'downloads', 'deemix-status'),
+		every('home'),
+		key('admin', 'health', 'problems')
 	],
-	slskdSettingsChanged: [key('admin', 'downloads', 'client-config')],
+	slskdSettingsChanged: [
+		key('admin', 'downloads', 'client-config'),
+		key('admin', 'health', 'problems')
+	],
 	usenetSettingsChanged: [
 		key('admin', 'downloads', 'sabnzbd'),
 		key('admin', 'downloads', 'nzbget'),
 		key('admin', 'downloads', 'prowlarr'),
-		key('admin', 'downloads', 'indexers')
+		key('admin', 'downloads', 'indexers'),
+		key('admin', 'health', 'problems')
 	],
+	deemixSettingsChanged: [key('admin', 'downloads', 'deemix'), key('admin', 'health', 'problems')],
 	sourcePriorityChanged: [key('admin', 'downloads', 'source-priority')],
 	downloadPolicyChanged: [key('admin', 'downloads', 'policy')],
 	wantedSettingsChanged: [key('admin', 'downloads', 'wanted-settings')],
-	importFolderChanged: [key(U, 'settings', 'import-folder-status')],
+	importFolderChanged: [
+		key(U, 'settings', 'import-folder-status'),
+		key('admin', 'health', 'problems')
+	],
+	soundAnalysisChanged: [key(U, 'settings', 'sound-analysis-status')],
 	anyDownloadChanged: [every('downloads')],
 	anyRequestChanged: [every('requests')],
 	albumStatusChanged: [key(U, 'library', 'album', 'job')],
@@ -131,6 +189,7 @@ const EXPECTED: Record<keyof typeof EFFECTS, Sweep[]> = {
 	anyFollowChanged: [every('following')],
 	homeChanged: [every('home')],
 	playlistListChanged: [key(U, 'playlists', 'list')],
+	playlistRotationChanged: [key(U, 'playlists', 'rotation'), key(U, 'playlists', 'list')],
 	playlistChanged: [key(U, 'playlists', 'detail', 'job'), key(U, 'playlists', 'members', 'job')],
 	pluginsChanged: [every('plugins')],
 	pluginFilesChanged: [key('admin', 'plugins', 'files', 'u')],
@@ -143,13 +202,14 @@ const EXPECTED: Record<keyof typeof EFFECTS, Sweep[]> = {
 		key('admin', 'me', 'scrobble-preferences', 'personal-mix-approvals')
 	],
 	sessionsChanged: [key(U, 'auth', 'sessions', 'list')],
-	backupsChanged: [key('admin', 'system', 'backups')],
+	backupsChanged: [key('admin', 'system', 'backups'), key('admin', 'health', 'problems')],
 	cacheStatsChanged: [key(U, 'admin', 'cache', 'stats')],
 	anyArtistChanged: [every('artist')],
 	lyricsChanged: [every('lyrics')],
 	albumVideoChanged: [key('shared', 'albums', 'youtube-link', 'u')],
 	anyDiscoverChanged: [every('discover')],
 	editionChanged: [
+		key(U, 'albums', 'unlinked-copies'),
 		key(U, 'library', 'catalog', 'edition', 'job'),
 		key(U, 'library', 'catalog', 'album-detail', 'job'),
 		key(U, 'library', 'catalog', 'album-tracks', 'job'),
@@ -185,6 +245,7 @@ const EXPECTED: Record<keyof typeof EFFECTS, Sweep[]> = {
 		key('shared', 'artist', 'x'),
 		every('library', 'artist-reconciliation')
 	],
+	playlistRequestStatesChanged: [every('playlists', 'request-state')],
 	playlistSourcesDropped: [
 		{ key: [U, 'playlists', 'sources', 'job'], exact: true, dropSaved: true }
 	],

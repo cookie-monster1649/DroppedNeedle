@@ -150,8 +150,9 @@ pub struct TagItem {
 /// `POST /1/popularity/release-group`: one row per asked MBID.
 ///
 /// Verified against api.listenbrainz.org/1/popularity/release-group on 2026-11-02: tests/fixtures/listenbrainz/popularity_release_group_post.json.
-/// Not verified: the row for an MBID ListenBrainz does not know, so its
-/// count stays optional.
+/// Again on 2026-11-22 with no token and 347 ids
+/// (tests/fixtures/listenbrainz/popularity_release_group_radiohead_post.json):
+/// one row per id, sorted as sent, and 20 ids with both counts `null`.
 pub type ReleaseGroupPopularityAnswer = Vec<ReleaseGroupPopularity>;
 
 /// One release group's listen count.
@@ -160,9 +161,14 @@ pub struct ReleaseGroupPopularity {
     /// Release-group MBID: required identity.
     pub release_group_mbid: String,
     /// Total listens; absent or not a whole number when ListenBrainz has
-    /// no count, and the row is skipped.
+    /// no count.
     #[serde(default, deserialize_with = "loose_count")]
     pub total_listen_count: Option<i64>,
+    /// Distinct listeners, read like the listen count. On the recorded row
+    /// in tests/fixtures/listenbrainz/popularity_release_group_post.json
+    /// (2026-11-02).
+    #[serde(default, deserialize_with = "loose_count")]
+    pub total_user_count: Option<i64>,
 }
 
 /// `POST /1/popularity/recording`: one row per asked MBID, in the shape
@@ -188,7 +194,9 @@ pub struct RecordingPopularity {
 /// Verified against api.listenbrainz.org/1/popularity/top-release-groups-for-artist/{mbid} on 2026-11-02: tests/fixtures/listenbrainz/top_release_groups_radiohead.json.
 pub type TopReleaseGroupsAnswer = Vec<TopReleaseGroupRow>;
 
-/// One of an artist's top release groups.
+/// One of an artist's top release groups. The fields beside the count
+/// are on every row of tests/fixtures/listenbrainz/top_release_groups_radiohead.json
+/// (2026-11-02), and absent reads as unknown.
 #[derive(Debug, Clone, Deserialize)]
 pub struct TopReleaseGroupRow {
     /// Release-group MBID: required identity.
@@ -196,20 +204,51 @@ pub struct TopReleaseGroupRow {
     /// Total listens: on every recorded row. The row is skipped if null.
     #[serde(deserialize_with = "loose_count")]
     pub total_listen_count: Option<i64>,
-    /// The release group's display fields.
+    /// Distinct listeners.
+    #[serde(default, deserialize_with = "loose_count")]
+    pub total_user_count: Option<i64>,
+    /// The release group's own fields.
     #[serde(default)]
-    pub release_group: Option<Named>,
-    /// The credited artist's display fields.
+    pub release_group: Option<TopReleaseGroupFields>,
+    /// The artist credit.
     #[serde(default)]
-    pub artist: Option<Named>,
+    pub artist: Option<ArtistCredit>,
 }
 
-/// A nested object read only for its name.
+/// A top release group's title, type and date.
 #[derive(Debug, Clone, Default, Deserialize)]
-pub struct Named {
+pub struct TopReleaseGroupFields {
     /// Display name.
     #[serde(default)]
     pub name: Option<String>,
+    /// MusicBrainz primary type (`Album`, `EP`, `Single`, `Broadcast`,
+    /// `Other`); null on one recorded row.
+    #[serde(default, rename = "type", deserialize_with = "loose_text")]
+    pub primary_type: Option<String>,
+    /// First release date, `YYYY`, `YYYY-MM` or `YYYY-MM-DD`; an empty
+    /// string on 86 recorded rows, which reads as absent.
+    #[serde(default, deserialize_with = "loose_text")]
+    pub date: Option<String>,
+}
+
+/// An artist credit: its display name and the credited artists.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ArtistCredit {
+    /// Display name of the whole credit.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The credited artists, in credit order. Absent, not a list, or a
+    /// list with an entry that is not an artist reads as unknown.
+    #[serde(default, deserialize_with = "loose_credits")]
+    pub artists: Option<Vec<CreditedArtist>>,
+}
+
+/// One artist in a credit.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CreditedArtist {
+    /// The artist's MBID; on every recorded entry.
+    #[serde(default, deserialize_with = "loose_text")]
+    pub artist_mbid: Option<String>,
 }
 
 /// `GET /1/popularity/top-recordings-for-artist/{mbid}`, most played first.
@@ -241,22 +280,50 @@ pub struct TopRecordingRow {
     pub release_mbid: Option<String>,
 }
 
-/// `GET /1/lb-radio/artist/{mbid}`: similar-artist MBID to a sample of its
-/// recordings.
+/// `GET /similar-artists/json` on the labs host, for one artist: the
+/// similar artists, highest score first.
 ///
-/// Verified against api.listenbrainz.org/1/lb-radio/artist/{mbid} on 2026-11-02: tests/fixtures/listenbrainz/lb_radio_artist.json.
-pub type RadioArtistAnswer = HashMap<String, Vec<RadioRecording>>;
+/// Verified against labs.api.listenbrainz.org/similar-artists/json on 2026-11-22: tests/fixtures/listenbrainz/labs_similar_artists_radiohead.json (100 rows)
+/// and tests/fixtures/listenbrainz/labs_similar_artists_unknown.json (`[]` for an id labs does not know).
+/// A read of another artist the same day had rows whose `reference_mbid` was
+/// null.
+pub type ScoredSimilarArtistsAnswer = Vec<ScoredSimilarArtistRow>;
 
-/// One sampled recording of a similar artist.
+/// One scored similar artist. The other recorded fields (`comment`, `type`,
+/// `gender`) are not read.
 #[derive(Debug, Clone, Deserialize)]
-pub struct RadioRecording {
-    /// The similar artist's name.
-    #[serde(default)]
-    pub similar_artist_name: Option<String>,
-    /// Total listens of the recording: on every recorded row. A null adds
-    /// nothing to the artist's sum.
-    #[serde(deserialize_with = "loose_count")]
+pub struct ScoredSimilarArtistRow {
+    /// Artist MBID: required identity.
+    pub artist_mbid: String,
+    /// Co-listening score: on every recorded row. The row is skipped
+    /// without one.
+    #[serde(default, deserialize_with = "loose_count")]
+    pub score: Option<i64>,
+    /// Display name.
+    #[serde(default, deserialize_with = "loose_text")]
+    pub name: Option<String>,
+    /// The artist the score is measured from.
+    #[serde(default, deserialize_with = "loose_text")]
+    pub reference_mbid: Option<String>,
+}
+
+/// `POST /1/popularity/artist`: one row per asked MBID.
+///
+/// Verified against api.listenbrainz.org/1/popularity/artist on 2026-11-22: tests/fixtures/listenbrainz/popularity_artist_post.json.
+/// An id ListenBrainz does not know answers a row with both counts null.
+pub type ArtistPopularityAnswer = Vec<ArtistPopularityRow>;
+
+/// One artist's listen and listener counts.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ArtistPopularityRow {
+    /// Artist MBID: required identity.
+    pub artist_mbid: String,
+    /// Total listens; null for an unknown id, which gives no count.
+    #[serde(default, deserialize_with = "loose_count")]
     pub total_listen_count: Option<i64>,
+    /// Distinct listeners, read like the listen count.
+    #[serde(default, deserialize_with = "loose_count")]
+    pub total_user_count: Option<i64>,
 }
 
 /// `GET /1/validate-token`.
@@ -450,10 +517,10 @@ pub struct GenreActivityRow {
     pub listen_count: Option<i64>,
 }
 
-/// `GET /1/user/{user}/fresh_releases`.
+/// `GET /1/explore/fresh-releases/`: every release of the last days,
+/// sitewide.
 ///
-/// Verified against api.listenbrainz.org/1/user/{user}/fresh_releases on 2026-11-03: tests/fixtures/listenbrainz/fresh_releases_account.json (an empty list, for a new account).
-/// Not verified: a row, since the account has none.
+/// Verified against api.listenbrainz.org/1/explore/fresh-releases/ on 2026-11-25 with `days=90`, `past=true`, `future=false` and `sort=release_date`, no token: tests/fixtures/listenbrainz/fresh_releases_sitewide.json (seven of the 36,684 rows answered). Every row carried a release group, a list of artist ids and a `YYYY-MM-DD` date; 650 had no primary type and 3,528 one secondary type, sent as one string. Rows come oldest first.
 #[derive(Debug, Clone, Deserialize)]
 pub struct FreshReleasesAnswer {
     /// The envelope.
@@ -467,21 +534,34 @@ pub struct FreshReleasesPayload {
     pub releases: Vec<FreshReleaseRow>,
 }
 
-/// One fresh release. The row is skipped if its id or title is null or blank.
+/// One fresh release. The row is skipped if its release group, its title,
+/// its artist ids or its date is missing, null or blank.
 #[derive(Debug, Clone, Deserialize)]
 pub struct FreshReleaseRow {
     /// Release group MBID.
-    #[serde(deserialize_with = "loose_text")]
+    #[serde(default, deserialize_with = "loose_text")]
     pub release_group_mbid: Option<String>,
     /// Release title.
-    #[serde(deserialize_with = "loose_text")]
+    #[serde(default, deserialize_with = "loose_text")]
     pub release_name: Option<String>,
-    /// Credited artist.
+    /// Credited artist, as the credit reads.
     #[serde(default, deserialize_with = "loose_text")]
     pub artist_credit_name: Option<String>,
-    /// Artist MBIDs.
+    /// Credited artist MBIDs, in credit order.
     #[serde(default)]
     pub artist_mbids: Option<Vec<String>>,
+    /// Release date, `YYYY-MM-DD`.
+    #[serde(default, deserialize_with = "loose_text")]
+    pub release_date: Option<String>,
+    /// The release group's primary type, as MusicBrainz spells it.
+    #[serde(default, deserialize_with = "loose_text")]
+    pub release_group_primary_type: Option<String>,
+    /// The release group's secondary type, one name.
+    #[serde(default, deserialize_with = "loose_text")]
+    pub release_group_secondary_type: Option<String>,
+    /// The release the row was found through.
+    #[serde(default, deserialize_with = "loose_text")]
+    pub release_mbid: Option<String>,
 }
 
 /// `GET /1/feedback/user/{user}/get-feedback`.
@@ -740,6 +820,98 @@ pub struct TrackArtist {
     pub artist_mbid: Option<String>,
 }
 
+/// One export of a person's data: the answer to `POST /1/export/` and to
+/// `GET /1/export/{id}`, and each row of `GET /1/export/list`.
+///
+/// Not recorded yet: written from ListenBrainz's description of the answer
+/// (`docs/users/api/export.rst`) and the code that writes it
+/// (`listenbrainz/db/user_data_export.py`, `_row_to_dict`), both read at
+/// listenbrainz-server 6a2ea2a24 on 2026-11-23. `export_id` is an integer,
+/// `status` one of `waiting`, `in_progress`, `completed` and `failed`,
+/// `created` and `available_until` ISO 8601 times (the second null until
+/// the export completes), `start_time` and `end_time` the range asked
+/// for, in unix seconds, null when none was. The id and the status are
+/// identity; tests/fixtures/listenbrainz/export_*.json hold answers in
+/// that shape.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExportAnswer {
+    /// The export's id.
+    pub export_id: i64,
+    /// What it exports.
+    #[serde(rename = "type", default, deserialize_with = "loose_text")]
+    pub kind: Option<String>,
+    /// Where it stands.
+    pub status: ExportStatus,
+    /// When it was asked for.
+    #[serde(default, deserialize_with = "loose_text")]
+    pub created: Option<String>,
+    /// Until when a completed one can be downloaded.
+    #[serde(default, deserialize_with = "loose_text")]
+    pub available_until: Option<String>,
+    /// The first listen time asked for, unix seconds.
+    #[serde(default, deserialize_with = "loose_count")]
+    pub start_time: Option<i64>,
+    /// The last listen time asked for, unix seconds.
+    #[serde(default, deserialize_with = "loose_count")]
+    pub end_time: Option<i64>,
+}
+
+/// Where an export stands, as ListenBrainz spells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportStatus {
+    /// Asked for, not started.
+    Waiting,
+    /// Being made.
+    InProgress,
+    /// Ready to download.
+    Completed,
+    /// It could not be made.
+    Failed,
+    /// A status this client does not know: read as still being made.
+    #[serde(other)]
+    Unknown,
+}
+
+/// `GET /1/export/list`: the person's exports, newest first.
+pub type ExportListAnswer = Vec<ExportAnswer>;
+
+/// `GET /1/user/{user}/listens` with `min_ts`, read for a person's kept
+/// history: the listens as export lines, so they get the same checks as
+/// an uploaded file.
+///
+/// Verified against api.listenbrainz.org/1/user/{user}/listens on
+/// 2026-11-03 (tests/fixtures/listenbrainz/listens_account.json, without
+/// `min_ts`). What `min_ts` does was read in listenbrainz-server 6a2ea2a24
+/// on 2026-11-23 (`webserver/views/api.py` `get_listens`,
+/// `listenstore/timescale_listenstore.py` `fetch_listens`): the oldest
+/// `count` listens after `min_ts`, not including it, answered newest
+/// first, so a full page goes on from its newest listen.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ListensPageAnswer {
+    /// The envelope.
+    pub payload: ListensPagePayload,
+}
+
+/// The listens envelope.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ListensPagePayload {
+    /// The listens, newest first. Required: an answer without the list is
+    /// not "no listens".
+    pub listens: Vec<ListensPageItem>,
+}
+
+/// One item of a listens page: a listen, or something that is not one,
+/// which still counts toward the page being full.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ListensPageItem {
+    /// A listen as an export line.
+    Listen(Box<super::history::ExportLine>),
+    /// Anything else.
+    Other(IgnoredAny),
+}
+
 /// A count as ListenBrainz writes it: an integer, or a float with no
 /// fraction.
 #[derive(Deserialize)]
@@ -783,6 +955,23 @@ fn loose_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Strin
     Ok(match Loose::deserialize(deserializer)? {
         Loose::Text(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
         Loose::Text(_) | Loose::Other(_) => None,
+    })
+}
+
+/// A list of credited artists where anything else, or a list holding
+/// anything but artists, reads as absent.
+fn loose_credits<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<CreditedArtist>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Loose {
+        List(Vec<CreditedArtist>),
+        Other(IgnoredAny),
+    }
+    Ok(match Loose::deserialize(deserializer)? {
+        Loose::List(list) => Some(list),
+        Loose::Other(_) => None,
     })
 }
 

@@ -1,6 +1,8 @@
 <!--
-	Import a playlist file into a new playlist: the picker, the upload, and
-	the match report. The file's stem names the new playlist.
+	Import a playlist file into a new playlist: a small dialog with the
+	library-only choice and the file picker, the upload, and the match
+	report. The file's stem names the new playlist. The page opens it by
+	setting `open`.
 -->
 <script lang="ts">
 	import { Upload } from 'lucide-svelte';
@@ -13,6 +15,7 @@
 	import { withBasePath } from '$lib/utils/basePath';
 	import Button from '$lib/ui/Button.svelte';
 	import Modal from '$lib/ui/Modal.svelte';
+	import ToggleRow from '$lib/ui/ToggleRow.svelte';
 
 	const MAX_BYTES = 2 * 1024 * 1024;
 	const SHOWN_UNMATCHED = 200;
@@ -22,11 +25,19 @@
 		duplicate: 'already in the file'
 	};
 
+	interface Props {
+		/** The dialog that picks the file. */
+		open?: boolean;
+	}
+
+	let { open = $bindable(false) }: Props = $props();
+
 	const mutation = createImportPlaylistV3Mutation();
 
 	let fileInput = $state<HTMLInputElement | null>(null);
 	let importing = $state(false);
-	let open = $state(false);
+	let reportOpen = $state(false);
+	let libraryOnly = $state(false);
 	let report = $state<ImportPlaylistResponseV3 | null>(null);
 
 	function chooseFile() {
@@ -48,14 +59,16 @@
 			return;
 		}
 		importing = true;
+		open = false;
 		try {
 			const content = await file.text();
 			report = await mutation.mutateAsync({
 				name: playlistName(file.name),
 				format,
-				content
+				content,
+				library_only: libraryOnly
 			});
-			open = true;
+			reportOpen = true;
 		} catch (error) {
 			toastStore.show({
 				message:
@@ -80,9 +93,22 @@
 	}
 </script>
 
-<Button variant="outline" size="display" icon={Upload} loading={importing} onclick={chooseFile}>
-	Import playlist
-</Button>
+<Modal
+	bind:open
+	title="Import a playlist file"
+	description=".m3u, .m3u8 or .csv, up to 2 MB"
+	icon={Upload}
+	size="sm"
+	closeButton
+>
+	<ToggleRow label="Only songs already in the library" bind:checked={libraryOnly} />
+	{#snippet actions()}
+		<Button variant="ghost" onclick={() => (open = false)}>Cancel</Button>
+		<Button variant="primary" icon={Upload} loading={importing} onclick={chooseFile}>
+			Choose a file
+		</Button>
+	{/snippet}
+</Modal>
 <input
 	type="file"
 	accept=".m3u,.m3u8,.csv"
@@ -93,7 +119,7 @@
 />
 
 <Modal
-	bind:open
+	bind:open={reportOpen}
 	title="Playlist imported"
 	description="What the file's entries became"
 	icon={Upload}
@@ -106,6 +132,10 @@
 				<strong>{report.matched}</strong>
 				{report.matched === 1 ? 'track' : 'tracks'} added to
 				<strong>{report.name}</strong>.
+				{#if report.kept > 0}
+					<strong>{report.kept}</strong>
+					kept to request.
+				{/if}
 				{#if report.unmatched.length > 0}
 					{report.unmatched.length}
 					{report.unmatched.length === 1 ? 'entry was' : 'entries were'} left out.
@@ -138,12 +168,12 @@
 		</div>
 	{/if}
 	{#snippet actions()}
-		<Button variant="ghost" onclick={() => (open = false)}>Close</Button>
+		<Button variant="ghost" onclick={() => (reportOpen = false)}>Close</Button>
 		<Button
 			variant="primary"
 			href={withBasePath(`/playlists/${report?.playlist_id ?? ''}`)}
 			disabled={!report}
-			onclick={() => (open = false)}
+			onclick={() => (reportOpen = false)}
 		>
 			Open playlist
 		</Button>

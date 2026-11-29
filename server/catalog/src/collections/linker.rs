@@ -59,9 +59,10 @@ pub fn spawn_playlist_linker(
             let playlists = playlists.clone();
             let last = last.clone();
             async move {
-                let mark = playlists.link_mark().await.map_err(|error| {
-                    TickError::new("PLAYLIST_LINK_FAILED", error.to_string())
-                })?;
+                let mark = playlists
+                    .link_mark()
+                    .await
+                    .map_err(|error| TickError::new("PLAYLIST_LINK_FAILED", error.to_string()))?;
                 let previous = *last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 if can_skip(previous, mark, Instant::now()) {
                     return Ok(Next::Continue);
@@ -93,8 +94,14 @@ mod tests {
         let mark = (18420, 1_795_730_282_278);
         assert!(!can_skip(None, mark, now), "the first poll passes");
         assert!(can_skip(Some((mark, now)), mark, now + LINK_INTERVAL));
-        assert!(!can_skip(Some(((18421, mark.1), now)), mark, now), "catalog moved");
-        assert!(!can_skip(Some(((mark.0, 1), now)), mark, now), "a playlist changed");
+        assert!(
+            !can_skip(Some(((18421, mark.1), now)), mark, now),
+            "catalog moved"
+        );
+        assert!(
+            !can_skip(Some(((mark.0, 1), now)), mark, now),
+            "a playlist changed"
+        );
         assert!(
             !can_skip(Some((mark, now)), mark, now + FULL_PASS_INTERVAL),
             "a full pass is due"

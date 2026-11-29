@@ -21,10 +21,10 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
-use super::model::{Audience, Event, Frame, Replay, UserNotice};
+use super::model::{Audience, Event, Frame, Replay, StreamHello, UserNotice, new_event_id};
 
 /// Frames buffered per stream before it starts skipping (v2 queue size
 /// was 200).
@@ -36,6 +36,11 @@ pub const NOTICE_REPLAY_WINDOW: Duration = Duration::from_secs(10 * 60);
 /// Retained frames, keyed by audience and event name.
 type Retained = HashMap<(Audience, &'static str), Arc<Frame>>;
 
+struct HubState {
+    retained: Retained,
+    seq: u64,
+}
+
 /// The hub. Cheap to clone; clones share everything.
 #[derive(Clone)]
 pub struct EventHub {
@@ -43,9 +48,11 @@ pub struct EventHub {
 }
 
 struct Inner {
+    epoch: String,
     sender: broadcast::Sender<Arc<Frame>>,
-    retained: Mutex<Retained>,
+    state: Mutex<HubState>,
     closed: CancellationToken,
+    arrivals: watch::Sender<u64>,
 }
 
 impl std::fmt::Debug for EventHub {
@@ -63,11 +70,17 @@ impl EventHub {
     pub fn new() -> Self {
         let (sender, _) = broadcast::channel(CAPACITY);
         let closed = CancellationToken::new();
+        let (arrivals, _) = watch::channel(0);
         Self {
             inner: Arc::new(Inner {
+                epoch: new_event_id(),
                 sender,
-                retained: Mutex::new(HashMap::new()),
+                state: Mutex::new(HubState {
+                    retained: HashMap::new(),
+                    seq: 0,
+                }),
                 closed,
+                arrivals,
             }),
         }
     }
@@ -76,18 +89,23 @@ impl EventHub {
     /// never fails the caller: a payload that cannot encode is logged and
     /// dropped.
     pub fn publish(&self, event: Event) {
-        let frame = match Frame::encode(event) {
-            Ok(frame) => Arc::new(frame),
+        let mut frame = match Frame::encode(event) {
+            Ok(frame) => frame,
             Err(error) => {
                 tracing::warn!(%error, "event payload did not encode; dropped");
                 return;
             }
         };
-        // Retain and send under one lock, and subscribe under the same
-        // lock, so a new stream sees each frame exactly once: either in
-        // its replay or on its receiver.
-        let mut retained = self.lock_retained();
-        retained.insert((frame.audience.clone(), frame.name), frame.clone());
+        // Assign sequence, retain, and send under one lock, and subscribe
+        // under the same lock, so a new stream sees each frame exactly once
+        // and its hello cursor matches the broadcast boundary.
+        let mut state = self.lock_state();
+        state.seq += 1;
+        frame.seq = state.seq;
+        let frame = Arc::new(frame);
+        state
+            .retained
+            .insert((frame.audience.clone(), frame.name), frame.clone());
         // An error only means no stream is open right now.
         let _ = self.inner.sender.send(frame);
     }
@@ -100,20 +118,40 @@ impl EventHub {
         });
     }
 
-    /// Open a subscription for one user's stream. It replays the retained
-    /// frames first, oldest first, then follows live frames.
+    /// Open a subscription for one user's stream. It carries the boot epoch
+    /// and current sequence at subscription time, replays the retained frames
+    /// oldest first, then follows live frames.
     pub fn subscribe(&self, user_id: &str) -> Subscription {
-        let retained = self.lock_retained();
+        let state = self.lock_state();
+        let hello = StreamHello {
+            epoch: self.inner.epoch.clone(),
+            seq: state.seq,
+        };
         let receiver = self.inner.sender.subscribe();
-        let replay = replayable(&retained, user_id);
-        drop(retained);
+        let replay = replayable(&state.retained, user_id);
+        drop(state);
+        self.inner
+            .arrivals
+            .send_modify(|count| *count = count.wrapping_add(1));
         Subscription {
             user_id: user_id.to_owned(),
+            hello,
             replay,
             receiver,
             closed: self.inner.closed.clone(),
             hub: self.clone(),
         }
+    }
+
+    /// Number of currently open SSE subscriptions.
+    pub fn subscriber_count(&self) -> usize {
+        self.inner.sender.receiver_count()
+    }
+
+    /// Moves whenever a new SSE subscription opens, so presence polling can
+    /// sleep while nobody is listening and wake immediately on connect.
+    pub fn subscriber_arrivals(&self) -> watch::Receiver<u64> {
+        self.inner.arrivals.subscribe()
     }
 
     /// End every open stream (server shutdown), so connection draining
@@ -122,9 +160,9 @@ impl EventHub {
         self.inner.closed.cancel();
     }
 
-    fn lock_retained(&self) -> std::sync::MutexGuard<'_, Retained> {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, HubState> {
         self.inner
-            .retained
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -141,13 +179,14 @@ fn replayable(retained: &Retained, user_id: &str) -> VecDeque<Arc<Frame>> {
         })
         .cloned()
         .collect();
-    frames.sort_by_key(|frame| frame.at);
+    frames.sort_by_key(|frame| frame.seq);
     frames.into()
 }
 
 /// One stream's view of the hub.
 pub struct Subscription {
     user_id: String,
+    hello: StreamHello,
     replay: VecDeque<Arc<Frame>>,
     receiver: broadcast::Receiver<Arc<Frame>>,
     closed: CancellationToken,
@@ -155,6 +194,11 @@ pub struct Subscription {
 }
 
 impl Subscription {
+    /// The boot epoch and event sequence captured when this subscription opened.
+    pub fn hello(&self) -> &StreamHello {
+        &self.hello
+    }
+
     /// The next frame for this user, or `None` once the hub closes.
     /// Cancel-safe: dropping the future loses nothing.
     pub async fn next(&mut self) -> Option<Arc<Frame>> {
@@ -173,9 +217,9 @@ impl Subscription {
                         tracing::debug!(skipped, "event stream fell behind; resending current state");
                         // Drop the backlog and start again from current
                         // state, under the publish lock like `subscribe`.
-                        let retained = self.hub.lock_retained();
+                        let state = self.hub.lock_state();
                         self.receiver = self.receiver.resubscribe();
-                        self.replay = replayable(&retained, &self.user_id);
+                        self.replay = replayable(&state.retained, &self.user_id);
                     }
                     Err(broadcast::error::RecvError::Closed) => return None,
                 },

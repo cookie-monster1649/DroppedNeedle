@@ -15,7 +15,6 @@ import { ArtistLinkQueryKeyFactory } from '$lib/queries/featureKeys';
 import { DiscoverQueryKeyFactory } from '$lib/features/discover/queries/DiscoverQueryKeyFactory';
 import { DownloadQueryKeyFactory } from '$lib/features/downloads/queries/DownloadQueryKeyFactory';
 import { FollowQueryKeyFactory } from '$lib/features/following/queries/FollowQueryKeyFactory';
-import { GenreQueryKeyFactory } from '$lib/queries/featureKeys';
 import { HomeQueryKeyFactory } from '$lib/queries/featureKeys';
 import { DropImportQueryKeyFactory } from '$lib/queries/featureKeys';
 import { LibraryQueryKeyFactory } from '$lib/features/library/queries/LibraryQueryKeyFactory';
@@ -33,6 +32,7 @@ import { ConnectionsQueryKeyFactory } from '$lib/features/profile/queries/Connec
 import { LibraryContributionQueryKeyFactory } from '$lib/features/library/queries/LibraryContributionQueryKeyFactory';
 import { LibraryManagementQueryKeyFactory } from '$lib/features/library-management/queries/LibraryManagementQueryKeyFactory';
 import { LidarrImportQueryKeyFactory } from '$lib/queries/featureKeys';
+import { ListeningHistoryQueryKeyFactory } from '$lib/queries/featureKeys';
 import { PluginQueryKeyFactory } from '$lib/features/settings/queries/plugins/PluginQueryKeyFactory';
 import { ProfileQueryKeyFactory } from '$lib/queries/featureKeys';
 import { RemoteQueryKeyFactory } from '$lib/features/remote-library/queries/RemoteQueryKeyFactory';
@@ -42,7 +42,9 @@ import { SessionsQueryKeyFactory } from '$lib/queries/featureKeys';
 import { SettingsQueryKeyFactory } from '$lib/features/settings/queries/SettingsQueryKeyFactory';
 import { SourcePlaylistQueryKeyFactory } from '$lib/queries/featureKeys';
 import { SpotifyQueryKeyFactory } from '$lib/queries/featureKeys';
-import { SystemQueryKeyFactory } from '$lib/queries/featureKeys';
+import { PlaylistSyncApprovalsQueryKeyFactory } from '$lib/queries/featureKeys';
+import { ProblemsQueryKeyFactory, SystemQueryKeyFactory } from '$lib/queries/featureKeys';
+import { YearReviewQueryKeyFactory } from '$lib/queries/featureKeys';
 import { PlaylistQueryKeyFactory } from '$lib/features/playlists/queries/PlaylistQueryKeyFactory';
 import type { RemoteSource } from '$lib/features/remote-library/queries/types';
 
@@ -82,16 +84,12 @@ export const EFFECTS = {
 	catalogChanged: (userId: UserId): Sweep[] => [
 		{ everyScope: [LibraryQueryKeyFactory.feature] },
 		{ everyScope: [LIBRARY_MANAGEMENT] },
-		{ everyScope: [ArtistQueryKeyFactory.feature] },
 		{ everyScope: [HomeQueryKeyFactory.feature] },
-		{ everyScope: [DiscoverQueryKeyFactory.feature] },
-		{ everyScope: [GenreQueryKeyFactory.feature] },
-		{ everyScope: [LyricsQueryKeyFactory.feature] },
 		{ everyScope: [LOCAL_KEYS.feature] },
-		{ everyScope: [RatingQueryKeyFactory.feature] },
 		{ everyScope: [DownloadQueryKeyFactory.feature] },
 		{ everyScope: [DropImportQueryKeyFactory.feature] },
-		{ key: SearchQueryKeyFactory.v3.root(userId) }
+		{ key: SearchQueryKeyFactory.v3.root(userId) },
+		{ key: AlbumQueryKeyFactory.unlinkedCopiesPrefix(userId) }
 	],
 	/** Scans, identification or operations moved without touching the catalog. */
 	libraryActivityChanged: (userId: UserId): Sweep[] => [
@@ -109,8 +107,19 @@ export const EFFECTS = {
 	downloadsChanged: (userId: UserId): Sweep[] => [
 		{ key: DownloadQueryKeyFactory.tasksPrefix(userId) }
 	],
-	/** The caller's requests. */
-	requestsChanged: (userId: UserId): Sweep[] => [{ key: RequestQueryKeyFactory.all(userId) }],
+	/**
+	 * The caller's requests, and their week, past weeks, the albums they kept
+	 * from them, new releases and Home's teaser, whose rows read them as their
+	 * state.
+	 */
+	requestsChanged: (userId: UserId): Sweep[] => [
+		{ key: RequestQueryKeyFactory.all(userId) },
+		{ key: DiscoverQueryKeyFactory.v3.week(userId) },
+		{ key: DiscoverQueryKeyFactory.v3.pastWeeks(userId) },
+		{ key: DiscoverQueryKeyFactory.v3.found(userId) },
+		{ key: DiscoverQueryKeyFactory.v3.newReleases(userId) },
+		{ key: HomeQueryKeyFactory.home(userId) }
+	],
 	/** One manual album search moved. */
 	searchJobChanged: (userId: UserId, jobId: string): Sweep[] => [
 		{ key: DownloadQueryKeyFactory.searchJob(userId, jobId) }
@@ -137,10 +146,66 @@ export const EFFECTS = {
 	],
 	/** The caller's wanted albums. */
 	wantedChanged: (userId: UserId): Sweep[] => [{ key: WantedQueryKeyFactory.list(userId) }],
-	/** The caller hid an album from their recommendations, or brought one back. */
+	/**
+	 * The caller told Discover something about an album or an artist, or took
+	 * it back: every list that leaves out what they hid, and their week and
+	 * past weeks, whose picks read it as their state.
+	 */
 	recommendationsChanged: (userId: UserId): Sweep[] => [
-		{ key: DiscoverQueryKeyFactory.v3.ignored(userId) },
+		{ key: DiscoverQueryKeyFactory.v3.feedback(userId) },
+		{ key: DiscoverQueryKeyFactory.v3.week(userId) },
+		{ key: DiscoverQueryKeyFactory.v3.pastWeeks(userId) },
+		{ key: DiscoverQueryKeyFactory.v3.home(userId) },
+		{ key: DiscoverQueryKeyFactory.v3.newReleases(userId) },
+		{ key: DiscoverQueryKeyFactory.v3.radios(userId) },
+		{ key: DiscoverQueryKeyFactory.v3.radioPlans(userId) },
+		{ key: DiscoverQueryKeyFactory.v3.allPlaylistSuggestions(userId) },
+		{ key: HomeQueryKeyFactory.home(userId) },
+		{ key: key(userScope(userId), AlbumQueryKeyFactory.feature, 'similar') },
+		{ key: key(userScope(userId), ArtistQueryKeyFactory.feature) }
+	],
+	/**
+	 * The caller tuned what Discover offers them, or took it back: their
+	 * tunings, their taste page that shows them, and everything read from
+	 * their pool, which is built again.
+	 */
+	tuningsChanged: (userId: UserId): Sweep[] => [
+		{ key: DiscoverQueryKeyFactory.v3.tunings(userId) },
+		{ key: DiscoverQueryKeyFactory.v3.taste(userId) },
+		{ key: DiscoverQueryKeyFactory.v3.allPickEvidence(userId) }
+	],
+	/**
+	 * The caller put an album on their Later pile or took one off: the pile,
+	 * the Discover page that deals picks around it, and their week, past weeks
+	 * and Home's teaser, whose picks read Later as their state.
+	 */
+	laterChanged: (userId: UserId): Sweep[] => [
+		{ key: DiscoverQueryKeyFactory.v3.later(userId) },
+		{ key: DiscoverQueryKeyFactory.v3.home(userId) },
+		{ key: DiscoverQueryKeyFactory.v3.week(userId) },
+		{ key: DiscoverQueryKeyFactory.v3.pastWeeks(userId) },
+		{ key: HomeQueryKeyFactory.home(userId) }
+	],
+	/**
+	 * The caller named an artist they love or took one off: the list, their
+	 * taste page, which is built again, and their week and Discover page,
+	 * which grow from it.
+	 */
+	statedArtistsChanged: (userId: UserId): Sweep[] => [
+		{ key: DiscoverQueryKeyFactory.v3.statedArtists(userId) },
+		{ key: DiscoverQueryKeyFactory.v3.taste(userId) },
+		{ key: DiscoverQueryKeyFactory.v3.week(userId) },
 		{ key: DiscoverQueryKeyFactory.v3.home(userId) }
+	],
+	/** The caller heard a pick's sample: their week, which marks it heard. */
+	pickHeard: (userId: UserId): Sweep[] => [{ key: DiscoverQueryKeyFactory.v3.week(userId) }],
+	/**
+	 * The caller chose their set day or depth: the choices, and the week that
+	 * shows them, dig further (under the week's prefix) taking the new floors.
+	 */
+	discoverPrefsChanged: (userId: UserId): Sweep[] => [
+		{ key: DiscoverQueryKeyFactory.v3.prefs(userId) },
+		{ key: DiscoverQueryKeyFactory.v3.week(userId) }
 	],
 	/** The admin's artist duplicate groups. */
 	artistDuplicatesChanged: (): Sweep[] => [{ everyScope: ['library', 'artist-reconciliation'] }],
@@ -212,7 +277,8 @@ export const EFFECTS = {
 	],
 	/** The caller's linked accounts. */
 	connectionsChanged: (userId: UserId): Sweep[] => [
-		{ key: ConnectionsQueryKeyFactory.list(userId) }
+		{ key: ConnectionsQueryKeyFactory.list(userId) },
+		{ key: SpotifyQueryKeyFactory.link(userId) }
 	],
 	/** The caller's playlists on one media server. */
 	sourcePlaylistsChanged: (userId: UserId, source: SourcePlaylistSource): Sweep[] => [
@@ -223,9 +289,38 @@ export const EFFECTS = {
 		{ key: SpotifyQueryKeyFactory.playlists(userId) },
 		{ key: SpotifyQueryKeyFactory.importStatusRoot(userId) }
 	],
+	/** One playlist's Spotify sync, and what its missing songs wait for. */
+	playlistSyncChanged: (userId: UserId, playlistId: string): Sweep[] => [
+		{ key: PlaylistQueryKeyFactory.sync(userId, playlistId) },
+		{ key: PlaylistQueryKeyFactory.requestState(userId, playlistId) }
+	],
+	/** The synced playlists asking an admin to approve their requests. */
+	playlistSyncApprovalsChanged: (): Sweep[] => [
+		{ key: PlaylistSyncApprovalsQueryKeyFactory.list() }
+	],
 	/** The caller's Discover page. */
 	discoverHomeChanged: (userId: UserId): Sweep[] => [
 		{ key: DiscoverQueryKeyFactory.v3.home(userId) }
+	],
+	/**
+	 * The caller forgot their history: everything Discover answered them and
+	 * the home page, saved copies included, since they were built from it,
+	 * where their imported listening history stands, and their year in
+	 * review, whose new artists read that history.
+	 */
+	discoverHistoryForgotten: (userId: UserId): Sweep[] => [
+		{ key: DiscoverQueryKeyFactory.v3.root(userId), dropSaved: true },
+		{ key: HomeQueryKeyFactory.home(userId), dropSaved: true },
+		{ key: ListeningHistoryQueryKeyFactory.get(userId) },
+		{ key: YearReviewQueryKeyFactory.all(userId) }
+	],
+	/**
+	 * The caller uploaded or asked for a ListenBrainz export: where their
+	 * history stands, and their year in review, whose new artists read it.
+	 */
+	listeningHistoryChanged: (userId: UserId): Sweep[] => [
+		{ key: ListeningHistoryQueryKeyFactory.get(userId) },
+		{ key: YearReviewQueryKeyFactory.all(userId) }
 	],
 	/**
 	 * Where recommendations come from changed (the ListenBrainz switch or the
@@ -255,16 +350,27 @@ export const EFFECTS = {
 		{ key: DownloadQueryKeyFactory.clientStatus() },
 		{ key: DownloadQueryKeyFactory.sabnzbdStatus() },
 		{ key: DownloadQueryKeyFactory.nzbgetStatus() },
-		{ everyScope: [HomeQueryKeyFactory.feature] }
+		{ key: DownloadQueryKeyFactory.deemixStatus() },
+		{ everyScope: [HomeQueryKeyFactory.feature] },
+		{ key: ProblemsQueryKeyFactory.list() }
 	],
 	/** The Soulseek connection settings. */
-	slskdSettingsChanged: (): Sweep[] => [{ key: DownloadQueryKeyFactory.clientConfig() }],
+	slskdSettingsChanged: (): Sweep[] => [
+		{ key: DownloadQueryKeyFactory.clientConfig() },
+		{ key: ProblemsQueryKeyFactory.list() }
+	],
 	/** The Usenet settings: SABnzbd, NZBGet, Prowlarr, the indexers and the search backend. */
 	usenetSettingsChanged: (): Sweep[] => [
 		{ key: DownloadQueryKeyFactory.sabnzbd() },
 		{ key: DownloadQueryKeyFactory.nzbget() },
 		{ key: DownloadQueryKeyFactory.prowlarr() },
-		{ key: DownloadQueryKeyFactory.indexers() }
+		{ key: DownloadQueryKeyFactory.indexers() },
+		{ key: ProblemsQueryKeyFactory.list() }
+	],
+	/** The Deemix connection settings. */
+	deemixSettingsChanged: (): Sweep[] => [
+		{ key: DownloadQueryKeyFactory.deemix() },
+		{ key: ProblemsQueryKeyFactory.list() }
 	],
 	/** The order download sources are tried in. */
 	sourcePriorityChanged: (): Sweep[] => [{ key: DownloadQueryKeyFactory.sourcePriority() }],
@@ -274,7 +380,12 @@ export const EFFECTS = {
 	wantedSettingsChanged: (): Sweep[] => [{ key: DownloadQueryKeyFactory.wantedSettings() }],
 	/** The import folder setting, and so what its status says. */
 	importFolderChanged: (userId: UserId): Sweep[] => [
-		{ key: SettingsQueryKeyFactory.importFolderStatus(userId) }
+		{ key: SettingsQueryKeyFactory.importFolderStatus(userId) },
+		{ key: ProblemsQueryKeyFactory.list() }
+	],
+	/** Sound analysis's switch or pause, and so what its status says. */
+	soundAnalysisChanged: (userId: UserId): Sweep[] => [
+		{ key: SettingsQueryKeyFactory.soundAnalysisStatus(userId) }
 	],
 	/** Any download, in the caller's views and the admin's. */
 	anyDownloadChanged: (): Sweep[] => [{ everyScope: [DownloadQueryKeyFactory.feature] }],
@@ -375,6 +486,11 @@ export const EFFECTS = {
 	homeChanged: (): Sweep[] => [{ everyScope: [HomeQueryKeyFactory.feature] }],
 	/** The caller's playlist list. */
 	playlistListChanged: (userId: UserId): Sweep[] => [{ key: PlaylistQueryKeyFactory.list(userId) }],
+	/** The caller's lists on rotation: the switch, what waits, and the lists. */
+	playlistRotationChanged: (userId: UserId): Sweep[] => [
+		{ key: PlaylistQueryKeyFactory.rotation(userId) },
+		{ key: PlaylistQueryKeyFactory.list(userId) }
+	],
 	/** One playlist, and whom it is shared with. */
 	playlistChanged: (userId: UserId, playlistId: string): Sweep[] => [
 		{ key: PlaylistQueryKeyFactory.detail(userId, playlistId) },
@@ -406,7 +522,10 @@ export const EFFECTS = {
 	/** The caller's signed-in sessions. */
 	sessionsChanged: (userId: UserId): Sweep[] => [{ key: SessionsQueryKeyFactory.list(userId) }],
 	/** The database backups and their checks. */
-	backupsChanged: (): Sweep[] => [{ key: SystemQueryKeyFactory.backups() }],
+	backupsChanged: (): Sweep[] => [
+		{ key: SystemQueryKeyFactory.backups() },
+		{ key: ProblemsQueryKeyFactory.list() }
+	],
 	/** The metadata cache's sizes. */
 	cacheStatsChanged: (userId: UserId): Sweep[] => [
 		{ key: SettingsQueryKeyFactory.cacheStats(userId) }
@@ -424,9 +543,11 @@ export const EFFECTS = {
 	/**
 	 * One library album's edition: its status and plans, its detail, tracks
 	 * and copies, the library status the album pages read, the Check albums
-	 * lists and the counts they show, and the reviews a choice settles.
+	 * lists and the counts they show, the reviews a choice settles, and the
+	 * unlinked copies the album pages point at.
 	 */
 	editionChanged: (userId: UserId, localId: string): Sweep[] => [
+		{ key: AlbumQueryKeyFactory.unlinkedCopiesPrefix(userId) },
 		{ key: LibraryQueryKeyFactory.catalog.edition(userId, localId) },
 		{ key: LibraryQueryKeyFactory.catalog.albumDetail(userId, localId) },
 		{ key: LibraryQueryKeyFactory.catalog.albumTracksPrefix(userId, localId) },
@@ -485,6 +606,10 @@ export const EFFECTS = {
 	],
 	/** One artist's header. */
 	artistChanged: (artistId: string): Sweep[] => [{ key: ArtistQueryKeyFactory.basic(artistId) }],
+	/** What playlists' missing songs wait for, in every scope. */
+	playlistRequestStatesChanged: (): Sweep[] => [
+		{ everyScope: [PlaylistQueryKeyFactory.feature, 'request-state'] }
+	],
 	/** One playlist's kept source answer, dropped with its saved copy. */
 	playlistSourcesDropped: (userId: UserId, playlistId: string): Sweep[] => [
 		{ key: PlaylistQueryKeyFactory.sources(userId, playlistId), exact: true, dropSaved: true }
@@ -518,6 +643,11 @@ export const newReleasesChanged = fact('newReleasesChanged');
 export const concertsChanged = fact('concertsChanged');
 export const wantedChanged = fact('wantedChanged');
 export const recommendationsChanged = fact('recommendationsChanged');
+export const tuningsChanged = fact('tuningsChanged');
+export const laterChanged = fact('laterChanged');
+export const statedArtistsChanged = fact('statedArtistsChanged');
+export const pickHeard = fact('pickHeard');
+export const discoverPrefsChanged = fact('discoverPrefsChanged');
 export const artistDuplicatesChanged = fact('artistDuplicatesChanged');
 export const usersChanged = fact('usersChanged');
 export const userImportCandidatesChanged = fact('userImportCandidatesChanged');
@@ -535,7 +665,11 @@ export const userCustomCssChanged = fact('userCustomCssChanged');
 export const connectionsChanged = fact('connectionsChanged');
 export const sourcePlaylistsChanged = fact('sourcePlaylistsChanged');
 export const spotifyPlaylistsChanged = fact('spotifyPlaylistsChanged');
+export const playlistSyncChanged = fact('playlistSyncChanged');
+export const playlistSyncApprovalsChanged = fact('playlistSyncApprovalsChanged');
 export const discoverHomeChanged = fact('discoverHomeChanged');
+export const discoverHistoryForgotten = fact('discoverHistoryForgotten');
+export const listeningHistoryChanged = fact('listeningHistoryChanged');
 export const recommendationSourcesChanged = fact('recommendationSourcesChanged');
 export const discoveryBatchesChanged = fact('discoveryBatchesChanged');
 export const discoveryBatchChanged = fact('discoveryBatchChanged');
@@ -543,10 +677,12 @@ export const libraryCountsChanged = fact('libraryCountsChanged');
 export const downloadReadinessChanged = fact('downloadReadinessChanged');
 export const slskdSettingsChanged = fact('slskdSettingsChanged');
 export const usenetSettingsChanged = fact('usenetSettingsChanged');
+export const deemixSettingsChanged = fact('deemixSettingsChanged');
 export const sourcePriorityChanged = fact('sourcePriorityChanged');
 export const downloadPolicyChanged = fact('downloadPolicyChanged');
 export const wantedSettingsChanged = fact('wantedSettingsChanged');
 export const importFolderChanged = fact('importFolderChanged');
+export const soundAnalysisChanged = fact('soundAnalysisChanged');
 export const anyDownloadChanged = fact('anyDownloadChanged');
 export const anyRequestChanged = fact('anyRequestChanged');
 export const albumStatusChanged = fact('albumStatusChanged');
@@ -578,7 +714,9 @@ export const lidarrCandidatesChanged = fact('lidarrCandidatesChanged');
 export const anyFollowChanged = fact('anyFollowChanged');
 export const homeChanged = fact('homeChanged');
 export const playlistListChanged = fact('playlistListChanged');
+export const playlistRotationChanged = fact('playlistRotationChanged');
 export const playlistChanged = fact('playlistChanged');
+export const playlistRequestStatesChanged = fact('playlistRequestStatesChanged');
 export const pluginsChanged = fact('pluginsChanged');
 export const pluginFilesChanged = fact('pluginFilesChanged');
 export const profileChanged = fact('profileChanged');

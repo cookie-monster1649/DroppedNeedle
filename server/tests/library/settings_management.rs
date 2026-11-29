@@ -8,10 +8,12 @@ use crate::common;
 use std::path::PathBuf;
 
 use droppedneedle_kernel::runtime_config::sections::{
-    LibraryManagement, LibraryManagementProfile, NamingScript, TaggingScript,
+    DEFAULT_SIDECAR_PATTERNS, LibraryManagement, LibraryManagementProfile, NamingScript,
+    TaggingScript,
 };
 use droppedneedle_library::management::settings::{
-    export_profile_bundle, normalize, parse_profile_bundle, preview_materialized_profile,
+    export_profile_bundle, initial_settings, migrate_presets, normalize, parse_profile_bundle,
+    preview_materialized_profile,
 };
 
 fn fixture(name: &str) -> String {
@@ -90,7 +92,7 @@ fn a_bundle_round_trips() {
         .expect("golden profile exports");
     assert_eq!(
         bundle.bundle_hash,
-        "2a22db4c39829bfd3fecc19668dd6f3f3f08438449ca2cb735508086f35523b0"
+        "eda6d9cac2c5edc7ba5ddb0027afc78fdc14e656c998ad207153c418d000efb7"
     );
     assert_eq!(
         bundle.document,
@@ -131,6 +133,40 @@ fn a_bundle_round_trips() {
     };
     normalize(&mut normalized).expect("profile normalizes");
     assert_eq!(imported.profile, normalized.profiles[0]);
+}
+
+/// The upgrade that adds `*.ttml` to the default sidecar list: a profile
+/// still on the 27-pattern default gets the new list, an edited list is
+/// left alone, and the stored settings carry the new catalog version.
+#[test]
+fn the_preset_migration_adds_ttml_only_to_an_unedited_sidecar_list() {
+    let owned =
+        |patterns: &[&str]| -> Vec<String> { patterns.iter().map(ToString::to_string).collect() };
+    let current = owned(&DEFAULT_SIDECAR_PATTERNS);
+    let older: Vec<String> = current
+        .iter()
+        .filter(|pattern| *pattern != "*.ttml")
+        .cloned()
+        .collect();
+    assert_eq!(older.len(), 27);
+    let mut edited = older.clone();
+    edited.push("*.txt".to_owned());
+    let mut settings = initial_settings();
+    settings.preset_catalog_version = 1;
+    settings.profiles[0].organization.sidecar_patterns = older;
+    settings.profiles[1].organization.sidecar_patterns = edited.clone();
+
+    migrate_presets(&mut settings);
+    assert_eq!(settings.preset_catalog_version, 2);
+    let lists: Vec<&Vec<String>> = settings
+        .profiles
+        .iter()
+        .map(|profile| &profile.organization.sidecar_patterns)
+        .collect();
+    assert_eq!(lists[0].len(), 28);
+    assert!(lists[0].contains(&"*.ttml".to_owned()), "{:?}", lists[0]);
+    assert_eq!(*lists[0], current, "the unedited list is the new default");
+    assert_eq!(*lists[1], edited, "the edited list is left alone");
 }
 
 /// Every malformed import is refused with its documented reason. v2's
@@ -1291,4 +1327,327 @@ mod fields {
             "other on"
         );
     }
+}
+
+/// Purging >1,000 saved originals completes in chunks and sweeps all
+/// unreferenced `library_management_blobs` while keeping referenced ones.
+#[tokio::test]
+async fn purge_chunks_over_1000_baselines_and_sweeps_management_blobs() {
+    use droppedneedle_kernel::db::{Db, DbError, Lane};
+    use droppedneedle_library::management::restore::{PURGE_CONFIRMATION, PurgeRequest};
+
+    let dir = crate::common::ScratchDir::new("purge-chunked-blobs");
+    let db_path = dir.join("app.db");
+    crate::common::migrated_db(&db_path);
+    let db = Db::open_for_tests(&db_path).unwrap();
+
+    let count = 1_050usize;
+    db.write_blocking(Lane::Background, "seed.baselines", |tx| {
+        tx.execute(
+            "INSERT INTO auth_users (id, display_name, created_at) VALUES ('admin', 'Admin', 1)",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at)
+             VALUES ('ar-1', 'Artist', 'artist', 'person', 1, 1)",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded,
+             album_artist_id, grouping_source, created_at, updated_at)
+             VALUES ('al-1', 'r-1', 'g-1', 'Album', 'album', 'ar-1', 'automatic', 1, 1)",
+            [],
+        )?;
+        // One already-orphaned management blob and 1,050 referenced ones.
+        tx.execute(
+            "INSERT INTO library_management_blobs
+             (sha256, kind, byte_length, relative_path, created_at)
+             VALUES (?1, 'tag_snapshot', 10, 'blobs/orphan.json', 1)",
+            [format!("{:064x}", 999_999usize)],
+        )?;
+        for i in 0..count {
+            let track_id = format!("tr-{i}");
+            let sha = format!("{i:064x}");
+            let rel = format!("Album/track-{i:04}.flac");
+            tx.execute(
+                "INSERT INTO local_tracks
+                 (id, local_album_id, root_id, file_path, relative_path, path_hash,
+                  file_size_bytes, file_mtime_ns, stat_revision, title, title_folded,
+                  album_title, album_title_folded, file_format, ingest_source, imported_at,
+                  membership_source)
+                 VALUES (?1, 'al-1', 'r-1', ?2, ?2, ?1, 100, 1, 's', ?1, ?1, 'Album', 'album',
+                         'flac', 'scan', 1, 'automatic')",
+                rusqlite::params![track_id, rel],
+            )?;
+            tx.execute(
+                "INSERT INTO library_management_blobs
+                 (sha256, kind, byte_length, relative_path, created_at)
+                 VALUES (?1, 'tag_snapshot', 32, ?2, 1)",
+                rusqlite::params![sha, format!("blobs/{i}.json")],
+            )?;
+            tx.execute(
+                "INSERT INTO library_management_baselines
+                 (id, local_track_id, original_root_id, original_relative_path, format,
+                  adapter_version, semantic_snapshot_blob_sha256, stat_revision, tag_revision,
+                  created_at)
+                 VALUES (?1, ?2, 'r-1', ?3, 'flac', '1', ?4, 's', 't', 1)",
+                rusqlite::params![format!("mb-{i}"), track_id, rel, sha],
+            )?;
+            tx.execute(
+                "INSERT INTO library_publish_baselines
+                 (track_id, blob_sha256, original_root, original_rel, created_at)
+                 VALUES (?1, ?2, 'r-1', ?3, 1)",
+                rusqlite::params![track_id, sha, rel],
+            )?;
+            tx.execute(
+                "INSERT INTO library_publish_blob_refs (sha256, owner_kind, owner_id)
+                 VALUES (?1, 'baseline', ?2)",
+                rusqlite::params![sha, track_id],
+            )?;
+        }
+        Ok::<_, DbError>(())
+    })
+    .unwrap();
+
+    let mut app_config = droppedneedle_kernel::config::AppConfig::with_root(0, &dir);
+    app_config.library_db_path = db_path.clone();
+    let platform = crate::common::TestPlatform::on(&db, &dir)
+        .config(app_config)
+        .build()
+        .await;
+    let (library, _) = crate::common::library::library_at(&platform);
+    let services = crate::common::library::services(&library);
+
+    // Sweeping via publish_tick before purge removes ONLY the 1 unreferenced management blob.
+    services.publishing.publish_tick().unwrap();
+    let blobs_before: i64 = db
+        .read_blocking("count.before", |c| {
+            Ok::<_, DbError>(c.query_row(
+                "SELECT COUNT(*) FROM library_management_blobs",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(blobs_before, count as i64);
+
+    // Full purge clears all >1,000 baselines in chunks and sweeps all management blobs.
+    let management = services.management;
+    let impact = management.purge_impact().unwrap();
+    assert_eq!(impact.baseline_count, count as i64);
+    let outcome = management
+        .purge(
+            PurgeRequest {
+                impact_token: impact.impact_token,
+                typed_confirmation: PURGE_CONFIRMATION.to_owned(),
+                idempotency_key: "purge-1050".to_owned(),
+            },
+            "admin",
+        )
+        .unwrap();
+    assert_eq!(outcome.purged_baseline_count, count as i64);
+    assert_eq!(outcome.detached_reference_count, count as i64);
+    assert_eq!(outcome.cleaned_blob_count, count as i64);
+
+    let (pub_left, mgmt_left, blobs_left): (i64, i64, i64) = db
+        .read_blocking("count.after", |c| {
+            Ok::<_, DbError>((
+                c.query_row("SELECT COUNT(*) FROM library_publish_baselines", [], |r| {
+                    r.get(0)
+                })?,
+                c.query_row(
+                    "SELECT COUNT(*) FROM library_management_baselines",
+                    [],
+                    |r| r.get(0),
+                )?,
+                c.query_row("SELECT COUNT(*) FROM library_management_blobs", [], |r| {
+                    r.get(0)
+                })?,
+            ))
+        })
+        .unwrap();
+    assert_eq!((pub_left, mgmt_left, blobs_left), (0, 0, 0));
+}
+
+/// Daily library operational retention prunes >180d terminal rows across
+/// chunks while preserving recent rows, active/undoable bundles, referenced
+/// jobs/attempts, and user play history.
+#[test]
+fn operational_retention_prunes_closed_rows_and_preserves_undo_and_plays() {
+    use droppedneedle_kernel::db::{Db, DbError, Lane};
+    use droppedneedle_library::retention::{RETENTION_DAYS, prune_operational_history};
+
+    const DAY_MS: i64 = 86_400_000;
+    let now_ms: i64 = 1_800_000_000_000;
+    let old_ms: i64 = now_ms - (RETENTION_DAYS + 10) * DAY_MS;
+    let recent_ms: i64 = now_ms - (RETENTION_DAYS - 10) * DAY_MS;
+    let ancient_play_ms: i64 = now_ms - 400 * DAY_MS;
+
+    let dir = crate::common::ScratchDir::new("library-retention");
+    let db_path = dir.join("app.db");
+    crate::common::migrated_db(&db_path);
+    let db = Db::open_for_tests(&db_path).unwrap();
+
+    db.write_blocking(Lane::Background, "seed.retention", |tx| {
+        tx.execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at) VALUES ('u-1', 'One', 1);
+             INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at)
+               VALUES ('ar-1', 'A', 'a', 'person', 1, 1);
+             INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded,
+               album_artist_id, grouping_source, created_at, updated_at)
+               VALUES ('al-1', 'r-1', 'g-1', 'T', 't', 'ar-1', 'automatic', 1, 1);
+             INSERT INTO local_tracks
+               (id, local_album_id, root_id, file_path, relative_path, path_hash,
+                file_size_bytes, file_mtime_ns, stat_revision, title, title_folded,
+                album_title, album_title_folded, file_format, ingest_source, imported_at,
+                membership_source)
+               VALUES ('tr-1', 'al-1', 'r-1', 'a.flac', 'a.flac', 'h-1', 10, 1, 's', 'A', 'a',
+                       'T', 't', 'flac', 'scan', 1, 'automatic');",
+        )?;
+        // 1. Publish bundles: old settled (prune), old with open sibling (keep),
+        //    old with active undo snapshot (keep), old plugin add/delete (keep),
+        //    old with active recycle replacement on a sibling output row (keep whole bundle),
+        //    recent settled (keep).
+        for (bundle, created) in [
+            ("b-old-done", old_ms),
+            ("b-old-open", old_ms),
+            ("b-old-undo", old_ms),
+            ("b-old-plugin", old_ms),
+            ("b-old-bin", old_ms),
+            ("b-recent", recent_ms),
+        ] {
+            tx.execute(
+                "INSERT INTO library_publish_operations (bundle_id, bundle_json, created_at)
+                 VALUES (?1, '{}', ?2)",
+                rusqlite::params![bundle, created],
+            )?;
+        }
+        for (id, bundle, kind, state) in [
+            ("j-old-done", "b-old-done", "audio", "cleaned"),
+            ("j-old-open-1", "b-old-open", "audio", "cleaned"),
+            ("j-old-open-2", "b-old-open", "audio", "needs_attention"),
+            ("j-old-undo", "b-old-undo", "audio", "cleaned"),
+            ("j-old-plugin", "b-old-plugin", "add", "cleaned"),
+            ("j-old-bin-audio", "b-old-bin", "audio", "cleaned"),
+            ("j-old-bin-cover", "b-old-bin", "artwork", "cleaned"),
+            ("j-recent", "b-recent", "audio", "cleaned"),
+        ] {
+            tx.execute(
+                "INSERT INTO library_publish_journal
+                 (id, bundle_id, kind, dest_root, dest_rel, staged, staged_sha256, state)
+                 VALUES (?1, ?2, ?3, 'r-1', 'a.flac', 's', '0', ?4)",
+                rusqlite::params![id, bundle, kind, state],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO library_publish_replacements
+             (journal_id, replaced_rel, replaced_sha256, recycle_to, recycled_at, expired_at)
+             VALUES ('j-old-bin-cover', 'cover.jpg', '0', 'bin/cover.jpg', ?1, NULL)",
+            rusqlite::params![old_ms],
+        )?;
+        tx.execute(
+            "INSERT INTO library_publish_snapshots
+             (id, bundle_id, track_id, blob_sha256, created_at, expires_at)
+             VALUES ('snap-1', 'b-old-undo', 'tr-1', 'sha', ?1, ?2)",
+            rusqlite::params![old_ms, now_ms + DAY_MS],
+        )?;
+        // 2. Operation jobs: old succeeded (prune), old running (keep),
+        //    old referenced by catalog_action (keep), old failed with unresolved
+        //    needs_attention publish bundle (keep), recent succeeded (keep).
+        for (id, state, ts) in [
+            ("job-old-done", "succeeded", old_ms),
+            ("job-old-running", "running", old_ms),
+            ("job-old-ref", "succeeded", old_ms),
+            ("job-old-attn-bundle", "failed", old_ms),
+            ("job-recent", "succeeded", recent_ms),
+        ] {
+            tx.execute(
+                "INSERT INTO library_operation_jobs
+                 (id, kind, state, created_at, updated_at, terminal_at)
+                 VALUES (?1, 'library_management', ?2, ?3, ?3, ?3)",
+                rusqlite::params![id, state, ts],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO library_operation_work
+             (job_id, ordinal, local_album_id, expected_subject_revision, expected_input_revision,
+              action, idempotency_key, state, updated_at, bundle_id)
+             VALUES ('job-old-attn-bundle', 0, 'al-1', 1, '1', 'apply', 'ik-1', 'failed', ?1, 'b-old-open')",
+            rusqlite::params![old_ms],
+        )?;
+        tx.execute(
+            "INSERT INTO library_catalog_actions
+             (id, action_kind, local_album_id, operation_job_id, before_json, after_json, created_at)
+             VALUES ('ca-1', 'edition_choice', 'al-1', 'job-old-ref', '{}', '{}', ?1)",
+            rusqlite::params![old_ms],
+        )?;
+        // 3. Identification attempts: 520 old unreferenced (prune across 2 chunks),
+        //    1 old referenced by album identity (keep), 1 recent (keep).
+        for i in 0..520 {
+            tx.execute(
+                "INSERT INTO library_identification_attempts
+                 (id, local_album_id, trigger, input_tag_revision, input_policy_revision,
+                  input_file_revision, matcher_version, state, terminal_reason_code,
+                  started_at, completed_at)
+                 VALUES (?1, 'al-1', 'scan', '1', '1', '1', '1', 'needs_review', 'NO_MATCH', ?2, ?2)",
+                rusqlite::params![format!("att-old-{i}"), old_ms],
+            )?;
+        }
+        for (id, ts) in [("att-old-ref", old_ms), ("att-recent", recent_ms)] {
+            tx.execute(
+                "INSERT INTO library_identification_attempts
+                 (id, local_album_id, trigger, input_tag_revision, input_policy_revision,
+                  input_file_revision, matcher_version, state, terminal_reason_code,
+                  started_at, completed_at)
+                 VALUES (?1, 'al-1', 'scan', '1', '1', '1', '1', 'identified', 'EXACT', ?2, ?2)",
+                rusqlite::params![id, ts],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO local_album_external_identities
+             (local_album_id, provider, release_group_mbid, decision_source, attempt_id, selected_at)
+             VALUES ('al-1', 'musicbrainz', 'rg-1', 'automatic', 'att-old-ref', ?1)",
+            rusqlite::params![old_ms],
+        )?;
+        // 4. Ancient user play history (>400d) must NEVER be touched.
+        tx.execute(
+            "INSERT INTO library_play_history
+             (id, user_id, track_name, artist_name, source, played_at)
+             VALUES ('play-ancient', 'u-1', 'Song', 'Artist', 'local', ?1)",
+            rusqlite::params![ancient_play_ms],
+        )?;
+        Ok::<_, DbError>(())
+    })
+    .unwrap();
+
+    let report = prune_operational_history(&db, now_ms).unwrap();
+    assert_eq!(report.publish_journal, 1);
+    assert_eq!(report.publish_operations, 1);
+    assert_eq!(report.operation_jobs, 1);
+    assert_eq!(report.identification_attempts, 520);
+
+    let counts: (i64, i64, i64, i64, i64) = db
+        .read_blocking("verify.retention", |c| {
+            Ok::<_, DbError>((
+                c.query_row("SELECT COUNT(*) FROM library_publish_journal", [], |r| {
+                    r.get(0)
+                })?,
+                c.query_row("SELECT COUNT(*) FROM library_publish_operations", [], |r| {
+                    r.get(0)
+                })?,
+                c.query_row("SELECT COUNT(*) FROM library_operation_jobs", [], |r| {
+                    r.get(0)
+                })?,
+                c.query_row(
+                    "SELECT COUNT(*) FROM library_identification_attempts",
+                    [],
+                    |r| r.get(0),
+                )?,
+                c.query_row("SELECT COUNT(*) FROM library_play_history", [], |r| {
+                    r.get(0)
+                })?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(counts, (7, 5, 4, 2, 1));
 }

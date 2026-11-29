@@ -26,8 +26,8 @@ use crate::dispatch::{
 };
 use crate::downloads::journal::Journal;
 use crate::downloads::state::TaskStatus;
-use crate::follows::Follows;
 use crate::follows::cursors::{FeedRelease, FollowCursor, Follower, PendingRelease};
+use crate::follows::{Follows, PLACEHOLDER_ARTIST};
 use crate::requests::error::RequestsError;
 use crate::requests::ledger::{RequestStatus, WantedWatch, WatchKind, WatchOutcome, WatchState};
 use crate::requests::models::RequestKind;
@@ -154,8 +154,9 @@ fn epoch(now: i64) -> u64 {
 }
 
 /// Run one wanted sweep: enrol availability-dead requests, then
-/// check due watches. Disabled reads as an empty pass. One bad watch never
-/// kills the sweep.
+/// check due watches. A watch whose album has files held for its owner
+/// waits without taking a check. Disabled reads as an empty pass. One bad
+/// watch never kills the sweep.
 pub async fn wanted_tick(now: i64, deps: &WantedDeps) -> WantedSummary {
     let Some(section) = deps.settings.read() else {
         return WantedSummary::default();
@@ -168,11 +169,18 @@ pub async fn wanted_tick(now: i64, deps: &WantedDeps) -> WantedSummary {
         enrolled: enrol_watches(now, &settings, deps).await,
         ..WantedSummary::default()
     };
-    let due = match deps
-        .watches
-        .list_due(epoch(now), settings.max_checks_per_sweep)
-        .await
-    {
+    let held = match deps.watches.held_albums().await {
+        Ok(held) => held,
+        Err(error) => {
+            tracing::warn!(?error, "wanted sweep could not read the held albums");
+            summary.errors += 1;
+            return summary;
+        }
+    };
+    // Each held album is at most one watch, so listing that many more keeps
+    // the held ones from taking a check.
+    let limit = settings.max_checks_per_sweep.saturating_add(held.len());
+    let due = match deps.watches.list_due(epoch(now), limit).await {
         Ok(due) => due,
         Err(error) => {
             tracing::warn!(?error, "wanted sweep could not list due watches");
@@ -181,24 +189,41 @@ pub async fn wanted_tick(now: i64, deps: &WantedDeps) -> WantedSummary {
         }
     };
     for watch in due {
-        summary.checked += 1;
-        if let Err(error) = check_watch(now, &settings, deps, &watch, &mut summary).await {
-            tracing::warn!(key = %watch.key, ?error, "wanted check failed");
-            summary.errors += 1;
+        if summary.checked >= settings.max_checks_per_sweep {
+            break;
+        }
+        match check_watch(now, &settings, deps, &watch, &held, &mut summary).await {
+            Ok(Checked::Held) => {}
+            Ok(Checked::Yes) => summary.checked += 1,
+            Err(error) => {
+                tracing::warn!(key = %watch.key, ?error, "wanted check failed");
+                summary.checked += 1;
+                summary.errors += 1;
+            }
         }
     }
     summary
 }
 
+/// Whether a due watch took one of the sweep's checks.
+enum Checked {
+    /// It was checked, whatever came of it.
+    Yes,
+    /// Its album has files held for its owner: it waits for their decision.
+    Held,
+}
+
 /// Check one due watch: satisfied from the library, dispatched on a find,
-/// badged on a find when auto-download is off, or rescheduled quietly.
+/// badged on a find when auto-download is off, or rescheduled quietly. A
+/// watch whose album has files in `held` for its owner is only rescheduled.
 async fn check_watch(
     now: i64,
     settings: &WantedSettings,
     deps: &WantedDeps,
     watch: &WantedWatch,
+    held: &HashSet<(String, String)>,
     summary: &mut WantedSummary,
-) -> Result<(), RequestsError> {
+) -> Result<Checked, RequestsError> {
     let at = epoch(now);
     if deps.library.contains(&watch.key).await {
         let fulfilled = deps
@@ -208,7 +233,23 @@ async fn check_watch(
         announce_fulfilled(deps.ticks.as_ref(), fulfilled, now);
         notify_wanted(deps, watch, UserNotice::WantedFulfilled, |_| {});
         summary.fulfilled += 1;
-        return Ok(());
+        return Ok(Checked::Yes);
+    }
+    // Another copy would only be held beside the one waiting for a
+    // person: no search, and the watch keeps its streak.
+    if held.contains(&(watch.user_id.clone(), watch.key.to_lowercase())) {
+        let date = watch_date(
+            &deps.targets,
+            &watch.key,
+            watch.first_release_date.as_deref(),
+            watch.year,
+        )
+        .await;
+        let wait = interval_seconds(date.schedule.as_deref(), watch.quiet_streak, now);
+        let next = at + u64::try_from(wait).unwrap_or(0);
+        tracing::debug!(key = %watch.key, next, "wanted check waits on held files");
+        deps.watches.postpone(&watch.key, next, date.found).await?;
+        return Ok(Checked::Held);
     }
     let searched = match search_watch(deps, watch).await {
         Ok(None) => {
@@ -216,7 +257,7 @@ async fn check_watch(
             // watch stays due, unrecorded, and is checked once that
             // changes.
             tracing::debug!(key = %watch.key, "wanted check waits for a download source");
-            return Ok(());
+            return Ok(Checked::Yes);
         }
         Ok(Some(found)) => Ok(found),
         Err(cause) => Err(cause),
@@ -263,7 +304,7 @@ async fn check_watch(
                             },
                         )
                         .await?;
-                    return Ok(());
+                    return Ok(Checked::Yes);
                 }
                 let fresh = u32::try_from(fresh).unwrap_or(u32::MAX);
                 deps.watches
@@ -287,7 +328,7 @@ async fn check_watch(
                 notify_wanted(deps, watch, UserNotice::WantedNewCandidates, |notice| {
                     notice.new_candidates = Some(fresh);
                 });
-                return Ok(());
+                return Ok(Checked::Yes);
             }
             // A stop, a cancel or a re-ask waiting for approval may have
             // arrived while the sources were searched: a person decides
@@ -299,7 +340,7 @@ async fn check_watch(
                 .await?
                 .is_some_and(|current| current.state == WatchState::Watching);
             if !still_watching {
-                return Ok(());
+                return Ok(Checked::Yes);
             }
             let row = deps.ledger.get(RequestKind::Album, &watch.key).await?;
             if row.as_ref().is_some_and(|row| {
@@ -308,7 +349,7 @@ async fn check_watch(
                     RequestStatus::AwaitingApproval | RequestStatus::Cancelling
                 )
             }) {
-                return Ok(());
+                return Ok(Checked::Yes);
             }
             // A cancel between this read and the link fails the link.
             let generation = row.as_ref().map(|row| row.generation);
@@ -336,7 +377,7 @@ async fn check_watch(
                         if let Err(cause) = deps.downloads.cancel(&task_id).await {
                             tracing::warn!(%task_id, %cause, "wanted dispatch cancel failed");
                         }
-                        return Ok(());
+                        return Ok(Checked::Yes);
                     }
                     deps.watches
                         .record_check(
@@ -349,7 +390,7 @@ async fn check_watch(
                         .await?;
                     if !outcome.started() {
                         // Another download of the album is already working.
-                        return Ok(());
+                        return Ok(Checked::Yes);
                     }
                     deps.ticks.emit(
                         "wanted.dispatched",
@@ -391,7 +432,7 @@ async fn check_watch(
             summary.errors += 1;
         }
     }
-    Ok(())
+    Ok(Checked::Yes)
 }
 
 /// Whether the watch's request reads cancelled, mid-cancel or rejected now.
@@ -435,9 +476,11 @@ async fn search_watch(
         album_title: watch.album_title.clone(),
         year: None,
         tracklist: Vec::new(),
+        barcode: None,
         wanted: Vec::new(),
         track: None,
         release_preferred: false,
+        tracklist_unread: false,
     };
     let (mut candidates, failed) =
         crate::search_jobs::search_sources(&sources, &target, &watch.key).await;
@@ -470,7 +513,7 @@ fn notify_wanted(
 /// Enrol availability-dead album requests as watches: `failed` rows, plus
 /// `incomplete` rows when the partial toggle is on. Never auto-revives a
 /// stopped or removed watch, skips rows with no requester, and skips rows whose
-/// linked task is still active.
+/// linked task is still active or waits on a held file.
 async fn enrol_watches(now: i64, settings: &WantedSettings, deps: &WantedDeps) -> usize {
     let mut statuses = vec![(RequestStatus::Failed, WatchKind::Missing)];
     if settings.watch_partial_albums {
@@ -485,33 +528,47 @@ async fn enrol_watches(now: i64, settings: &WantedSettings, deps: &WantedDeps) -
                 continue;
             }
         };
+        if rows.is_empty() {
+            continue;
+        }
+        let keys: Vec<String> = rows.iter().map(|row| row.key.clone()).collect();
+        let owned = deps.library.owned_set(&keys).await;
+        let task_ids: Vec<String> = rows.iter().filter_map(|row| row.task_id.clone()).collect();
+        let tasks = match deps.downloads.tasks_by_ids(&task_ids).await {
+            Ok(tasks) => Some(tasks),
+            Err(cause) => {
+                tracing::warn!(%cause, "wanted enrolment task batch read failed");
+                None
+            }
+        };
+        let watches = match deps.watches.get_many(&keys).await {
+            Ok(watches) => watches,
+            Err(error) => {
+                tracing::warn!(%status, ?error, "wanted enrolment watch batch read failed");
+                continue;
+            }
+        };
         for row in rows {
             let Some(user_id) = row.user_id.clone().filter(|user| !user.is_empty()) else {
                 continue;
             };
-            if deps.library.contains(&row.key).await {
+            if owned.contains(&row.key) {
                 continue;
             }
             if let Some(task_id) = row.task_id.as_deref() {
-                match deps.downloads.task(task_id).await {
-                    Ok(Some(task)) if !task.status.is_terminal() => {
-                        continue;
-                    }
-                    Ok(_) => {}
-                    Err(cause) => {
-                        tracing::warn!(task_id, %cause, "wanted enrolment task read failed");
-                        continue;
-                    }
-                }
-            }
-            let stored = match deps.watches.get(&row.key).await {
-                // Enrolment never touches a live or stopped watch.
-                Ok(Some(watch)) if watch.state != WatchState::Fulfilled => continue,
-                Ok(existing) => existing.and_then(|watch| watch.first_release_date),
-                Err(error) => {
-                    tracing::warn!(key = %row.key, ?error, "wanted enrolment watch read failed");
+                let Some(tasks) = tasks.as_ref() else {
+                    continue;
+                };
+                if let Some(task) = tasks.get(task_id)
+                    && (!task.status.is_terminal() || task.held_for_review)
+                {
                     continue;
                 }
+            }
+            let stored = match watches.get(&row.key.to_lowercase()) {
+                // Enrolment never touches a live or stopped watch.
+                Some(watch) if watch.state != WatchState::Fulfilled => continue,
+                existing => existing.and_then(|watch| watch.first_release_date.clone()),
             };
             let date = watch_date(&deps.targets, &row.key, stored.as_deref(), row.year).await;
             let watch = WantedWatch {
@@ -685,6 +742,20 @@ pub async fn follow_tick(now: i64, deps: &FollowDeps) -> FollowSummary {
     };
     let types = ReleaseTypes::from_preferences(&preferences);
     summary.enqueued += start_waiting(deps, now).await;
+    // Pause background follow polling when nobody has visited in 30 days.
+    const FOLLOW_INACTIVE_MS: i64 = 30 * 86_400_000;
+    let now_ms = now.saturating_mul(1_000);
+    let auth_db = deps.follows.db().db();
+    match droppedneedle_auth::sqlite::seen_since(auth_db, now_ms.saturating_sub(FOLLOW_INACTIVE_MS))
+        .await
+    {
+        Ok(recent) if recent.is_empty() => return summary,
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(%error, "follow poll could not read recent user activity");
+            return summary;
+        }
+    }
     let due = match deps
         .follows
         .list_due(now, FOLLOW_MAX_ARTISTS_PER_TICK)
@@ -700,8 +771,19 @@ pub async fn follow_tick(now: i64, deps: &FollowDeps) -> FollowSummary {
     for mut cursor in due {
         summary.artists_polled += 1;
         let mut feed = Vec::new();
+        let mut polled_name = None;
         match deps.poll.poll_releases(&cursor.artist_mbid).await {
-            Ok(releases) => {
+            Ok(polled) => {
+                let from_cache = polled.from_cache;
+                let releases = polled.releases;
+                polled_name = polled.artist_name;
+                // A follow still named the placeholder takes MusicBrainz's
+                // name, so this poll's feed rows and downloads carry it.
+                if cursor.artist_name == PLACEHOLDER_ARTIST
+                    && let Some(name) = &polled_name
+                {
+                    cursor.artist_name = name.clone();
+                }
                 if cursor.baselined {
                     let observed =
                         observe_artist(deps, &mut cursor, &releases, &today, &types, now).await;
@@ -715,7 +797,9 @@ pub async fn follow_tick(now: i64, deps: &FollowDeps) -> FollowSummary {
                 cursor
                     .known
                     .extend(releases.iter().map(|row| row.rg_mbid.to_lowercase()));
-                cursor.cursor_date = Some(today.clone());
+                if !from_cache || cursor.cursor_date.is_none() {
+                    cursor.cursor_date = Some(today.clone());
+                }
                 cursor.next_poll_at = now + FOLLOW_ARTIST_REPOLL.as_secs() as i64;
             }
             Err(cause) => {
@@ -724,7 +808,11 @@ pub async fn follow_tick(now: i64, deps: &FollowDeps) -> FollowSummary {
                 cursor.next_poll_at = now + FOLLOW_ARTIST_RETRY.as_secs() as i64;
             }
         }
-        if let Err(error) = deps.follows.record_poll(&cursor, &feed).await {
+        if let Err(error) = deps
+            .follows
+            .record_poll(&cursor, &feed, polled_name.as_deref())
+            .await
+        {
             tracing::warn!(artist = %cursor.artist_mbid, ?error, "follow cursor write failed");
             summary.errors += 1;
         }
@@ -1199,6 +1287,8 @@ impl PruneSettings {
 
 /// Store-prune dependencies.
 pub struct PruneDeps {
+    /// Shared database handle for acquire operational retention sweeps.
+    pub db: crate::db::AcquireDb,
     /// The section the retention policy comes from.
     pub settings: Live<AdvancedSettings>,
     /// Request ledger.
@@ -1218,12 +1308,21 @@ pub struct PruneSummary {
     pub watches: u64,
     /// Manual search jobs deleted.
     pub search_jobs: u64,
+    /// Orphaned complete download attempts deleted.
+    pub orphaned_download_attempts: u64,
+    /// Old new-release feed rows deleted.
+    pub new_release_feed: u64,
+    /// Old terminal drop-import jobs deleted.
+    pub drop_import_jobs: u64,
 }
 
 /// One prune at `now`: terminal requests and stopped or fulfilled watches
 /// past the retention window go. The
 /// window is clamped to the settings' 30..3650 days. Manual search jobs
-/// keep their own, shorter window (see [`JobStore::prune`]).
+/// keep their own, shorter window (see [`JobStore::prune`]). Closed
+/// operational tables (new-release feed, terminal drop-import jobs, and
+/// orphaned complete download attempts) are also pruned in 500-row
+/// background chunks.
 pub async fn prune_tick(now: i64, deps: &PruneDeps) -> Result<PruneSummary, RequestsError> {
     // Unreadable retention prunes nothing: a default window could delete
     // history the admin chose to keep.
@@ -1243,10 +1342,16 @@ pub async fn prune_tick(now: i64, deps: &PruneDeps) -> Result<PruneSummary, Requ
         .prune(now as f64)
         .await
         .map_err(|cause| RequestsError::internal(&cause))?;
+    let retention = super::retention::prune_operational_history(&deps.db, now)
+        .await
+        .map_err(|cause| RequestsError::internal(&cause.to_string()))?;
     Ok(PruneSummary {
         requests,
         watches,
         search_jobs,
+        orphaned_download_attempts: retention.orphaned_download_attempts,
+        new_release_feed: retention.new_release_feed,
+        drop_import_jobs: retention.drop_import_jobs,
     })
 }
 

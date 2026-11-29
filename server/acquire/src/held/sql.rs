@@ -92,7 +92,6 @@ droppedneedle_kernel::sql! {
              release_track_mbid = ?3, recording_mbid = ?4, disc_number = ?5, \
              track_number = ?6, track_title = ?7, expected_duration_seconds = ?8 \
              WHERE id = ?1 AND state = 'held'";
-    /// Whether download task `?1` still has a file held in an open entry.
     /// Fork: open download entries asking for a want whose files nothing
     /// paired yet (held before the landing checked wants against the ask),
     /// at most `?1`: entry ids.
@@ -177,11 +176,50 @@ droppedneedle_kernel::sql! {
              WHERE album_artist_name_folded = ?1 AND title_folded = ?2 \
                AND retired_into_album_id IS NULL AND has_indexed_track = 1 \
              ORDER BY created_at, id LIMIT 1";
+    /// Whether download task `?1` has a file of its own held in an open
+    /// entry.
     pub(super) TASK_HOLDS = "SELECT EXISTS (SELECT 1 FROM acquire_held_files f \
              JOIN acquire_held_entries e ON e.id = f.entry_id \
              WHERE f.source_task_id = ?1 AND f.state = 'held' AND e.state IN " + OPEN + ")";
-    /// Tasks among a list that still have a file held in an open entry.
-    family TASKS_HOLDING = tasks_holding;
+    /// Download tasks `t` that wait on a file held in an open entry: their
+    /// own, or, once `t` settled failed or partial, another task's for the
+    /// same ask (owner and track, or owner and album, grouped as the retry
+    /// pass groups them). A copy of a track already held is not held twice,
+    /// so a later task for it owns no held file and waits on the earlier one.
+    /// Upgrades take no part across tasks, either way. The tasks with open
+    /// held files (`h`) are worked out once, from the open entries, and
+    /// each `t` is found by its id, so a user's whole task history is never
+    /// walked; the caller adds the `t.id` condition.
+    pub(super) fragment ASK_HELD = "WITH h AS MATERIALIZED ( \
+               SELECT DISTINCT o.id, o.user_id, o.download_type, o.release_group_mbid, \
+                 COALESCE(o.recording_mbid, '') AS recording, o.origin \
+               FROM acquire_held_entries e \
+               CROSS JOIN acquire_held_files f ON f.entry_id = e.id \
+               CROSS JOIN download_tasks o ON o.id = f.source_task_id \
+               WHERE e.state IN " + OPEN + " AND f.state = 'held') \
+             SELECT t.id FROM download_tasks t \
+             WHERE (EXISTS (SELECT 1 FROM h WHERE h.id = t.id) \
+               OR (t.status IN ('failed', 'partial') AND t.origin != 'upgrade' \
+                 AND EXISTS (SELECT 1 FROM h WHERE h.origin != 'upgrade' \
+                   AND h.user_id = t.user_id AND h.download_type = t.download_type \
+                   AND (t.download_type = 'track' OR h.release_group_mbid = t.release_group_mbid) \
+                   AND h.recording = COALESCE(t.recording_mbid, ''))))";
+    /// Whether download task `?1` waits on a file held in an open entry,
+    /// its own or another task's for the same ask.
+    pub(super) ASK_HOLDS = "SELECT EXISTS (" + ASK_HELD + " AND t.id = ?1)";
+    /// Tasks among a list that wait on a file held in an open entry, their
+    /// own or another task's for the same ask.
+    family ASKS_HOLDING = asks_holding;
+    /// The owner (NULL for no user) and release group of every open entry
+    /// that names a group: the albums whose held files wait for a person.
+    pub(super) OPEN_ALBUMS = "SELECT DISTINCT user_id, \
+             lower(release_group_mbid) AS release_group_mbid FROM acquire_held_entries \
+             WHERE state IN " + OPEN + " AND release_group_mbid IS NOT NULL";
+    /// One album `OPEN_ALBUMS` reads.
+    pub(super) row OpenAlbumRow for [OPEN_ALBUMS] {
+        user_id: Option<String>,
+        release_group_mbid: String,
+    }
     /// Open entries of owner `?1` (NULL for everyone); with `?2`, those of
     /// no user too.
     pub(super) COUNT_OPEN = "SELECT COUNT(*) FROM acquire_held_entries \
@@ -265,13 +303,54 @@ droppedneedle_kernel::sql! {
                      WHERE o.entry_id = f.entry_id AND (o.state != 'held' \
                      OR COALESCE(o.release_track_mbid, '') != '' \
                      OR COALESCE(o.recording_mbid, '') != '')))))";
-    /// Entries waiting for a person with a file retried by itself, due at
-    /// `?1`, longest waiting first, at most `?2`: id and owner.
+    /// Held file `f` may get one more look by drop import's local-only
+    /// rule: an upload or import-folder file held as no album match, or
+    /// with tags naming an album the files don't fit, in an entry where
+    /// nothing is paired and nothing went in yet.
+    /// Every no-album-match hold made before that rule has no detail,
+    /// while the rule's own holds of a twin or of split tags carry one:
+    /// those are never looked at again, even from before holds were marked.
+    pub(super) fragment LOOKS_AGAIN = "(f.state = 'held' \
+             AND f.reason IN ('no_album_match', 'tags_disagree') AND f.root IN ('drop', 'import') \
+             AND (f.reason != 'no_album_match' OR COALESCE(f.reason_detail, '') = '') \
+             AND NOT EXISTS (SELECT 1 FROM acquire_held_files o \
+                 WHERE o.entry_id = f.entry_id AND (o.state != 'held' \
+                 OR COALESCE(o.release_track_mbid, '') != '' \
+                 OR COALESCE(o.recording_mbid, '') != '')))";
+    /// Entry `e` waits for its one look: it was never retried or looked
+    /// at, and a file may get the look. Holds made since the local-only
+    /// rule mark their entry as looked when they are made.
+    pub(super) fragment LOOK_DUE = "(e.retry_tries = 0 AND e.retry_at IS NULL \
+             AND EXISTS (SELECT 1 FROM acquire_held_files f \
+                 WHERE f.entry_id = e.id AND " + LOOKS_AGAIN + "))";
+    /// Entries waiting for a person with a file retried by itself, or
+    /// waiting for their one look, due at `?1`, at most `?2`: id and
+    /// owner. Retries come first, longest waiting first, so entries that
+    /// only wait for their look never hold them back.
     pub(super) DUE_RETRIES = "SELECT e.id, e.user_id FROM acquire_held_entries e \
              WHERE e.state = 'held' AND (e.retry_at IS NULL OR e.retry_at <= ?1) \
-               AND EXISTS (SELECT 1 FROM acquire_held_files f \
-                   WHERE f.entry_id = e.id AND " + RETRIES + ") \
-             ORDER BY COALESCE(e.retry_at, 0), e.id LIMIT ?2";
+               AND (EXISTS (SELECT 1 FROM acquire_held_files f \
+                   WHERE f.entry_id = e.id AND " + RETRIES + ") OR " + LOOK_DUE + ") \
+             ORDER BY NOT EXISTS (SELECT 1 FROM acquire_held_files f \
+                   WHERE f.entry_id = e.id AND " + RETRIES + "), \
+               COALESCE(e.retry_at, 0), e.id LIMIT ?2";
+    /// Whether entry `?1` waits for its one look.
+    pub(super) ENTRY_LOOK_DUE = "SELECT " + LOOK_DUE + " FROM acquire_held_entries e \
+             WHERE e.id = ?1";
+    /// Whether entry `?1` holds an upload or import-folder file for a
+    /// reason drop import's local-only rule holds files for.
+    pub(super) ENTRY_HOLDS_LOCAL_ONLY = "SELECT EXISTS (SELECT 1 FROM acquire_held_files \
+             WHERE entry_id = ?1 AND state = 'held' \
+             AND reason IN ('no_album_match', 'tags_disagree') AND root IN ('drop', 'import'))";
+    /// Entry `?1` had its look, or its holds were made by the local-only
+    /// rule: it never waits for one.
+    pub(super) MARK_LOOKED = "UPDATE acquire_held_entries \
+             SET retry_tries = MAX(retry_tries, 1) WHERE id = ?1";
+    /// The same for the entry of upload or import-folder file `?1`.
+    pub(super) MARK_FILE_LOOKED = "UPDATE acquire_held_entries \
+             SET retry_tries = MAX(retry_tries, 1) \
+             WHERE id = (SELECT entry_id FROM acquire_held_files \
+                 WHERE id = ?1 AND root IN ('drop', 'import'))";
     /// Whether entry `?1` still has a file retried by itself, and its
     /// tries so far.
     pub(super) RETRY_STATE = "SELECT EXISTS (SELECT 1 FROM acquire_held_files f \
@@ -341,12 +420,8 @@ fn marks(len: ListLen) -> String {
     vec!["?"; len.get()].join(", ")
 }
 
-/// Tasks among the list that still have a file held in an open entry.
-pub(super) fn tasks_holding(tasks: ListLen) -> String {
-    format!(
-        "SELECT DISTINCT f.source_task_id FROM acquire_held_files f \
-         JOIN acquire_held_entries e ON e.id = f.entry_id \
-         WHERE f.state = 'held' AND e.state IN {OPEN} AND f.source_task_id IN ({})",
-        marks(tasks)
-    )
+/// Tasks among the list that wait on a file held in an open entry, their
+/// own or another task's for the same ask.
+pub(super) fn asks_holding(tasks: ListLen) -> String {
+    format!("{ASK_HELD} AND t.id IN ({})", marks(tasks))
 }

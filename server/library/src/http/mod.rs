@@ -10,6 +10,7 @@ pub mod edition;
 pub mod error;
 pub mod handlers;
 pub mod history;
+pub mod loudness;
 pub mod management;
 pub mod management_tools;
 pub mod models;
@@ -21,6 +22,8 @@ pub mod repairs;
 pub mod reviews;
 pub mod routes;
 pub mod scan;
+pub mod sound;
+pub mod track_sound;
 
 /// Run store-backed work on a blocking thread: the library stores are
 /// synchronous SQLite and must not stall the async workers. The work's

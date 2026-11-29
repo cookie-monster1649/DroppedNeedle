@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::FutureExt as _;
@@ -35,7 +35,9 @@ use super::models::{
 use super::{Catalog, is_mbid, mb_error, mb_search_error, record_mb_down};
 use crate::artwork::warm::WarmTargets;
 use crate::cache_hold::CacheHold;
+use crate::discover::feedback::Feedback;
 use crate::discover::listening::shared;
+use crate::discover::listening::similar::{self, Held};
 use crate::metadata::library::LocalArtistSong;
 
 /// Releases whose tracklists top songs look up, at most.
@@ -158,9 +160,11 @@ impl Catalog {
 
     /// Build one artist section from the preferred source, and from the
     /// other one when the preferred is switched off, not set up or has
-    /// nothing. The answer names the source asked for and the ones that
-    /// failed or are switched off, so the page can say why it shows another
-    /// service.
+    /// nothing. Similar artists are one answer for everyone, so they ask
+    /// ListenBrainz first whichever source is preferred, and name it as
+    /// asked unless the preferred one answered. The answer names the
+    /// source asked for and the ones that failed or are switched off, so
+    /// the page can say why it shows another service.
     async fn artist_section(
         &self,
         user_id: &str,
@@ -171,9 +175,32 @@ impl Catalog {
         priority: RequestPriority,
     ) -> Result<Answer, CatalogError> {
         let mbid = checked_mbid(raw_mbid, "artist")?;
-        let source = self.preferred_source(asked);
+        let preferred = self.preferred_source(asked);
+        let source = match section {
+            Section::Similar => ListenSource::Listenbrainz,
+            _ => preferred,
+        };
+        let mut answer = self
+            .section_with_fallback(user_id, &mbid, count, source, section, priority)
+            .await;
+        if answer.source == preferred {
+            answer.asked = preferred;
+        }
+        Ok(answer)
+    }
+
+    /// One artist section from `source`, else from the other one.
+    async fn section_with_fallback(
+        &self,
+        user_id: &str,
+        mbid: &str,
+        count: u32,
+        source: ListenSource,
+        section: Section,
+        priority: RequestPriority,
+    ) -> Answer {
         let mut first = self
-            .section_from(source, user_id, &mbid, count, section, priority)
+            .section_from(source, user_id, mbid, count, section, priority)
             .await;
         // A service switched off cannot be asked either.
         if !first.configured {
@@ -184,7 +211,7 @@ impl Catalog {
                 .section_from(
                     other_source(source),
                     user_id,
-                    &mbid,
+                    mbid,
                     count,
                     section,
                     priority,
@@ -198,12 +225,12 @@ impl Catalog {
                 fallback.asked = source;
                 fallback.unavailable = unavailable;
                 fallback.needs_account = needs_account;
-                return Ok(fallback);
+                return fallback;
             }
             first.unavailable = unavailable;
             first.needs_account = needs_account;
         }
-        Ok(first)
+        first
     }
 
     /// The cache key of one section from one source.
@@ -216,9 +243,13 @@ impl Catalog {
     ) -> CacheKey {
         let count_part = count.to_string();
         match (source, section) {
+            (ListenSource::Listenbrainz, Section::TopAlbums) => CacheKey::new(
+                Source::ListenBrainz,
+                &[section.key_part(), &mbid.to_ascii_lowercase()],
+            ),
             (ListenSource::Listenbrainz, _) => CacheKey::new(
                 Source::ListenBrainz,
-                &[section.key_part(), mbid, &count_part],
+                &[section.key_part(), &mbid.to_ascii_lowercase(), &count_part],
             ),
             // Last.fm titles are matched against the MusicBrainz
             // discography, so the MusicBrainz source is in the key.
@@ -264,6 +295,25 @@ impl Catalog {
                 };
                 let lender = self.upstream().lender(user_id);
                 let cache = self.upstream().cache();
+                if matches!(section, Section::Similar) {
+                    // The one similar-artists answer keeps its own rows, so
+                    // no section row is kept over it.
+                    let rows = self
+                        .listenbrainz_rows(
+                            &client,
+                            &lender,
+                            (mbid, count, section, priority),
+                            &mut CacheHold::default(),
+                        )
+                        .await;
+                    return match rows {
+                        Ok(rows) => answer_from(source, Some(rows), &refused),
+                        Err(_) => Answer {
+                            unavailable: vec![source],
+                            ..answer_from(source, None, &refused)
+                        },
+                    };
+                }
                 if section.needs_token()
                     && !cache.fresh(&key).await
                     && !shared::has_token(&lender.credentials().await)
@@ -271,23 +321,33 @@ impl Catalog {
                     // Not sent without the person's account: what is held
                     // answers, and no fetch is started or joined.
                     refused.store(true, Ordering::Relaxed);
-                    return answer_from(source, cache.peek(&key).await.flatten(), &refused);
+                    let mut held: Option<SectionRows> = cache.peek(&key).await.flatten();
+                    if let Some(rows) = &mut held
+                        && matches!(section, Section::TopAlbums)
+                    {
+                        rows.albums.truncate(count as usize);
+                    }
+                    return answer_from(source, held, &refused);
                 }
                 let catalog = self.clone();
                 let mbid = mbid.to_owned();
                 let refused = Arc::clone(&refused);
+                let fetch_count = if matches!(section, Section::TopAlbums) {
+                    u32::MAX
+                } else {
+                    count
+                };
                 self.cached(
                     &key,
                     Policy::LISTENBRAINZ_ARTIST,
                     priority,
                     move |priority| async move {
-                        let creds = lender.credentials().await;
                         let mut hold = CacheHold::default();
                         let rows = catalog
                             .listenbrainz_rows(
                                 &client,
-                                &creds,
-                                (&mbid, count, section, priority),
+                                &lender,
+                                (&mbid, fetch_count, section, priority),
                                 &mut hold,
                             )
                             .await;
@@ -352,7 +412,15 @@ impl Catalog {
             }
         };
         match rows {
-            Ok(rows) => answer_from(source, rows, &refused),
+            Ok(mut rows) => {
+                if let Some(rows) = &mut rows
+                    && source == ListenSource::Listenbrainz
+                    && matches!(section, Section::TopAlbums)
+                {
+                    rows.albums.truncate(count as usize);
+                }
+                answer_from(source, rows, &refused)
+            }
             Err(_) => Answer {
                 unavailable: vec![source],
                 ..answer_from(source, None, &refused)
@@ -363,8 +431,9 @@ impl Catalog {
     /// Whether the artist's similar artists, top songs and top albums, at
     /// these counts, are all held, fresh or stale, for a user who can
     /// (`lastfm`) or cannot read Last.fm, in the order the user follows
-    /// (`lastfm_first`). A section the first source has nothing for counts
-    /// once the other's answer, which then fills in, is held too.
+    /// (`lastfm_first`); similar artists ListenBrainz first for everyone.
+    /// A section the first source has nothing for counts once the other's
+    /// answer, which then fills in, is held too.
     pub(super) async fn artist_sections_held(
         &self,
         lastfm: bool,
@@ -373,7 +442,7 @@ impl Catalog {
         (similar, songs, albums): (u32, u32, u32),
     ) -> bool {
         let listenbrainz = self.upstream().listenbrainz().is_some();
-        let order = if lastfm_first {
+        let preferred = if lastfm_first {
             [ListenSource::Lastfm, ListenSource::Listenbrainz]
         } else {
             [ListenSource::Listenbrainz, ListenSource::Lastfm]
@@ -383,6 +452,10 @@ impl Catalog {
             (Section::TopSongs, songs),
             (Section::TopAlbums, albums),
         ] {
+            let order = match section {
+                Section::Similar => [ListenSource::Listenbrainz, ListenSource::Lastfm],
+                _ => preferred,
+            };
             for source in order {
                 let readable = match source {
                     ListenSource::Listenbrainz => listenbrainz,
@@ -390,6 +463,13 @@ impl Catalog {
                 };
                 if !readable {
                     continue;
+                }
+                if let (ListenSource::Listenbrainz, Section::Similar) = (source, section) {
+                    match similar::held(self.facts(), mbid).await {
+                        Held::No => return false,
+                        Held::Listed => break,
+                        Held::Nothing => continue,
+                    }
                 }
                 let key = self.section_key(source, mbid, count, section);
                 match self.upstream().cache().peek::<SectionRows>(&key).await {
@@ -402,79 +482,196 @@ impl Catalog {
         true
     }
 
+    /// ListenBrainz's top `count` songs of an artist for Discover's
+    /// background work, under the same cached answer the artist page
+    /// reads, and how many ListenBrainz calls went out for them. It asks
+    /// ListenBrainz only, with `user_id`'s own link, and fills in no track
+    /// numbers, so it reads nothing else. Nothing is sent, and no songs
+    /// come, while ListenBrainz reads are off or the person has no link,
+    /// and none is sent when the answer is not held fresh and `may_send` is
+    /// false.
+    ///
+    /// # Errors
+    ///
+    /// A MusicBrainz id that is not one.
+    pub async fn background_top_songs(
+        &self,
+        user_id: &str,
+        raw_mbid: &str,
+        count: u32,
+        may_send: bool,
+    ) -> Result<(Vec<TopSong>, u64), CatalogError> {
+        let mbid = checked_mbid(raw_mbid, "artist")?;
+        let Some(client) = self.upstream().listenbrainz() else {
+            return Ok((Vec::new(), 0));
+        };
+        let lender = self.upstream().lender(user_id);
+        if !shared::has_token(&lender.credentials().await) {
+            return Ok((Vec::new(), 0));
+        }
+        let key = self.section_key(ListenSource::Listenbrainz, &mbid, count, Section::TopSongs);
+        let cache = self.upstream().cache();
+        if !may_send && !cache.fresh(&key).await {
+            return Ok((Vec::new(), 0));
+        }
+        let sent = Arc::new(AtomicU64::new(0));
+        let catalog = self.clone();
+        let counted = Arc::clone(&sent);
+        let priority = RequestPriority::BackgroundSync;
+        let rows = self
+            .cached(
+                &key,
+                Policy::LISTENBRAINZ_ARTIST,
+                priority,
+                move |priority| async move {
+                    let mut hold = CacheHold::default();
+                    let creds = lender.credentials().await;
+                    let rows = catalog
+                        .top_song_rows(
+                            &client,
+                            &creds,
+                            (&mbid, count as usize, priority),
+                            &mut hold,
+                            Some(&counted),
+                        )
+                        .await;
+                    section_answer(rows.ok(), hold)
+                },
+            )
+            .await;
+        let songs = match rows {
+            Ok(rows) => rows.map(|rows: SectionRows| rows.songs).unwrap_or_default(),
+            Err(error) => {
+                tracing::debug!(%error, "an artist's popular songs unavailable");
+                Vec::new()
+            }
+        };
+        Ok((songs, sent.load(Ordering::Relaxed)))
+    }
+
     /// Whether `user_id` can read Last.fm (their own key or the
     /// instance's). Decrypts the user's key, so callers ask once.
     pub(super) async fn lastfm_readable(&self, user_id: &str) -> bool {
         self.upstream().lastfm(user_id).await.is_some()
     }
 
-    /// ListenBrainz rows for one section, or the failure of its read. A
-    /// secondary read that failed is noted in `hold`.
-    async fn listenbrainz_rows(
+    /// ListenBrainz's top `count` songs of `mbid`, each with the release
+    /// group its listens point at. `sent`, when given, counts the calls
+    /// that went out: the list, and one for each batch of recordings whose
+    /// group is not held.
+    async fn top_song_rows(
         &self,
         client: &super::upstream::CatalogListenBrainz,
         creds: &listenbrainz::ListenBrainzCredentials,
+        (mbid, count, priority): (&str, usize, RequestPriority),
+        hold: &mut CacheHold,
+        sent: Option<&AtomicU64>,
+    ) -> Result<SectionRows, ProviderError> {
+        let mut recordings = cached_top_recordings(
+            self.upstream().cache(),
+            client,
+            creds,
+            (mbid, priority),
+            sent,
+        )
+        .await?;
+        recordings.truncate(count);
+        let ids: Vec<String> = recordings
+            .iter()
+            .filter_map(|recording| recording.recording_mbid.clone())
+            .collect();
+        if let Some(sent) = sent {
+            let (_, missing) = self
+                .upstream()
+                .cache()
+                .held_each::<String>(&ids, listenbrainz::recording_group_key)
+                .await;
+            let mut missing = missing;
+            missing.sort();
+            missing.dedup();
+            let batches = missing.len().div_ceil(listenbrainz::RECORDING_BATCH);
+            sent.fetch_add(
+                u64::try_from(batches).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+        }
+        let groups = client
+            .cached_recording_groups(self.upstream().cache(), &ids, creds, priority)
+            .await
+            .unwrap_or_else(|error| {
+                hold.provider(&error);
+                HashMap::new()
+            });
+        Ok(SectionRows {
+            songs: recordings
+                .into_iter()
+                .map(|recording| TopSong {
+                    release_group_mbid: recording
+                        .recording_mbid
+                        .as_ref()
+                        .and_then(|id| groups.get(id).cloned()),
+                    title: recording.title,
+                    artist_name: recording.artist_name,
+                    recording_mbid: recording.recording_mbid,
+                    original_release_mbid: recording.release_mbid,
+                    release_name: recording.release_name,
+                    listen_count: Some(recording.listen_count),
+                    disc_number: None,
+                    track_number: None,
+                })
+                .collect(),
+            ..SectionRows::default()
+        })
+    }
+
+    /// ListenBrainz rows for one section, or the failure of its read, the
+    /// reads lending `lender`'s link. A secondary read that failed is noted
+    /// in `hold`.
+    async fn listenbrainz_rows(
+        &self,
+        client: &super::upstream::CatalogListenBrainz,
+        lender: &shared::Lender,
         (mbid, count, section, priority): (&str, u32, Section, RequestPriority),
         hold: &mut CacheHold,
     ) -> Result<SectionRows, ProviderError> {
         let count = count as usize;
         match section {
             Section::Similar => {
-                let similar = client.similar_artists(mbid, count, creds, priority).await?;
+                let cache = self.upstream().cache();
+                let similar =
+                    shared::similar_artists(self.facts(), cache, client, mbid, count, priority)
+                        .await?;
                 Ok(SectionRows {
                     similar: similar
                         .into_iter()
-                        .filter(|artist| is_mbid(&artist.artist_mbid))
-                        .take(count)
-                        .map(|artist| ArtistRef {
-                            musicbrainz_id: Some(artist.artist_mbid),
-                            listen_count: Some(artist.listen_count),
-                            ..ArtistRef::named(artist.artist_name)
+                        .filter_map(|row| {
+                            let mbid = row.artist.mbid.filter(|mbid| is_mbid(mbid))?;
+                            Some(ArtistRef {
+                                musicbrainz_id: Some(mbid),
+                                listen_count: row.artist.listen_count,
+                                ..ArtistRef::named(row.artist.name)
+                            })
                         })
                         .collect(),
                     ..SectionRows::default()
                 })
             }
             Section::TopSongs => {
-                let recordings = client
-                    .artist_top_recordings(mbid, count, creds, priority)
-                    .await?;
-                let ids: Vec<String> = recordings
-                    .iter()
-                    .filter_map(|recording| recording.recording_mbid.clone())
-                    .collect();
-                let groups = client
-                    .cached_recording_groups(self.upstream().cache(), &ids, creds, priority)
+                let creds = &lender.credentials().await;
+                self.top_song_rows(client, creds, (mbid, count, priority), hold, None)
                     .await
-                    .unwrap_or_else(|error| {
-                        hold.provider(&error);
-                        HashMap::new()
-                    });
-                Ok(SectionRows {
-                    songs: recordings
-                        .into_iter()
-                        .map(|recording| TopSong {
-                            release_group_mbid: recording
-                                .recording_mbid
-                                .as_ref()
-                                .and_then(|id| groups.get(id).cloned()),
-                            title: recording.title,
-                            artist_name: recording.artist_name,
-                            recording_mbid: recording.recording_mbid,
-                            original_release_mbid: recording.release_mbid,
-                            release_name: recording.release_name,
-                            listen_count: Some(recording.listen_count),
-                            disc_number: None,
-                            track_number: None,
-                        })
-                        .collect(),
-                    ..SectionRows::default()
-                })
             }
             Section::TopAlbums => {
-                let groups = match client
-                    .artist_top_release_groups(mbid, count, creds, priority)
-                    .await
+                let creds = &lender.credentials().await;
+                let groups = match shared::artist_release_groups(
+                    self.upstream().cache(),
+                    client,
+                    mbid,
+                    count,
+                    lender,
+                    priority,
+                )
+                .await
                 {
                     Ok(groups) if !groups.is_empty() => groups,
                     // Without an account the recordings are refused too.
@@ -484,6 +681,12 @@ impl Catalog {
                     other => {
                         if let Err(error) = &other {
                             hold.provider(error);
+                        }
+                        if !shared::has_token(creds) {
+                            return Err(ProviderError::NotConfigured {
+                                provider: "listenbrainz",
+                                message: "ListenBrainz token required".to_owned(),
+                            });
                         }
                         return Ok(SectionRows {
                             albums: albums_from_recordings(
@@ -502,10 +705,10 @@ impl Catalog {
                     albums: groups
                         .into_iter()
                         .map(|group| AlbumRef {
-                            artist_name: Some(group.artist_name),
-                            musicbrainz_id: Some(group.release_group_mbid),
+                            artist_name: Some(group.album.artist_name),
+                            musicbrainz_id: Some(group.album.release_group_mbid),
                             listen_count: Some(group.listen_count),
-                            ..AlbumRef::titled(group.name)
+                            ..AlbumRef::titled(group.album.title)
                         })
                         .collect(),
                     ..SectionRows::default()
@@ -528,15 +731,17 @@ impl Catalog {
             .artist_section(user_id, mbid, count, source, Section::Similar, priority)
             .await?;
         let mut similar = answer.rows.similar;
+        let feedback = self.feedback(user_id).await;
         let mut seen = std::collections::HashSet::new();
         similar.retain(|artist| {
-            seen.insert(
-                artist
-                    .musicbrainz_id
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase(),
-            )
+            !feedback.hides_artist_row(artist)
+                && seen.insert(
+                    artist
+                        .musicbrainz_id
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase(),
+                )
         });
         let ids: Vec<String> = similar
             .iter()
@@ -576,13 +781,26 @@ impl Catalog {
         source: Option<ListenSource>,
         priority: RequestPriority,
     ) -> Result<TopSongsResponse, CatalogError> {
+        let mut response = self
+            .top_songs_raw(user_id, mbid, count, source, priority)
+            .await?;
+        self.fill_track_numbers(&mut response.songs).await;
+        Ok(response)
+    }
+
+    async fn top_songs_raw(
+        &self,
+        user_id: &str,
+        mbid: &str,
+        count: u32,
+        source: Option<ListenSource>,
+        priority: RequestPriority,
+    ) -> Result<TopSongsResponse, CatalogError> {
         let answer = self
             .artist_section(user_id, mbid, count, source, Section::TopSongs, priority)
             .await?;
-        let mut songs = answer.rows.songs;
-        self.fill_track_numbers(&mut songs).await;
         Ok(TopSongsResponse {
-            songs,
+            songs: answer.rows.songs,
             source: answer.source,
             configured: answer.configured,
             asked_source: answer.asked,
@@ -591,10 +809,10 @@ impl Catalog {
         })
     }
 
-    /// The artist page's top songs: [`Self::top_songs`] at user priority,
-    /// with an album for songs that name none, so they show a cover, and
-    /// songs the library holds pointed at the user's copy, so they play.
-    /// Only the page looks songs' albums up; radio and the precache do not.
+    /// The artist page's top songs: owned library copies are applied first so
+    /// songs the library already holds never trigger remote MusicBrainz release
+    /// or recording lookups; remaining unowned songs then fill track numbers
+    /// and release groups in the background.
     pub async fn artist_page_top_songs(
         &self,
         user_id: &str,
@@ -604,7 +822,7 @@ impl Catalog {
     ) -> Result<TopSongsResponse, CatalogError> {
         let artist = checked_mbid(mbid, "artist")?;
         let mut answer = self
-            .top_songs(
+            .top_songs_raw(
                 user_id,
                 &artist,
                 count,
@@ -612,8 +830,9 @@ impl Catalog {
                 RequestPriority::UserInitiated,
             )
             .await?;
-        self.fill_song_groups(&artist, &mut answer.songs).await;
         self.prefer_owned_songs(&artist, &mut answer.songs).await;
+        self.fill_track_numbers(&mut answer.songs).await;
+        self.fill_song_groups(&artist, &mut answer.songs).await;
         Ok(answer)
     }
 
@@ -626,6 +845,9 @@ impl Catalog {
     async fn fill_track_numbers(&self, songs: &mut [TopSong]) {
         let mut releases: Vec<String> = Vec::new();
         for song in songs.iter() {
+            if song.disc_number.is_some() && song.track_number.is_some() {
+                continue;
+            }
             if let Some(release) = song.original_release_mbid.as_deref()
                 && is_mbid(release)
                 && !releases
@@ -643,9 +865,11 @@ impl Catalog {
                 continue;
             };
             for song in songs.iter_mut().filter(|song| {
-                song.original_release_mbid
-                    .as_deref()
-                    .is_some_and(|id| id.eq_ignore_ascii_case(&release))
+                !(song.disc_number.is_some() && song.track_number.is_some())
+                    && song
+                        .original_release_mbid
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(&release))
             }) {
                 let Some(recording) = song.recording_mbid.as_deref() else {
                     continue;
@@ -762,13 +986,12 @@ impl Catalog {
                                 .unwrap_or_default(),
                             None => Vec::new(),
                         };
-                        // Words, not a phrase: titles differ in punctuation
-                        // ("été, L'Après-midi" against "été : L’Après‐midi");
-                        // the folded title comparison then keeps the same
-                        // song only. Folded words hold no Lucene syntax. A
-                        // title with no words is not searched.
+                        // Skip the extra recording search when the named
+                        // recording already sits on an official studio album
+                        // or EP. Otherwise search by folded title words to
+                        // handle unknown recordings or compilation-only ids.
                         let words = title_key(&song.title);
-                        let hits = if words.is_empty() {
+                        let hits = if words.is_empty() || has_official_studio_release(&named) {
                             Vec::new()
                         } else {
                             let query = format!("recording:({words}) AND arid:{}", song.artist);
@@ -877,9 +1100,10 @@ impl Catalog {
     }
 
     /// `GET /albums/{album_id}/similar`: top albums of artists similar to
-    /// this album's artist, from the service the person prefers, then from
-    /// the other one when the first is switched off, not set up or has
-    /// nothing. The answer names the service that answered, and is
+    /// this album's artist. The similar artists are the one answer for
+    /// everyone; their albums come from the service the person prefers,
+    /// then from the other one when the first is switched off, not set up
+    /// or has nothing. The answer names the service that answered, and is
     /// unconfigured only when neither can be asked.
     pub async fn similar_albums(
         &self,
@@ -891,11 +1115,12 @@ impl Catalog {
         let album = checked_mbid(raw_album, "album")?;
         let artist = checked_mbid(raw_artist, "artist")?;
         let preferred = self.upstream().preferred_source(user_id).await;
+        let feedback = self.feedback(user_id).await;
         let mut answered = None;
         for source in [preferred, other_source(preferred)] {
             let found = match source {
                 ListenSource::Listenbrainz => {
-                    self.similar_albums_listenbrainz(user_id, &album, &artist, count)
+                    self.similar_albums_listenbrainz(&album, &artist, count)
                         .await
                 }
                 ListenSource::Lastfm => {
@@ -906,6 +1131,7 @@ impl Catalog {
             let Some(mut albums) = found else {
                 continue;
             };
+            feedback.keep_albums(&mut albums);
             if !albums.is_empty() {
                 self.flag_discovery_albums(&mut albums).await;
                 return Ok(SimilarAlbumsResponse {
@@ -928,19 +1154,23 @@ impl Catalog {
     /// played albums. `None` while ListenBrainz reads are off.
     async fn similar_albums_listenbrainz(
         &self,
-        user_id: &str,
         album: &str,
         artist: &str,
         count: u32,
     ) -> Option<Vec<AlbumRef>> {
         let client = self.upstream().listenbrainz()?;
-        let lender = self.upstream().lender(user_id);
         let key = CacheKey::new(
             Source::ListenBrainz,
-            &["similar_albums", album, artist, &count.to_string()],
+            &[
+                "similar_albums_by_one_answer",
+                album,
+                artist,
+                &count.to_string(),
+            ],
         );
         let (lb_album, lb_artist) = (album.to_owned(), artist.to_owned());
         let shared_rows = self.upstream().cache().clone();
+        let catalog = self.clone();
         // Album pages and radio wait on this.
         let priority = RequestPriority::UserInitiated;
         let rows = self
@@ -950,11 +1180,11 @@ impl Catalog {
                 priority,
                 move |priority| async move {
                     let similar = shared::similar_artists(
+                        catalog.facts(),
                         &shared_rows,
                         &client,
                         &lb_artist,
                         SIMILAR_ALBUM_ARTISTS,
-                        &lender,
                         priority,
                     )
                     .await
@@ -969,19 +1199,17 @@ impl Catalog {
                     let mut hold = CacheHold::default();
                     for (similar_mbid, similar_name) in &similar {
                         let groups = match shared::artist_albums(
-                            &shared_rows,
+                            &catalog,
                             &client,
                             similar_mbid,
                             ALBUMS_PER_SIMILAR_ARTIST,
-                            &lender,
                             priority,
                         )
                         .await
                         {
-                            Ok(groups) => groups,
-                            // Not sent without the person's account: what is
-                            // held is shown and nothing is kept for others.
-                            Err(ProviderError::NotConfigured { .. }) => {
+                            Ok(Some(groups)) => groups,
+                            // Still being read: shown without it and not kept.
+                            Ok(None) => {
                                 hold.local();
                                 continue;
                             }
@@ -1025,9 +1253,9 @@ impl Catalog {
         Some(rows.ok().flatten().unwrap_or_default().albums)
     }
 
-    /// Last.fm's similar albums: the artist's similar artists, as the
-    /// artist page reads them, and their top albums. `None` while Last.fm
-    /// is switched off or no key can read it.
+    /// Last.fm's similar albums: the artist's similar artists, the one
+    /// answer the artist page shows, and their Last.fm top albums. `None`
+    /// while Last.fm is switched off or no key can read it.
     async fn similar_albums_from_lastfm(
         &self,
         user_id: &str,
@@ -1035,16 +1263,20 @@ impl Catalog {
         artist: &str,
         count: u32,
     ) -> Option<Vec<AlbumRef>> {
+        if !self.lastfm_readable(user_id).await {
+            return None;
+        }
         let answer = self
-            .section_from(
-                ListenSource::Lastfm,
+            .artist_section(
                 user_id,
                 artist,
                 SIMILAR_ALBUM_ARTISTS as u32,
+                None,
                 Section::Similar,
                 RequestPriority::UserInitiated,
             )
-            .await;
+            .await
+            .ok()?;
         if !answer.configured {
             return None;
         }
@@ -1082,13 +1314,14 @@ impl Catalog {
             return Vec::new();
         };
         let (_, namespace) = self.upstream().musicbrainz(RequestPriority::UserInitiated);
-        // The similar artists are Last.fm's for `artist`, so the key names
-        // both; rows keyed by the album alone were built from ListenBrainz's.
+        // The similar artists are the one answer for `artist`, so the key
+        // names both; `similar_albums_of` rows were built from Last.fm's own
+        // similar artists.
         let key = CacheKey::new(
             Source::LastFm,
             &[
                 &namespace,
-                "similar_albums_of",
+                "similar_albums_by_one_answer",
                 album,
                 artist,
                 &count.to_string(),
@@ -1283,6 +1516,18 @@ impl Catalog {
         })
     }
 
+    /// What the person told Discover to hide, which the similar lists
+    /// leave out.
+    async fn feedback(&self, user_id: &str) -> Feedback {
+        Feedback::load_or_none(
+            self.local().db(),
+            user_id,
+            self.upstream().users().clock.now_ms(),
+            "similar lists",
+        )
+        .await
+    }
+
     async fn flag_discovery_albums(&self, albums: &mut [AlbumRef]) {
         let ids: Vec<String> = albums
             .iter()
@@ -1359,6 +1604,54 @@ async fn lastfm_rows(
     }
 }
 
+/// Raw top recordings for one artist, cached without `count` so top-songs
+/// pages, daily mixes and `albums_from_recordings` all share one ListenBrainz
+/// call regardless of how many rows each caller keeps.
+async fn cached_top_recordings(
+    cache: &droppedneedle_providers::ProviderCacheStore,
+    client: &super::upstream::CatalogListenBrainz,
+    creds: &listenbrainz::ListenBrainzCredentials,
+    (mbid, priority): (&str, RequestPriority),
+    sent: Option<&AtomicU64>,
+) -> Result<Vec<listenbrainz::TopRecording>, ProviderError> {
+    let key = CacheKey::new(
+        Source::ListenBrainz,
+        &["artist_top_recordings", &mbid.to_ascii_lowercase()],
+    );
+    let client = client.clone();
+    let creds = creds.clone();
+    let mbid = mbid.to_owned();
+    let fetched = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&fetched);
+    let rows = cache
+        .get_or_fetch(
+            &key,
+            Policy::LISTENBRAINZ_ARTIST,
+            priority,
+            move |priority| async move {
+                let rows = client
+                    .artist_top_recordings(&mbid, usize::MAX, &creds, priority)
+                    .await;
+                if !matches!(rows, Err(ProviderError::NotConfigured { .. })) {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                let rows = rows?;
+                Ok(if rows.is_empty() {
+                    Fetched::Missing
+                } else {
+                    Fetched::Found(rows)
+                })
+            },
+        )
+        .await?;
+    if let Some(sent) = sent
+        && fetched.load(Ordering::Relaxed)
+    {
+        sent.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(rows.unwrap_or_default())
+}
+
 /// Rebuild an artist's top albums from their most played recordings: listens
 /// add up per release group (or per release title when the group is
 /// unknown), most played first. The failure of the recordings read when
@@ -1370,9 +1663,9 @@ async fn albums_from_recordings(
     (mbid, count, priority): (&str, usize, RequestPriority),
     hold: &mut CacheHold,
 ) -> Result<Vec<AlbumRef>, ProviderError> {
-    let recordings = client
-        .artist_top_recordings(mbid, (count * 8).max(80), creds, priority)
-        .await?;
+    let mut recordings =
+        cached_top_recordings(cache, client, creds, (mbid, priority), None).await?;
+    recordings.truncate(count.saturating_mul(8).max(80));
     let ids: Vec<String> = recordings
         .iter()
         .filter_map(|recording| recording.recording_mbid.clone())
@@ -1417,7 +1710,7 @@ async fn albums_from_recordings(
         .into_iter()
         .filter_map(|key| totals.remove(&key))
         .collect();
-    albums.sort_by(|left, right| right.listen_count.cmp(&left.listen_count));
+    albums.sort_by_key(|left| std::cmp::Reverse(left.listen_count));
     albums.truncate(count);
     Ok(albums)
 }
@@ -1563,6 +1856,29 @@ fn best_group<'a>(
         .map(|(_, group)| group)
 }
 
+/// Whether `named` already carries an official studio album or EP release,
+/// making a fallback recording-title search unnecessary.
+fn has_official_studio_release(named: &[RecordingRelease]) -> bool {
+    named.iter().any(|release| {
+        let official = release
+            .status
+            .as_deref()
+            .is_some_and(|status| status.eq_ignore_ascii_case("official"));
+        let Some(group) = release.release_group.as_ref() else {
+            return false;
+        };
+        let gathered = group.secondary_types.iter().any(|kind| {
+            ["compilation", "live", "dj-mix", "remix", "mixtape/street"]
+                .contains(&kind.to_ascii_lowercase().as_str())
+        });
+        official
+            && !gathered
+            && group.primary_type.as_deref().is_some_and(|primary| {
+                primary.eq_ignore_ascii_case("album") || primary.eq_ignore_ascii_case("ep")
+            })
+    })
+}
+
 /// The best release group for a song among the releases of the recording
 /// the service named and the search hits with the song's title (folded).
 fn song_group(
@@ -1700,6 +2016,7 @@ mod tests {
             secondary_types: secondary.iter().map(|value| (*value).to_owned()).collect(),
             first_release_date: None,
             artist_name: None,
+            credited_artist_mbids: Vec::new(),
         }
     }
 
@@ -1735,6 +2052,7 @@ mod tests {
             ],
             complete: true,
             total: 7,
+            walking: false,
         };
         let albums = match_lastfm_albums(
             vec![

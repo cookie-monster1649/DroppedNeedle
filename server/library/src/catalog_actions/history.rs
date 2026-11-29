@@ -8,7 +8,6 @@
 //! album or track ids, no reason codes, no counts of what moved. The one id
 //! is the audit row of a fold or of an artist repair, as its undo handle.
 
-use crate::clock::LibraryClock as _;
 use crate::jobs::models::OperationError;
 use crate::jobs::service::Operations;
 use crate::reasons;
@@ -400,7 +399,7 @@ pub fn album_history(
         });
     }
     // Newest first, as the rows were read; entries read beside them slot in.
-    entries.sort_by(|a, b| b.at.cmp(&a.at));
+    entries.sort_by_key(|a| std::cmp::Reverse(a.at));
     entries.truncate(MAX_ENTRIES);
     Ok(Some(entries))
 }

@@ -17,6 +17,7 @@ on:
       - '.cargo/**'
       - 'rust-toolchain.toml'
       - '.github/node-version'
+      - 'templates/**'
       - '.github/workflows/v3-ci.yml'
   pull_request:
     paths:
@@ -30,15 +31,18 @@ on:
       - '.cargo/**'
       - 'rust-toolchain.toml'
       - '.github/node-version'
+      - 'templates/**'
       - '.github/workflows/v3-ci.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# A run on main finishes, so a burst of pushes still ends in a full run;
+# GitHub keeps only the newest waiting one. Other refs cancel the older run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   # Decides which jobs a change needs. A manual run needs all of them.
@@ -53,6 +57,7 @@ jobs:
       rust: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.rust == 'true' }}
       contract: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.contract == 'true' }}
       image: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.image == 'true' }}
+      templates: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.templates == 'true' }}
     steps:
       - name: Checkout code
         if: github.event_name != 'workflow_dispatch'
@@ -93,13 +98,45 @@ jobs:
               - 'rust-toolchain.toml'
               - '.github/node-version'
               - '.github/workflows/v3-ci.yml'
+            templates:
+              - 'templates/**'
+              - '.github/workflows/v3-ci.yml'
 
+  # Unraid reads the template straight from main, so a file that is not
+  # well-formed XML breaks installs at once.
+  templates:
+    name: Unraid template
+    needs: changes
+    if: needs.changes.outputs.templates == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Check the templates are well-formed XML
+        run: |
+          python3 -c '
+          import sys
+          import xml.etree.ElementTree as ET
+          for path in sys.argv[1:]:
+              ET.parse(path)
+              print(path, "is well-formed")
+          ' templates/*.xml
+
+  # Two shards that together run what `cargo test --workspace` runs: the two
+  # longest test binaries, then every other test target, the unit tests and
+  # the doc tests.
   test:
-    name: Tests
+    name: Tests (${{ matrix.shard }})
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ['library and server', 'other targets']
     defaults:
       run:
         working-directory: ./server
@@ -111,21 +148,56 @@ jobs:
       - name: Install Rust toolchain
         run: rustup toolchain install
 
+      # The shards share one cache and only one saves it. The other targets
+      # shard saves, because its doc test run builds the kernel's dependencies
+      # a second time, with the kernel's own features, on top of the set both
+      # shards build.
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: server
-          save-if: ${{ github.event_name != 'pull_request' }}
+          shared-key: test
+          save-if: ${{ github.event_name != 'pull_request' && matrix.shard == 'other targets' }}
 
-      - name: Run tests
-        run: cargo test --workspace
+      - name: Run the library and server tests
+        if: matrix.shard == 'library and server'
+        run: cargo test --workspace --test library --test server
+
+      # Every test target but those two, and the libraries with doc tests on,
+      # are read from the manifests, so a new one runs without an edit here.
+      # Cargo refuses --doc beside other target options, and with --workspace
+      # it would also run the libraries that turn doc tests off, so the doc
+      # tests are a run of their own over those packages.
+      - name: Run every other test target
+        if: matrix.shard == 'other targets'
+        shell: bash
+        run: |
+          meta=$(cargo metadata --format-version 1 --no-deps)
+          tests=$(jq -r '.packages[].targets[] | select(.kind == ["test"] and .test) | .name
+                         | select(. != "library" and . != "server") | "--test=" + .' <<< "$meta" \
+            | sort -u)
+          docs=$(jq -r '.packages[] | select(any(.targets[]; any(.kind[]; . == "lib") and .doctest))
+                        | "--package=" + .name' <<< "$meta" \
+            | sort -u)
+          if [ -z "$tests" ]; then
+            echo "::error::The manifests list no test targets besides library and server."
+            exit 1
+          fi
+          if [ -z "$docs" ]; then
+            echo "::error::The manifests list no library with doc tests turned on."
+            exit 1
+          fi
+          mapfile -t others <<< "$tests"
+          mapfile -t doc_packages <<< "$docs"
+          cargo test --workspace --lib --bins "${others[@]}"
+          cargo test "${doc_packages[@]}" --doc
 
   clippy:
     name: Clippy
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     defaults:
       run:
         working-directory: ./server
@@ -265,30 +337,40 @@ jobs:
     needs: changes
     if: needs.changes.outputs.image == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
 
-      - name: Base images match the pinned versions
+      - name: Base images and rust-version match the pinned versions
         run: |
           node_version=$(cat .github/node-version)
           rust_version=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
           grep -q "^FROM node:${node_version}-bookworm-slim " Dockerfile
-          grep -q "^FROM rust:${rust_version}-bookworm " Dockerfile
+          # The image's Rust build installs what rust-toolchain.toml names, on
+          # the glibc 2.28 builder.
+          grep -q "^FROM almalinux:8\.[0-9]*@sha256:[0-9a-f]\{64\} AS chef$" Dockerfile
+          grep -qxF "COPY rust-toolchain.toml ./" Dockerfile
+          grep -qxF "RUN rustup toolchain install && cargo --version" Dockerfile
           grep -q "^FROM rust:${rust_version}-bookworm " server/scripts/e2e-mocks.Dockerfile
+          grep -qxF "rust-version = \"${rust_version%.*}\"" server/Cargo.toml
+          grep -qxF "rust-version = \"${rust_version%.*}\"" server/testkit/Cargo.toml
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
       # Each image keeps its layers in its own cache scope, so a source-only
-      # change rebuilds only our crates.
+      # change rebuilds only our crates. This image is built with the
+      # quicker ci-e2e profile; the release workflow boots the shipping
+      # build before it publishes.
       - name: Build the image
         uses: docker/build-push-action@v7
         with:
           context: .
           load: true
           tags: droppedneedle-v3:e2e
+          build-args: |
+            CARGO_PROFILE=ci-e2e
           cache-from: type=gha,scope=e2e
           cache-to: type=gha,mode=max,scope=e2e
           provenance: false

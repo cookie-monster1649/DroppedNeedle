@@ -18,6 +18,13 @@
 //! until it has committed, [`JellyfinIds::ready`] is false and the Jellyfin
 //! routes answer busy.
 //!
+//! While the Jellyfin API is off the fill reads nothing. Turned off, it
+//! runs one last pass, so every id handed out just before is stored ahead
+//! of any later data-key reset, then rests. Turned on again, the routes
+//! answer busy until a full pass has committed. The map of differing ids
+//! is kept while off: the data key changes only with the server stopped,
+//! and the fill writes only computed ids, so it cannot go stale.
+//!
 //! Aliases (`current = 0`) keep resolving for signed-in callers: the old
 //! unkeyed id of every album and artist, both ids of every album and artist
 //! a merge retired, and the other ids v2 stored. The caller follows an alias
@@ -35,6 +42,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::jellyfin::builders::LIBRARY_INTERNAL_ID;
+use crate::settings::LiveSettings;
 use crate::subsonic::views::genre_slug;
 use droppedneedle_kernel::db::statement::{ListLen, Statement};
 use droppedneedle_kernel::db::{CancelFlag, ChunkedError, Db, DbError};
@@ -54,8 +62,7 @@ pub const RESOLVE_WAIT: Duration = Duration::from_secs(3);
 /// times a second.
 const CATALOG_PACE: Duration = Duration::from_secs(1);
 
-/// The catalog is looked over at least this often, whatever its revision
-/// says, in case a writer missed its bump. Also the loop's idle ceiling.
+/// Idle ceiling for the fill loop when no commits wake it.
 const CATALOG_CEILING: Duration = Duration::from_secs(600);
 
 /// Shortest gap between two passes.
@@ -208,9 +215,11 @@ impl JellyfinIds {
             .collect()
     }
 
-    /// Whether this process's first fill pass has committed.
+    /// Whether a full fill pass has committed since this process started
+    /// or since the Jellyfin API was last turned on.
     pub fn ready(&self) -> bool {
-        self.progress.borrow().exceptions.is_some()
+        let progress = self.progress.borrow();
+        progress.covered.is_some() && progress.exceptions.is_some()
     }
 
     /// The id handed out for an item: the stored one where it differs from
@@ -315,8 +324,13 @@ impl JellyfinIds {
     }
 
     /// Start the fill loop on `supervisor`. It runs at once, then after
-    /// every commit (paced) and at least every ten minutes.
-    pub fn start(&self, supervisor: &Supervisor) -> Result<(), AlreadyRunning> {
+    /// every commit (paced) and at least every ten minutes, while the
+    /// Jellyfin API is on in `settings`, read as the router reads it.
+    pub fn start(
+        &self,
+        supervisor: &Supervisor,
+        settings: LiveSettings,
+    ) -> Result<(), AlreadyRunning> {
         let mut wake = self.db.commits();
         wake.mark_changed();
         supervisor.on_wakeup(
@@ -326,7 +340,11 @@ impl JellyfinIds {
                 .with_min_delay(MIN_GAP)
                 .with_jitter(Duration::from_secs(1))
                 .with_backoff(Duration::from_secs(1), Duration::from_secs(60)),
-            FillTick { fill: self.fill() },
+            FillTick {
+                fill: self.fill(),
+                settings,
+                was_on: false,
+            },
         )
     }
 
@@ -367,12 +385,10 @@ pub struct PassReport {
 }
 
 impl Fill {
-    /// Whether the catalog is due a look at `revision`.
+    /// Whether the catalog is due a look at `revision`: on the first pass, or
+    /// whenever the catalog revision has moved since the last finished pass.
     fn catalog_due(&self, revision: i64) -> bool {
         self.done != Some(revision)
-            || self
-                .catalog_at
-                .is_none_or(|at| at.elapsed() >= CATALOG_CEILING)
     }
 
     /// How long to wait before the next pass so passes over the catalog
@@ -387,6 +403,17 @@ impl Fill {
         Ok(Some(CATALOG_PACE.saturating_sub(at.elapsed())).filter(|wait| !wait.is_zero()))
     }
 
+    /// Forget what this fill covered, so its next pass is a full one and
+    /// the routes answer busy until it commits. The map of differing ids
+    /// stays.
+    fn rest(&mut self) {
+        self.done = None;
+        self.catalog_at = None;
+        self.ids
+            .progress
+            .send_modify(|progress| progress.covered = None);
+    }
+
     async fn revision(&self) -> Result<i64, IdsError> {
         self.ids
             .db
@@ -397,10 +424,9 @@ impl Fill {
     }
 
     /// One pass: store the ids of every item that has none. The catalog
-    /// part runs when the catalog revision moved since the last pass that
-    /// finished it, on the first pass, and every ten minutes; playlists are
-    /// looked at every pass. Marked covered only once every chunk has
-    /// committed.
+    /// part runs on the first pass and whenever the catalog revision moved
+    /// since the last pass that finished it; playlists are looked at every
+    /// pass. Marked covered only once every chunk has committed.
     pub async fn pass(&mut self) -> Result<PassReport, IdsError> {
         let start = self.ids.commits();
         let revision = self.revision().await?;
@@ -497,11 +523,12 @@ impl Fill {
         }
     }
 
-    /// The one column of every row `statement` answers.
+    /// The one column of every row `statement` answers, read on the long pool
+    /// so full-catalog scans never contend with request-path reads.
     async fn list(&self, statement: Statement) -> Result<Vec<String>, IdsError> {
         self.ids
             .db
-            .read("compat.jellyfin_ids.list", move |conn| {
+            .read_long_async("compat.jellyfin_ids.list", move |conn| {
                 let mut prepared = conn.prepare_cached(statement.text())?;
                 let ids = prepared
                     .query_map([], |row| row.get::<_, String>(0))?
@@ -524,7 +551,7 @@ impl Fill {
             let found = self
                 .ids
                 .db
-                .read("compat.jellyfin_ids.stored", move |conn| {
+                .read_long_async("compat.jellyfin_ids.stored", move |conn| {
                     stored_of(conn, &chunk)
                 })
                 .await?;
@@ -563,12 +590,12 @@ impl Fill {
     }
 
     /// The stored current ids that differ from the computed ones. Compared
-    /// inside the read, so the async thread hashes nothing.
+    /// inside the read on the long pool, so the async thread hashes nothing.
     async fn exceptions(&self) -> Result<Exceptions, IdsError> {
         let ids = self.ids.clone();
         self.ids
             .db
-            .read("compat.jellyfin_ids.exceptions", move |conn| {
+            .read_long_async("compat.jellyfin_ids.exceptions", move |conn| {
                 let mut statement = conn.prepare_cached(sql::CURRENT_CAN_DIFFER.text())?;
                 let mut rows = statement.query([])?;
                 let mut exceptions = Exceptions::new();
@@ -635,6 +662,11 @@ fn store(chunk: &[Item], tx: &Transaction) -> Result<(), IdsError> {
 /// One turn of the fill loop.
 struct FillTick {
     fill: Fill,
+    /// Where the Jellyfin API's switch is read.
+    settings: LiveSettings,
+    /// The switch was on and the last pass after it went off has not
+    /// committed yet.
+    was_on: bool,
 }
 
 impl FillTick {
@@ -654,11 +686,25 @@ impl Tick for FillTick {
     /// after [`BUSY_RETRY`] within the same turn, so busy never grows the
     /// loop's backoff and a fresh id waits seconds, not a backoff. Only a
     /// real failure ends the turn as one.
+    ///
+    /// The switch is read first: while the Jellyfin API is off, and its
+    /// last pass has committed, a turn reads nothing.
     async fn tick(&mut self, ctx: &TickCtx) -> TickResult {
+        let on = self.settings.jellyfin().enabled;
+        if !on && !self.was_on {
+            return Ok(Next::Continue);
+        }
+        self.was_on = true;
         let mut busy = false;
         loop {
             match self.paced_pass(ctx).await {
-                Ok(Some(_)) => return Ok(Next::Continue),
+                Ok(Some(_)) => {
+                    if !on {
+                        self.was_on = false;
+                        self.fill.rest();
+                    }
+                    return Ok(Next::Continue);
+                }
                 Ok(None) => return Ok(Next::Finish),
                 Err(IdsError::Busy) => {
                     if !busy {

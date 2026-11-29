@@ -79,7 +79,8 @@ pub struct PlaylistSummary {
     pub is_owner: bool,
     /// True when the caller may change its songs.
     pub can_edit: bool,
-    /// Owner display name.
+    /// The owner's display name if they chose it, else empty: all another
+    /// user may see. The caller's own playlists send their username instead.
     pub owner_name: String,
     /// Entries pointing at a library file (#181).
     pub song_count: i64,
@@ -98,7 +99,8 @@ pub struct PlaylistDetail {
     pub is_owner: bool,
     /// True when the caller may change its songs.
     pub can_edit: bool,
-    /// Owner display name.
+    /// The owner's display name if they chose it, else empty: all another
+    /// user may see. The caller's own playlists send their username instead.
     pub owner_name: String,
 }
 
@@ -145,26 +147,6 @@ pub struct NowPlayingRow {
     pub source: Option<String>,
     /// Device name (fallback for playerName).
     pub device_name: Option<String>,
-}
-
-/// One lyric line.
-#[derive(Debug, Clone, Default)]
-pub struct LyricLine {
-    /// Line text.
-    pub value: String,
-    /// Start ms (synced only).
-    pub start_ms: Option<i64>,
-}
-
-/// Stored lyrics for a track.
-#[derive(Debug, Clone, Default)]
-pub struct LyricsData {
-    /// Language code.
-    pub language: String,
-    /// Whether lines carry timestamps.
-    pub synced: bool,
-    /// Lines.
-    pub lines: Vec<LyricLine>,
 }
 
 /// Stream facts inside an advanced transcode decision.

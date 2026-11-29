@@ -148,6 +148,17 @@ export const ScrobblePreferencesQueryKeyFactory = {
 	personalMixApprovals: () => key(ADMIN, 'me', 'scrobble-preferences', 'personal-mix-approvals')
 };
 
+// The admin queue of synced playlists asking for their requests, the same
+// for every admin.
+export const PlaylistSyncApprovalsQueryKeyFactory = {
+	list: () => key(ADMIN, 'requests', 'playlist-sync-approvals')
+};
+
+// The caller's listening history imported from ListenBrainz.
+export const ListeningHistoryQueryKeyFactory = {
+	get: (userId: UserId) => key(userScope(userId), 'me', 'listening-history')
+};
+
 // Which Home, Discover and sidebar sections the caller shows.
 export const SectionPrefsQueryKeyFactory = {
 	prefs: (userId: UserId) => key(userScope(userId), 'section-prefs')
@@ -170,6 +181,8 @@ export const SourcePlaylistQueryKeyFactory = {
 
 export const SpotifyQueryKeyFactory = {
 	playlists: (userId: UserId) => key(userScope(userId), 'spotify', 'playlists'),
+	// The caller's own link and what it may read.
+	link: (userId: UserId) => key(userScope(userId), 'spotify', 'link'),
 	// The address follows the saved redirect origin, so a saved change reads it again.
 	redirectUri: (userId: UserId, origin: string | null) =>
 		key(userScope(userId), 'spotify', 'redirect-uri', origin),
@@ -188,4 +201,18 @@ export const SystemQueryKeyFactory = {
 	/** The database backups and every check made of one. */
 	backups: () => key(ADMIN, 'system', 'backups'),
 	restoreReport: (name: string) => key(ADMIN, 'system', 'backups', name, 'restore-report')
+};
+
+// What is wrong now, for the admin's Health page and header mark.
+export const ProblemsQueryKeyFactory = {
+	list: () => key(ADMIN, 'health', 'problems')
+};
+
+// The caller's year in review, counted in the time zone in its key.
+export const YearReviewQueryKeyFactory = {
+	feature: 'year',
+	all: (userId: UserId) => key(userScope(userId), 'year'),
+	years: (userId: UserId, zone: string) => key(userScope(userId), 'year', 'list', zone),
+	year: (userId: UserId, year: number, zone: string) =>
+		key(userScope(userId), 'year', 'review', year, zone)
 };

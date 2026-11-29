@@ -13,20 +13,21 @@ use axum::{
 };
 
 use super::models::{
-    DownloadPolicyView, IndexerReorderRequest, IndexerSavedResponse, IndexerTestResponse,
-    JellyfinVerifyResponse, LibraryManagementProfileCopyRequest,
-    LibraryManagementProfileDeleteRequest, LibraryManagementProfileExportRequest,
-    LibraryManagementProfileImportPreviewRequest, LibraryManagementProfileImportRequest,
-    LibraryManagementSaveRequest, LibraryManagementSettingsImpactRequest,
-    LibraryPolicyApplyRequest, LibraryPolicyImpactRequest, LibraryRestorableRootsResponse,
-    LibraryRestoreRootsRequest, LibraryScanScheduleResponse, LibrarySettingsSaveRequest,
-    MusicBrainzBindingRequest, MusicBrainzSettingsUpdate, MusicBrainzSettingsView,
-    MusicBrainzVerifyRequest, OperationResult, PlexLibrarySectionInfo, PlexVerifyResponse,
-    ProwlarrTestResponse, SectionPrefsResponse, SectionPrefsUpdate, SourcePriorityOrder,
-    TestConnectionResponse, UsenetClientTestResponse, UsenetSearchBackend,
-    VerifyConnectionResponse,
+    DownloadPolicyView, DropRemovedRootTracksRequest, DropRemovedRootTracksResponse,
+    IndexerReorderRequest, IndexerSavedResponse, IndexerTestResponse, JellyfinVerifyResponse,
+    LibraryManagementProfileCopyRequest, LibraryManagementProfileDeleteRequest,
+    LibraryManagementProfileExportRequest, LibraryManagementProfileImportPreviewRequest,
+    LibraryManagementProfileImportRequest, LibraryManagementSaveRequest,
+    LibraryManagementSettingsImpactRequest, LibraryPolicyApplyRequest, LibraryPolicyImpactRequest,
+    LibraryRemovedRootsResponse, LibraryRestorableRootsResponse, LibraryRestoreRootsRequest,
+    LibraryScanScheduleResponse, LibrarySettingsSaveRequest, MusicBrainzBindingRequest,
+    MusicBrainzSettingsUpdate, MusicBrainzSettingsView, MusicBrainzVerifyRequest, OperationResult,
+    PlexLibrarySectionInfo, PlexVerifyResponse, ProwlarrTestResponse, SectionPrefsResponse,
+    SectionPrefsUpdate, SourcePriorityOrder, TestConnectionResponse, UsenetClientTestResponse,
+    UsenetSearchBackend, VerifyConnectionResponse,
 };
 use super::wiring::SettingsSetup;
+use droppedneedle_acquire::imports::health::DeemixStatusResponse;
 use droppedneedle_auth::{Admin, User};
 use droppedneedle_kernel::error::ApiError;
 use droppedneedle_kernel::extract::ValidJson;
@@ -37,7 +38,8 @@ use droppedneedle_kernel::runtime_config::secret_sections::{
     SlskdConnection, YouTubeConnection,
 };
 use droppedneedle_kernel::runtime_config::sections::{
-    DownloadPolicy, LibraryScanSchedule, SecuritySettings, listenbrainz_reads_on,
+    DeemixConnection, DownloadPolicy, LibraryScanSchedule, SecuritySettings, SoundAnalysisSettings,
+    listenbrainz_reads_on,
 };
 use droppedneedle_library::management::script_preview::{
     self, ScriptPreviewRequest, ScriptPreviewResponse,
@@ -199,12 +201,8 @@ pub async fn get_library(
     State(settings): State<SettingsSetup>,
     _caller: Admin,
 ) -> JsonResult<LibrarySettingsResponse> {
-    settings
-        .service()
-        .get_library()
-        .await
-        .map(Json)
-        .map_err(ApiError::from)
+    let response = settings.service().get_library().await?;
+    Ok(Json(settings.with_folder_warnings(response).await))
 }
 
 /// Save the typed library settings. The expected revision must match
@@ -226,12 +224,8 @@ pub async fn put_library(
     _caller: Admin,
     ValidJson(body): ValidJson<LibrarySettingsSaveRequest>,
 ) -> JsonResult<LibrarySettingsResponse> {
-    settings
-        .library_policy()
-        .save(body)
-        .await
-        .map(Json)
-        .map_err(ApiError::from)
+    let response = settings.library_policy().save(body).await?;
+    Ok(Json(settings.with_folder_warnings(response).await))
 }
 
 /// The saved roots and their path rules as a tree, with catalog file
@@ -293,12 +287,12 @@ pub async fn preview_library_policy_impact(
     _caller: Admin,
     ValidJson(body): ValidJson<LibraryPolicyImpactRequest>,
 ) -> JsonResult<LibraryPolicyImpactResponse> {
-    settings
-        .library_policy()
-        .preview_impact(body)
-        .await
-        .map(Json)
-        .map_err(ApiError::from)
+    let candidate = body.settings.clone().into_inner();
+    let mut response = settings.library_policy().preview_impact(body).await?;
+    response
+        .warnings
+        .extend(settings.folder_warnings(candidate).await);
+    Ok(Json(response))
 }
 
 /// Preview a reconcile of saved policy scopes: how many catalog files
@@ -366,9 +360,52 @@ pub async fn restore_library_roots(
     _caller: Admin,
     ValidJson(body): ValidJson<LibraryRestoreRootsRequest>,
 ) -> JsonResult<LibrarySettingsResponse> {
+    let response = settings.library_policy().restore_roots(body).await?;
+    Ok(Json(settings.with_folder_warnings(response).await))
+}
+
+/// Removed library roots that still hold indexed tracks in the catalog.
+#[utoipa::path(
+    get,
+    tag = "settings",
+    path = "/api/v3/settings/library/removed-roots",
+    responses(
+        (status = 200, description = "Removed roots with indexed tracks", body = LibraryRemovedRootsResponse)
+    )
+)]
+pub async fn get_removed_library_roots(
+    State(settings): State<SettingsSetup>,
+    _caller: Admin,
+) -> JsonResult<LibraryRemovedRootsResponse> {
     settings
         .library_policy()
-        .restore_roots(body)
+        .removed_roots()
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// Mark every indexed catalog track under one removed library root as missing,
+/// keeping play history, favorites, and ratings intact without touching disk.
+#[utoipa::path(
+    post,
+    tag = "settings",
+    path = "/api/v3/settings/library/removed-roots/drop-tracks",
+    request_body = DropRemovedRootTracksRequest,
+    responses(
+        (status = 200, description = "Tracks marked missing", body = DropRemovedRootTracksResponse),
+        (status = 400, description = "Root id is empty or currently configured"),
+        (status = 409, description = "Expected revision is stale, or a library scan is active")
+    )
+)]
+pub async fn drop_removed_library_root_tracks(
+    State(settings): State<SettingsSetup>,
+    _caller: Admin,
+    ValidJson(body): ValidJson<DropRemovedRootTracksRequest>,
+) -> JsonResult<DropRemovedRootTracksResponse> {
+    settings
+        .library_policy()
+        .drop_removed_root_tracks(body)
         .await
         .map(Json)
         .map_err(ApiError::from)
@@ -648,6 +685,30 @@ pub async fn test_sabnzbd(
     settings
         .service()
         .verify_sabnzbd(body)
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// Check the submitted Deemix values: whether Deemix answers, its Deezer
+/// sign-in and the quality that gives, and what to change. The saved
+/// address is read on the session DroppedNeedle keeps with Deemix; another
+/// address on a new one. Nothing signs in.
+#[utoipa::path(
+    post,
+    tag = "settings",
+    path = "/api/v3/settings/download-clients/deemix/test",
+    request_body = DeemixConnection,
+    responses((status = 200, description = "Deemix check", body = DeemixStatusResponse))
+)]
+pub async fn test_deemix(
+    State(settings): State<SettingsSetup>,
+    _caller: Admin,
+    ValidJson(body): ValidJson<DeemixConnection>,
+) -> JsonResult<DeemixStatusResponse> {
+    settings
+        .service()
+        .verify_deemix(body, settings.deemix())
         .await
         .map(Json)
         .map_err(ApiError::from)
@@ -1314,12 +1375,17 @@ pub async fn put_section_prefs(
     }))
 }
 
-/// The admin switches behind section availability. A ListenBrainz
-/// section that does not read counts as off.
+/// The admin switches behind section availability. A ListenBrainz or
+/// sound analysis section that does not read counts as off.
 fn section_masters(settings: &SettingsSetup) -> Result<super::section_prefs::Masters, ApiError> {
     let service = settings.service();
     Ok(super::section_prefs::Masters {
         lastfm: service.get_masked::<LastFmSettings>()?.into_inner().enabled,
         listenbrainz: listenbrainz_reads_on(&service.store.live()),
+        sound_analysis: service
+            .store
+            .live::<SoundAnalysisSettings>()
+            .read()
+            .is_some_and(|settings| settings.sound_analysis_enabled),
     })
 }

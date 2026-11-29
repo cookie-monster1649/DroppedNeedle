@@ -118,11 +118,18 @@ export function createAlbumPageState(albumIdGetter: () => string) {
 		tracksInfo ? buildRenderedTrackSections(tracksInfo.tracks) : []
 	);
 
-	// The shelves wait for the tracklist, which the page shows first.
+	// The shelves and the Last.fm panel sit below the fold: each reads once
+	// its section has come near view, and again for each album it shows.
+	let discoveryShownFor = $state<string | null>(null);
+	let lastfmShownFor = $state<string | null>(null);
+	const showDiscovery = () => (discoveryShownFor = albumIdGetter());
+	const showLastfm = () => (lastfmShownFor = albumIdGetter());
+
+	// The shelves also wait for the tracklist, which the page shows first.
 	const discoveryParams = () => ({
 		albumId: albumIdGetter(),
 		artistId: album?.artist_id ?? '',
-		enabled: !tracksQuery.isPending
+		enabled: !tracksQuery.isPending && discoveryShownFor === albumIdGetter()
 	});
 	const moreByArtistQuery = getMoreByArtistQuery(userId, discoveryParams);
 	const similarAlbumsQuery = getSimilarAlbumsQuery(userId, discoveryParams);
@@ -130,13 +137,15 @@ export function createAlbumPageState(albumIdGetter: () => string) {
 		!!album?.artist_id && (moreByArtistQuery.isPending || similarAlbumsQuery.isPending)
 	);
 
+	// Last.fm and YouTube are read only while they are switched on.
 	const lastFmQuery = getAlbumLastFmQuery(() =>
-		album
+		album && integrations.lastfm && lastfmShownFor === albumIdGetter()
 			? { albumId: albumIdGetter(), artistName: album.artist_name, albumName: album.title }
 			: null
 	);
-	const youtubeLinkQuery = getAlbumYouTubeLinkQuery(albumIdGetter);
-	const youtubeTrackLinksQuery = getAlbumYouTubeTrackLinksQuery(albumIdGetter);
+	const youtubeAlbumId = () => (integrations.youtube ? albumIdGetter() : '');
+	const youtubeLinkQuery = getAlbumYouTubeLinkQuery(youtubeAlbumId);
+	const youtubeTrackLinksQuery = getAlbumYouTubeTrackLinksQuery(youtubeAlbumId);
 	const trackLinks = $derived(youtubeTrackLinksQuery.data ?? []);
 
 	// Jellyfin and the local library match on the id alone; Navidrome and Plex
@@ -268,10 +277,11 @@ export function createAlbumPageState(albumIdGetter: () => string) {
 		return m;
 	});
 	// tracks this album downloaded but couldn't auto-verify (held for "import anyway"),
-	// keyed both ways so a track row can find its held candidate the same way owned files match
+	// keyed both ways so a track row can find its held candidate the same way owned files match;
+	// asked whether or not a download source is on, as held files outlast one
 	const heldQuery = getHeldEntriesQuery(
 		() => ({ releaseGroupMbid: albumIdGetter() }),
-		() => downloadClientConfigured && !!albumIdGetter()
+		() => !!albumIdGetter()
 	);
 	const heldFiles = $derived(
 		(heldQuery.data?.entries ?? []).flatMap((entry) =>
@@ -328,7 +338,9 @@ export function createAlbumPageState(albumIdGetter: () => string) {
 	// plan: the same reads, under the same keys, as the edition plate, so the
 	// track rows, the counts and the plate never disagree.
 	const localAlbumId = $derived(
-		libraryStatus && libraryStatus.album_id !== albumIdGetter() ? libraryStatus.album_id : ''
+		libraryStatus?.album_id && libraryStatus.album_id !== albumIdGetter()
+			? libraryStatus.album_id
+			: ''
 	);
 	const editionStatusQuery = getAlbumEditionStatusQuery(userId, () => localAlbumId);
 	const editionPlanQuery = getEditionPlanQuery(
@@ -812,8 +824,10 @@ export function createAlbumPageState(albumIdGetter: () => string) {
 			return lastFmQuery.data ?? null;
 		},
 		get loadingLastfm() {
-			return lastFmQuery.isPending;
+			return integrations.lastfm && lastFmQuery.isPending;
 		},
+		showDiscovery,
+		showLastfm,
 		get renderedTrackSections() {
 			return renderedTrackSections;
 		},

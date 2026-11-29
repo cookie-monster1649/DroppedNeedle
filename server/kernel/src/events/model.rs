@@ -51,6 +51,8 @@ pub struct NowPlayingSnapshot {
 
 /// Event names on the wire.
 pub mod names {
+    /// Initial handshake carrying this server boot's epoch and current event sequence.
+    pub const STREAM_HELLO: &str = "stream.hello";
     /// Library activity revisions moved.
     pub const ACTIVITY_CHANGED: &str = "activity.changed";
     /// Live now-playing sessions, privacy-projected.
@@ -67,6 +69,8 @@ pub mod names {
     pub const REQUEST_IMPORTED: &str = "request_imported";
     /// A playlist import finished filling its tracks.
     pub const PLAYLIST_IMPORTED: &str = "playlist_imported";
+    /// A synced playlist took new songs or requested some.
+    pub const PLAYLIST_SYNC_CHANGED: &str = "playlist_sync_changed";
     /// The user's drop-import job moved.
     pub const DROP_IMPORT_UPDATED: &str = "drop_import_updated";
     /// The user's weekly mix was rebuilt (or could not be).
@@ -77,6 +81,8 @@ pub mod names {
     pub const DOWNLOAD_PROGRESS: &str = "download_progress";
     /// One of the user's manual album searches moved.
     pub const SEARCH_JOB_UPDATED: &str = "search_job_updated";
+    /// An admin decided the user's approval card.
+    pub const REQUESTS_DECIDED: &str = "requests_decided";
     /// The download queue changed (a task was added, moved status,
     /// switched source or was removed, or a held file came or went).
     pub const DOWNLOADS_CHANGED: &str = "downloads.changed";
@@ -84,7 +90,8 @@ pub mod names {
     pub const CACHE_SYNC: &str = "cache.sync";
 
     /// Every event name the stream sends.
-    pub const ALL: [&str; 15] = [
+    pub const ALL: [&str; 18] = [
+        STREAM_HELLO,
         ACTIVITY_CHANGED,
         NOW_PLAYING,
         WANTED_NEW_CANDIDATES,
@@ -93,14 +100,26 @@ pub mod names {
         AUTO_DOWNLOAD_ENQUEUED,
         REQUEST_IMPORTED,
         PLAYLIST_IMPORTED,
+        PLAYLIST_SYNC_CHANGED,
         DROP_IMPORT_UPDATED,
         PERSONAL_MIX_REFRESHED,
         CONCERTS_NEW,
         DOWNLOAD_PROGRESS,
         SEARCH_JOB_UPDATED,
+        REQUESTS_DECIDED,
         DOWNLOADS_CHANGED,
         CACHE_SYNC,
     ];
+}
+
+/// `stream.hello`: sent once immediately when an SSE stream opens so a
+/// reconnecting tab can tell whether any events occurred while it was hidden.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct StreamHello {
+    /// Random identifier for this server boot (changes on restart).
+    pub epoch: String,
+    /// Monotonic count of events published on this boot up to stream open.
+    pub seq: u64,
 }
 
 /// The events the stream sends, keyed by name, for the API document. On
@@ -110,6 +129,9 @@ pub mod names {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(tag = "event", content = "data")]
 pub enum StreamEvent {
+    /// To the opening stream: server boot epoch and current event sequence.
+    #[serde(rename = "stream.hello")]
+    StreamHello(StreamHello),
     /// To everyone: library activity revisions moved.
     #[serde(rename = "activity.changed")]
     ActivityChanged(ActivityChanged),
@@ -140,6 +162,9 @@ pub enum StreamEvent {
     /// To one user: an imported playlist has its tracks.
     #[serde(rename = "playlist_imported")]
     PlaylistImported(PlaylistImported),
+    /// To one user: a synced playlist took new songs or requested some.
+    #[serde(rename = "playlist_sync_changed")]
+    PlaylistSyncChanged(PlaylistSyncChanged),
     /// To one user: their drop-import job moved.
     #[serde(rename = "drop_import_updated")]
     DropImportUpdated(DropImportUpdated),
@@ -155,6 +180,9 @@ pub enum StreamEvent {
     /// To one user: one of their manual album searches moved.
     #[serde(rename = "search_job_updated")]
     SearchJobUpdated(SearchJobUpdated),
+    /// To one user: an admin decided their approval card.
+    #[serde(rename = "requests_decided")]
+    RequestsDecided(RequestsDecided),
 }
 
 /// A fresh id the web UI uses to drop an event it has already shown (a
@@ -243,11 +271,42 @@ pub struct RequestImported {
     pub album_title: String,
 }
 
+/// `requests_decided`: an admin decided one of the user's approval cards,
+/// the albums one playlist press asked for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct RequestsDecided {
+    /// Id for de-duplication.
+    pub event_id: String,
+    /// The card's batch.
+    pub batch_id: String,
+    /// The playlist's name when it was pressed.
+    pub name: String,
+    /// Albums approved.
+    pub approved: u32,
+    /// Albums rejected.
+    pub rejected: u32,
+}
+
 /// `playlist_imported`: an imported playlist has its tracks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct PlaylistImported {
     /// The filled playlist.
     pub playlist_id: String,
+    /// Id for de-duplication.
+    pub event_id: String,
+}
+
+/// `playlist_sync_changed`: a synced playlist took new songs from Spotify
+/// or requested some.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct PlaylistSyncChanged {
+    /// The synced playlist.
+    pub playlist_id: String,
+    /// Songs added this pass.
+    pub added: u32,
+    /// Songs requested this pass, counting each song an album request
+    /// carries.
+    pub requested: u32,
     /// Id for de-duplication.
     pub event_id: String,
 }
@@ -401,6 +460,8 @@ pub enum UserNotice {
     RequestImported(RequestImported),
     /// `playlist_imported`.
     PlaylistImported(PlaylistImported),
+    /// `playlist_sync_changed`.
+    PlaylistSyncChanged(PlaylistSyncChanged),
     /// `drop_import_updated`.
     DropImportUpdated(DropImportUpdated),
     /// `personal_mix_refreshed`.
@@ -411,6 +472,8 @@ pub enum UserNotice {
     DownloadProgress(DownloadProgress),
     /// `search_job_updated`.
     SearchJobUpdated(SearchJobUpdated),
+    /// `requests_decided`.
+    RequestsDecided(RequestsDecided),
 }
 
 impl UserNotice {
@@ -423,11 +486,13 @@ impl UserNotice {
             Self::AutoDownloadEnqueued(_) => names::AUTO_DOWNLOAD_ENQUEUED,
             Self::RequestImported(_) => names::REQUEST_IMPORTED,
             Self::PlaylistImported(_) => names::PLAYLIST_IMPORTED,
+            Self::PlaylistSyncChanged(_) => names::PLAYLIST_SYNC_CHANGED,
             Self::DropImportUpdated(_) => names::DROP_IMPORT_UPDATED,
             Self::PersonalMixRefreshed(_) => names::PERSONAL_MIX_REFRESHED,
             Self::ConcertsNew(_) => names::CONCERTS_NEW,
             Self::DownloadProgress(_) => names::DOWNLOAD_PROGRESS,
             Self::SearchJobUpdated(_) => names::SEARCH_JOB_UPDATED,
+            Self::RequestsDecided(_) => names::REQUESTS_DECIDED,
         }
     }
 
@@ -439,11 +504,13 @@ impl UserNotice {
             Self::AutoDownloadEnqueued(payload) => serde_json::to_string(payload),
             Self::RequestImported(payload) => serde_json::to_string(payload),
             Self::PlaylistImported(payload) => serde_json::to_string(payload),
+            Self::PlaylistSyncChanged(payload) => serde_json::to_string(payload),
             Self::DropImportUpdated(payload) => serde_json::to_string(payload),
             Self::PersonalMixRefreshed(payload) => serde_json::to_string(payload),
             Self::ConcertsNew(payload) => serde_json::to_string(payload),
             Self::DownloadProgress(payload) => serde_json::to_string(payload),
             Self::SearchJobUpdated(payload) => serde_json::to_string(payload),
+            Self::RequestsDecided(payload) => serde_json::to_string(payload),
         }
     }
 }
@@ -494,7 +561,7 @@ pub struct Frame {
     pub(super) audience: Audience,
     pub(super) replay: Replay,
     pub(super) name: &'static str,
-    pub(super) id: Option<String>,
+    pub(super) seq: u64,
     pub(super) data: String,
     pub(super) at: std::time::Instant,
 }
@@ -502,40 +569,35 @@ pub struct Frame {
 impl Frame {
     /// Encode one event.
     pub(super) fn encode(event: Event) -> serde_json::Result<Self> {
-        let (audience, replay, name, id, data) = match event {
+        let (audience, replay, name, data) = match event {
             Event::ActivityChanged(payload) => (
                 Audience::Everyone,
                 Replay::State,
                 names::ACTIVITY_CHANGED,
-                Some(payload.id.clone()),
                 serde_json::to_string(&payload)?,
             ),
             Event::NowPlaying(payload) => (
                 Audience::Everyone,
                 Replay::State,
                 names::NOW_PLAYING,
-                None,
                 serde_json::to_string(&payload)?,
             ),
             Event::DownloadsChanged(payload) => (
                 Audience::Everyone,
                 Replay::State,
                 names::DOWNLOADS_CHANGED,
-                Some(payload.id.clone()),
                 serde_json::to_string(&payload)?,
             ),
             Event::CacheSync(payload) => (
                 Audience::Everyone,
                 Replay::State,
                 names::CACHE_SYNC,
-                None,
                 serde_json::to_string(&payload)?,
             ),
             Event::User { user_id, notice } => (
                 Audience::User(user_id),
                 Replay::Notice,
                 notice.name(),
-                None,
                 notice.to_json()?,
             ),
         };
@@ -543,7 +605,7 @@ impl Frame {
             audience,
             replay,
             name,
-            id,
+            seq: 0,
             data,
             at: std::time::Instant::now(),
         })
@@ -554,9 +616,9 @@ impl Frame {
         self.name
     }
 
-    /// The SSE `id:` line, when the event has one.
-    pub fn id(&self) -> Option<&str> {
-        self.id.as_deref()
+    /// Monotonic sequence assigned when this frame was published.
+    pub fn seq(&self) -> u64 {
+        self.seq
     }
 
     /// The JSON payload.

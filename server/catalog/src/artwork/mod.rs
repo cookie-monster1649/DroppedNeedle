@@ -8,18 +8,22 @@
 //!    (see [`local`]).
 //! 2. Otherwise, or when there is none, the Cover Art Archive front cover at
 //!    the requested size. The archive renders 500 and 1200 pixel thumbnails
-//!    itself. A 250 is scaled down from the 500, so one archive trip serves
-//!    both sizes.
+//!    itself. A 250 or 375 is scaled down from the 500, so one archive trip
+//!    serves all three sizes.
 //! 3. With the preference off, local art is the fallback when the archive
 //!    has nothing.
 //!
-//! Local art larger than the asked size (250, 500 or 1200) is scaled down
-//! once (see [`resize`]) and only the rendition is cached, under a key that
-//! carries the file's path and stat. A grid tile then costs a stat and a
-//! small read; the original is opened again only when its stat changes. A
-//! full-size request reads the file. Originals stay out of the cache, so
+//! Local art larger than the asked size (250, 375, 500 or 1200) is scaled
+//! down once (see [`resize`]) and only the rendition is cached, under a key
+//! that carries the file's path and stat. A grid tile then costs a stat and
+//! a small read; the original is opened again only when its stat changes.
+//! A full-size request reads the file. Originals stay out of the cache, so
 //! they never push downloaded covers out; art already no larger than the
-//! asked size is kept as that size's rendition.
+//! asked size is kept as that size's rendition. A rendition is a JPEG
+//! unless the picture has real transparency. Rendition and mosaic keys
+//! carry the version of that rule (`RENDITION_VERSION`), so a rendition
+//! made by an older rule, such as the lossless PNG once kept for every
+//! PNG, is never served again.
 //!
 //! Every image lands in the content-addressed [`cache`], so a cover is
 //! fetched from the archive once and served from disk afterwards, and a
@@ -98,8 +102,8 @@ pub const PAGE_SETTLE: Duration = Duration::from_secs(2);
 pub const WARM_WAIT: Duration = Duration::from_millis(2_500);
 /// How long compat clients (which cannot poll) wait for an archive fetch.
 pub const COMPAT_WAIT: Duration = Duration::from_secs(20);
-/// The archive said it has no cover: ask again after four hours.
-pub const MISS_TTL_SECS: u64 = 4 * 3600;
+/// The archive said it has no cover: ask again after seven days.
+pub const MISS_TTL_SECS: u64 = 7 * 24 * 3600;
 /// A source could not be asked (down, refusing, or resting after
 /// failures): nothing is known about the art, so the routes answer
 /// "warming" and ask again after one rest of the provider's row.
@@ -264,6 +268,11 @@ pub struct ArtworkService {
     artist_permits: Arc<tokio::sync::Semaphore>,
 }
 
+/// A cover that cannot be answered yet: an archive fetch for it is still
+/// running, or the archive could not be asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoverPending;
+
 /// What one fetch or resolve learned.
 #[derive(Debug, Clone)]
 enum Fetched {
@@ -379,18 +388,17 @@ impl ArtworkService {
         )
     }
 
-    /// Fill the artist's background-only sources (TheAudioDB). When they
-    /// name a picture and no image is stored, the image is resolved now,
-    /// past any "none" marker; a stored image is kept until the cache
-    /// lets it go.
+    /// Fill the artist's background-only sources (TheAudioDB). A stored image
+    /// is kept until the cache lets it go, so when a portrait blob is already
+    /// on disk nothing is asked from MusicBrainz or TheAudioDB.
     pub async fn fill_artist_image(&self, artist_mbid: &str) {
-        if !self.artist_source.fill(artist_mbid).await {
-            return;
-        }
         let key = artist_key(artist_mbid);
         if let Some(KeyEntry::Hit { hash, .. }) = self.cache.key(&key).await
             && self.cache.has_blob(&hash).await
         {
+            return;
+        }
+        if !self.artist_source.fill(artist_mbid).await {
             return;
         }
         self.resolve_artist_original(
@@ -411,11 +419,17 @@ impl ArtworkService {
         {
             return true;
         }
-        self.settled(&format!(
-            "caa:{}:{mbid}:500",
-            EntityKind::ReleaseGroup.path()
-        ))
-        .await
+        if self
+            .settled(&format!(
+                "caa:{}:{mbid}:500",
+                EntityKind::ReleaseGroup.path()
+            ))
+            .await
+        {
+            return true;
+        }
+        self.settled(&caa_miss_key(EntityKind::ReleaseGroup, &mbid))
+            .await
     }
 
     /// Fetch and cache a release group's 500 px cover now (the precache
@@ -445,7 +459,7 @@ impl ArtworkService {
         release_group_mbid: &str,
         size: Option<&str>,
         priority: RequestPriority,
-    ) -> Result<Option<CoverBytes>, ()> {
+    ) -> Result<Option<CoverBytes>, CoverPending> {
         let mut warming = false;
         for (entity, mbid) in [
             (EntityKind::Release, release_mbid),
@@ -460,7 +474,7 @@ impl ArtworkService {
                 CoverLookup::Missing => {}
             }
         }
-        if warming { Err(()) } else { Ok(None) }
+        if warming { Err(CoverPending) } else { Ok(None) }
     }
 
     /// The archive's front cover for exactly this release, at full size,
@@ -473,7 +487,7 @@ impl ArtworkService {
         &self,
         release_mbid: &str,
         priority: RequestPriority,
-    ) -> Result<Option<CoverBytes>, ()> {
+    ) -> Result<Option<CoverBytes>, CoverPending> {
         let mbid = release_mbid.trim().to_ascii_lowercase();
         if !is_valid_mbid(&mbid) {
             return Ok(None);
@@ -484,7 +498,7 @@ impl ArtworkService {
         {
             CoverLookup::Found(cover) => Ok(Some(cover)),
             CoverLookup::Missing => Ok(None),
-            CoverLookup::Warming => Err(()),
+            CoverLookup::Warming => Err(CoverPending),
         }
     }
 
@@ -867,7 +881,7 @@ impl ArtworkService {
         let Some(max) = size.and_then(|size| size.parse::<u32>().ok()) else {
             return original;
         };
-        let key = format!("rendition:{}:{max}", original.hash);
+        let key = format!("rendition:{RENDITION_VERSION}:{}:{max}", original.hash);
         if let Some(KeyEntry::Hit { hash, content_type }) = self.cache.key(&key).await
             && let Some(bytes) = self.cache.blob(&hash).await
         {
@@ -910,9 +924,9 @@ impl ArtworkService {
         }
     }
 
-    /// Archive cover through the cache, waiting up to `wait`. A 250 is made
-    /// from the 500 file, so the two sizes share one fetch and one "no art"
-    /// answer.
+    /// Archive cover through the cache, waiting up to `wait`. A 250 or 375
+    /// is made from the 500 file, so the three sizes share one fetch and one
+    /// "no art" answer.
     async fn remote_cover(
         &self,
         entity: EntityKind,
@@ -921,13 +935,9 @@ impl ArtworkService {
         wait: Duration,
         priority: RequestPriority,
     ) -> CoverLookup {
-        let asked = download_size(size);
-        let file = match asked {
-            DownloadSize::Size250 => DownloadSize::Size500,
-            other => other,
-        };
+        let (file, scaled) = archive_source(size);
         match self.archive_file(entity, mbid, file, wait, priority).await {
-            CoverLookup::Found(cover) if asked == DownloadSize::Size250 => {
+            CoverLookup::Found(cover) if scaled => {
                 CoverLookup::Found(self.sized(cover, size).await)
             }
             other => other,
@@ -948,6 +958,7 @@ impl ArtworkService {
     ) -> CoverLookup {
         let remote = self.remote.clone();
         let key = format!("caa:{}:{mbid}:{}", entity.path(), size.label());
+        let shared_miss = caa_miss_key(entity, mbid);
         match self.cache.key(&key).await {
             Some(KeyEntry::Hit { hash, content_type }) => {
                 if let Some(bytes) = self.cache.blob(&hash).await {
@@ -968,6 +979,12 @@ impl ArtworkService {
                 return CoverLookup::Warming;
             }
             _ => {}
+        }
+        if matches!(
+            self.cache.key(&shared_miss).await,
+            Some(KeyEntry::Miss { until }) if until > self.cache.unix_now()
+        ) {
+            return CoverLookup::Missing;
         }
         let flights = self.flights.clone();
         let cache = self.cache.clone();
@@ -1184,6 +1201,9 @@ async fn fetch_and_store(
         }
         Ok(None) => {
             cache.put_miss(key, MISS_TTL_SECS).await;
+            cache
+                .put_miss(&caa_miss_key(entity, mbid), MISS_TTL_SECS)
+                .await;
             Fetched::Missing
         }
         Err(error) => {
@@ -1243,11 +1263,16 @@ fn failure_marker(error: &ProviderError) -> Marker {
     }
 }
 
+/// Version of the rule renditions are encoded by, carried in every
+/// rendition and mosaic key. Bump it when the encoding changes, so a
+/// rendition made by the old rule misses and is made again.
+const RENDITION_VERSION: u32 = 2;
+
 /// Cache key of a local art rendition: the file and the stat it had when the
 /// rendition was made, so a replaced image misses and is read again.
 fn local_rendition_key(art: &LocalArt, stamp: &str, max: u32) -> String {
     format!(
-        "local:{}:{}:{stamp}:{max}",
+        "local:{RENDITION_VERSION}:{}:{}:{stamp}:{max}",
         art.source,
         art.path.to_string_lossy()
     )
@@ -1269,7 +1294,10 @@ fn mosaic_key(candidates: &[(LocalArt, String)], max: u32) -> String {
             )
         })
         .collect();
-    format!("mosaic:{}:{max}", sha256_hex(sources.join("\n").as_bytes()))
+    format!(
+        "mosaic:{RENDITION_VERSION}:{}:{max}",
+        sha256_hex(sources.join("\n").as_bytes())
+    )
 }
 
 /// Cache key of an artist's full-size image.
@@ -1291,12 +1319,13 @@ fn audiodb_cover_key(mbid: &str) -> String {
 /// size-bounded cache.
 pub const ARTIST_STORED_MAX: u32 = 1200;
 
-/// Snap a requested artist image width to the renditions kept (250, 500);
-/// anything larger, or no width, is the stored image.
+/// Snap a requested artist image width to the renditions kept (250, 375,
+/// 500); anything larger, or no width, is the stored image.
 fn artist_size(size_px: Option<u32>) -> Option<&'static str> {
     match size_px? {
         0..=250 => Some("250"),
-        251..=500 => Some("500"),
+        251..=375 => Some("375"),
+        376..=500 => Some("500"),
         _ => None,
     }
 }
@@ -1367,14 +1396,21 @@ async fn resolve_artist(
     }
 }
 
-/// Map a validated size (`250`, `500`, `1200`, or `None` for full size)
-/// onto the archive's renditions.
-fn download_size(size: Option<&str>) -> DownloadSize {
+/// Shared size-independent Cover Art Archive miss key: a 404 means the entity
+/// has no front cover at any resolution.
+fn caa_miss_key(entity: EntityKind, mbid: &str) -> String {
+    format!("caa:{}:{mbid}:miss", entity.path())
+}
+
+/// The archive file a validated size (`250`, `375`, `500`, `1200`, or
+/// `None` for full size) is served from, and whether it is scaled down from
+/// it. 250 and 375 are cut from the 500, so they cost no fetch of their own.
+fn archive_source(size: Option<&str>) -> (DownloadSize, bool) {
     match size {
-        Some("250") => DownloadSize::Size250,
-        Some("500") => DownloadSize::Size500,
-        Some("1200") => DownloadSize::Size1200,
-        _ => DownloadSize::Full,
+        Some("250" | "375") => (DownloadSize::Size500, true),
+        Some("500") => (DownloadSize::Size500, false),
+        Some("1200") => (DownloadSize::Size1200, false),
+        _ => (DownloadSize::Full, false),
     }
 }
 

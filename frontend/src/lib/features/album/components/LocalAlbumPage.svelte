@@ -9,6 +9,7 @@
 	import AlbumHistory from '$lib/features/library/components/AlbumHistory.svelte';
 	import AlbumRetagPairs from '$lib/features/library-management/components/AlbumRetagPairs.svelte';
 	import EditionPlate from '$lib/features/library/components/edition/EditionPlate.svelte';
+	import FoundOnDiscover from '$lib/features/discover/components/FoundOnDiscover.svelte';
 	import AlbumOrganizationDialog from '$lib/features/library-management/components/AlbumOrganizationDialog.svelte';
 	import LocalAlbumTrackList from '$lib/features/library/components/LocalAlbumTrackList.svelte';
 	import LocalFilesIcon from '$lib/media/icons/LocalFilesIcon.svelte';
@@ -20,11 +21,13 @@
 	import TagWritePreview from '$lib/features/library/components/edition/TagWritePreview.svelte';
 	import { createWantTrackMutation } from '$lib/features/album/queries/AlbumMutations.svelte';
 	import type { TrackSlot } from '$lib/features/library/components/LocalAlbumTrackList.svelte';
+	import DeleteAlbumModal from './DeleteAlbumModal.svelte';
 	import BackButton from '$lib/ui/BackButton.svelte';
 	import Button from '$lib/ui/Button.svelte';
 	import Card from '$lib/ui/Card.svelte';
 	import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
 	import PaperPanel from '$lib/ui/PaperPanel.svelte';
+	import LazySection from '$lib/ui/LazySection.svelte';
 	import RatingStars from '$lib/ui/RatingStars.svelte';
 	import StatusChip from '$lib/ui/StatusChip.svelte';
 	import { formatTotalDurationSec } from '$lib/utils/formatting';
@@ -40,21 +43,25 @@
 		getAlbumEditionStatusQuery,
 		getEditionPlanQuery
 	} from '$lib/features/library/queries/EditionQueries.svelte';
-	import { isTrackIdCorrected, notesByFile, trackIdNote } from './albumEdition';
+	import {
+		editionNote as noteOver,
+		isIsrcCorrected,
+		isTrackIdCorrected,
+		notesByFile
+	} from './albumEdition';
 	import AddToPlaylistModal from '$lib/features/playlists/components/AddToPlaylistModal.svelte';
 	import RemoveTrackFileDialog from './RemoveTrackFileDialog.svelte';
-	import ConfirmDialog from '$lib/ui/ConfirmDialog.svelte';
-	import {
-		createRemoveLibraryAlbumMutation,
-		createRemoveLibraryTrackMutation
-	} from '$lib/features/library/queries/LibraryMutations.svelte';
+	import { createRemoveLibraryTrackMutation } from '$lib/features/library/queries/LibraryMutations.svelte';
 	import { isStaleRevision } from '$lib/api/errors';
 	import { toastStore } from '$lib/stores/toast';
 	import { getTrackContextMenuItems } from './albumPlaybackHandlers';
 	import type { QueueItem } from '$lib/features/player/playback/types';
 	import { authStore } from '$lib/stores/authStore.svelte';
 	import { playerStore } from '$lib/features/player/state/player.svelte';
-	import { buildDiscoveryQueueFromLocal } from '$lib/features/player/playback/queueHelpers';
+	import {
+		buildDiscoveryQueueFromLocal,
+		withPlayedFrom
+	} from '$lib/features/player/playback/queueHelpers';
 	import {
 		getLibraryAlbumDetailQuery,
 		getLibraryAlbumTracksQuery
@@ -106,7 +113,10 @@
 	);
 	const fileNotes = $derived(editionPlan ? notesByFile(editionPlan) : undefined);
 	const editionNote = $derived(
-		trackIdNote(editionPlan?.files.filter(isTrackIdCorrected).length ?? 0)
+		noteOver(
+			editionPlan?.files.filter(isTrackIdCorrected).length ?? 0,
+			editionPlan?.files.filter(isIsrcCorrected).length ?? 0
+		)
 	);
 
 	// Fork: an album MusicBrainz lacks, matched to a Deezer album, reads
@@ -244,7 +254,7 @@
 	function play(shuffle: boolean): void {
 		const queue = buildDiscoveryQueueFromLocal(orderedTracks);
 		if (!queue.length) return;
-		playerStore.playQueue(queue, 0, shuffle);
+		playerStore.playQueue(withPlayedFrom(queue, { kind: 'album', id: albumId }), 0, shuffle);
 	}
 
 	let playlistModal = $state<{ open: (tracks: QueueItem[]) => void } | null>(null);
@@ -267,7 +277,10 @@
 			disc_number: track.disc_number,
 			duration_seconds: track.duration_seconds,
 			size_bytes: track.file_size_bytes,
-			format: track.format
+			format: track.format,
+			bitrate: track.bit_rate ?? null,
+			sample_rate: track.sample_rate ?? null,
+			channels: track.channels ?? null
 		};
 		return getTrackContextMenuItems(
 			{ position: track.track_number, disc_number: track.disc_number, title: track.title },
@@ -324,28 +337,6 @@
 		);
 	}
 
-	const removeAlbum = createRemoveLibraryAlbumMutation();
-	let removingAlbum = $state(false);
-
-	async function confirmRemoveAlbum(): Promise<void> {
-		if (!album) return;
-		try {
-			await removeAlbum.mutateAsync({
-				mbid: album.release_group_mbid ?? album.id,
-				albumId: album.id,
-				expectedRevision: album.row_revision,
-				expectedListingRevision: album.listing_revision,
-				stopWanted: true
-			});
-		} catch (e) {
-			throw new Error(e instanceof Error && e.message ? e.message : "Couldn't remove this album", {
-				cause: e
-			});
-		}
-		toastStore.show({ message: 'Album removed', type: 'success' });
-		await goto(withBasePath('/library'));
-	}
-
 	const formatLabel = $derived.by(() => {
 		const format = album?.format?.toLowerCase();
 		if (!format) return null;
@@ -355,9 +346,11 @@
 	let organization = $state<{
 		start: (action: 'split' | 'merge' | 'move' | 'reset') => void;
 	} | null>(null);
+	let removeDialogOpen = $state(false);
 
-	// The hero's menu: Album organization's four actions for admins, and the
-	// MusicBrainz contribution for a curator on a local-only album.
+	// The hero's menu: Album organization's four actions and Remove for an
+	// album with files, for admins, and the MusicBrainz contribution for a
+	// curator on a local-only album.
 	const menuItems = $derived.by(() => {
 		const items: MenuItem[] = [];
 		if (authStore.isAdmin) {
@@ -373,9 +366,16 @@
 					label: 'Reset manual grouping...',
 					icon: FolderTree,
 					onclick: () => organization?.start('reset')
-				},
-				{ label: 'Remove album...', icon: Trash2, onclick: () => (removingAlbum = true) }
+				}
 			);
+			if (hasFiles) {
+				items.push({
+					label: 'Remove album...',
+					icon: Trash2,
+					className: 'text-error',
+					onclick: () => (removeDialogOpen = true)
+				});
+			}
 		}
 		if (authStore.isTrusted && album && album.identity_state !== 'linked') {
 			items.push({
@@ -443,6 +443,13 @@
 		}
 		contributionMutation.mutate(album.id);
 	}
+
+	// The mutation's effects refresh the caches; go back to the library.
+	async function handleRemoved(): Promise<void> {
+		removeDialogOpen = false;
+		toastStore.show({ message: 'Removed from Library', type: 'success' });
+		await goto(withBasePath('/library'));
+	}
 </script>
 
 <svelte:head><title>{album?.title ?? 'Album'} - DroppedNeedle</title></svelte:head>
@@ -489,9 +496,12 @@
 			{/snippet}
 
 			{#snippet meta()}
-				<a href={artistHref(album.artist_mbid ?? album.artist_id)} class="font-bold hover:underline"
-					>{album.artist_name || 'Unknown album artist'}</a
+				<a
+					href={artistHref(album.artist_mbid ?? album.artist_id)}
+					class="font-bold hover:underline"
 				>
+					{album.artist_name || 'Unknown album artist'}
+				</a>
 				<span class="opacity-50" aria-hidden="true">•</span>
 				<span>{album.year ?? 'Year unknown'}</span>
 				<span class="opacity-50" aria-hidden="true">•</span>
@@ -545,6 +555,7 @@
 						{/each}
 					</ul>
 				{/if}
+				<FoundOnDiscover mbid={album.release_group_mbid} />
 			{/snippet}
 
 			{#snippet actions()}
@@ -554,8 +565,10 @@
 						icon={Play}
 						class="min-w-28 [&_svg]:fill-current"
 						disabled={!tracks.length}
-						onclick={() => play(false)}>Play</Button
+						onclick={() => play(false)}
 					>
+						Play
+					</Button>
 					{#if deezer && deezerHeld < deezer.tracks.length}
 						{#if authStore.isTrusted && deezerMissing.length > 0}
 							<RequestRestButton
@@ -666,18 +679,33 @@
 			{/if}
 
 			{#if authStore.isTrusted}
-				<RecycledRemovals albumId={album.id} releaseGroupMbid={album.release_group_mbid} />
+				<LazySection>
+					<RecycledRemovals albumId={album.id} releaseGroupMbid={album.release_group_mbid} />
+				</LazySection>
 			{/if}
 
 			{#if authStore.isAdmin}
-				<AlbumRetagPairs {albumId} />
+				<LazySection>
+					<AlbumRetagPairs {albumId} />
+				</LazySection>
 			{/if}
 
-			<AlbumHistory {albumId} />
+			<LazySection>
+				<AlbumHistory {albumId} />
+			</LazySection>
 		</div>
 
 		{#if authStore.isAdmin}
 			<AlbumOrganizationDialog bind:this={organization} {album} {tracks} />
+		{/if}
+		{#if removeDialogOpen && album}
+			<DeleteAlbumModal
+				albumTitle={album.title}
+				artistName={album.artist_name}
+				musicbrainzId={album.id}
+				ondeleted={handleRemoved}
+				onclose={() => (removeDialogOpen = false)}
+			/>
 		{/if}
 		<AddToPlaylistModal bind:this={playlistModal} />
 	{/if}
@@ -695,23 +723,6 @@
 	/>
 {/if}
 
-{#if album}
-	<ConfirmDialog
-		bind:open={removingAlbum}
-		title="Remove Album"
-		confirmLabel="Remove"
-		tone="danger"
-		onconfirm={confirmRemoveAlbum}
-		oncancel={() => (removingAlbum = false)}
-	>
-		<p class="text-muted">
-			Remove <span class="font-semibold text-base-content">{album.title}</span> by
-			<span class="font-semibold text-base-content">{album.artist_name}</span> from your library? Its
-			files go to the recycle bin. Playlist syncs won't fetch its songs again; you can still request them
-			anew.
-		</p>
-	</ConfirmDialog>
-{/if}
 
 <style>
 	.dn-album-page {

@@ -6,7 +6,8 @@
 //! stream URL with no auth headers, the token in its `api_key` query.
 //! Arpeggi syncs its artist list and opens one artist. Feishin connects
 //! over OpenSubsonic, then browses, plays, stars, scrobbles and makes a
-//! playlist, mostly in form posts.
+//! playlist, mostly in form posts. Music Assistant syncs the library,
+//! then plays, finds similar songs and scrobbles.
 //! Every step lands in a `library_*` golden under `tests/fixtures/compat/`.
 //! `COMPAT_BLESS=1` rewrites them, never in CI: review the diff before
 //! committing.
@@ -594,6 +595,172 @@ async fn feishin_connects_browses_plays_stars_scrobbles_and_makes_a_playlist() {
     feishin_reads_song(&entries[0]);
 
     assert_golden("library_feishin.trace.json", &trace.body());
+    rig.stop().await;
+}
+
+/// Music Assistant 2.10.13's OpenSubsonic provider, as recorded against
+/// a live server: sign-in, its library sync (artists, albums and songs
+/// page by page, lyrics per song, podcasts and radio, playlists), then
+/// track radio, a cover, a raw stream from the first byte and from the
+/// middle, and the Subsonic Scrobbler plugin's scrobble. Paranoid Android
+/// carries synced lyrics with an untimed line, which go out unsynced:
+/// Music Assistant stops its whole track sync on a synced line without a
+/// start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn music_assistant_sync_browse_play() {
+    use droppedneedle_auth::compat_auth::subsonic::md5_hex;
+
+    let rig = CompatApp::start("compat-music-assistant").await;
+    std::fs::write(
+        rig.app
+            .config
+            .root_app_dir
+            .join("music/Radiohead/OK Computer/02 Paranoid Android.lrc"),
+        "[00:00.50]A line with its time\nA line without one\n",
+    )
+    .expect("lyrics file writes");
+    rig.app.scan_library().await;
+    rig.wait_for_lyrics_mark("Paranoid Android").await;
+    let one = rig.file("one");
+    let salt = "Qm9vdHNTYWx0";
+    let token = md5_hex(&format!("{}{salt}", rig.secret));
+    let signed = format!("f=json&v=1.16.1&c=Music+Assistant&u={PLAYER}&s={salt}&t={token}");
+    let get = |call: &str, params: &str| format!("/subsonic/rest/{call}.view?{signed}{params}");
+    let made = rig
+        .app
+        .call("GET", &get("createPlaylist", "&name=Kitchen"), &[], None)
+        .await
+        .1;
+    let playlist_id = made["subsonic-response"]["playlist"]["id"]
+        .as_str()
+        .expect("playlist id")
+        .to_owned();
+
+    let mut trace = Trace::new(&rig);
+    trace.get(&get("ping", ""), &[]).await;
+    trace.get(&get("getOpenSubsonicExtensions", ""), &[]).await;
+    trace.get(&get("getArtists", ""), &[]).await;
+    let albums = trace
+        .get(
+            &get(
+                "getAlbumList2",
+                "&type=alphabeticalByArtist&size=200&offset=0",
+            ),
+            &[],
+        )
+        .await;
+    let empty = trace
+        .get(
+            &get(
+                "getAlbumList2",
+                "&type=alphabeticalByArtist&size=200&offset=200",
+            ),
+            &[],
+        )
+        .await;
+    assert!(
+        empty["subsonic-response"]["albumList2"]["album"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "{empty}"
+    );
+    let album = named(
+        &albums["subsonic-response"]["albumList2"]["album"],
+        "name",
+        "OK Computer",
+    );
+    let album_id = album["id"].as_str().expect("album id").to_owned();
+    let cover_id = album["coverArt"].as_str().expect("cover id").to_owned();
+    trace
+        .get(&get("getAlbum", &format!("&id={album_id}")), &[])
+        .await;
+    trace
+        .get(&get("getAlbumInfo2", &format!("&id={album_id}")), &[])
+        .await;
+    let page = "&query=&artistCount=0&artistOffset=0&albumCount=0&albumOffset=0&songCount=200";
+    let songs = trace
+        .get(&get("search3", &format!("{page}&songOffset=0")), &[])
+        .await;
+    trace
+        .get(&get("search3", &format!("{page}&songOffset=200")), &[])
+        .await;
+    let songs = &songs["subsonic-response"]["searchResult3"]["song"];
+    let song_id = |title: &str| {
+        named(songs, "title", title)["id"]
+            .as_str()
+            .expect("song id")
+            .to_owned()
+    };
+    let paranoid = song_id("Paranoid Android");
+    let song = song_id("One");
+    let (status, added) = rig
+        .app
+        .call(
+            "GET",
+            &get(
+                "updatePlaylist",
+                &format!("&playlistId={playlist_id}&songIdToAdd={song}"),
+            ),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{added}");
+    let lyrics = trace
+        .get(&get("getLyricsBySongId", &format!("&id={paranoid}")), &[])
+        .await;
+    let structured = &lyrics["subsonic-response"]["lyricsList"]["structuredLyrics"][0];
+    assert_eq!(structured["synced"], json!(false), "{lyrics}");
+    assert!(
+        structured["line"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .all(|line| line.get("start").is_none()),
+        "{lyrics}"
+    );
+    trace
+        .get(&get("getPodcasts", "&includeEpisodes=true"), &[])
+        .await;
+    trace.get(&get("getInternetRadioStations", ""), &[]).await;
+    trace.get(&get("getPlaylists", ""), &[]).await;
+    trace
+        .get(&get("getPlaylist", &format!("&id={playlist_id}")), &[])
+        .await;
+
+    let similar = trace
+        .get(
+            &get("getSimilarSongs", &format!("&id={song}&count=25")),
+            &[],
+        )
+        .await;
+    assert_eq!(
+        similar["subsonic-response"]["status"],
+        json!("ok"),
+        "{similar}"
+    );
+    trace
+        .get(&get("getCoverArt", &format!("&id={cover_id}")), &[])
+        .await;
+    let stream = get(
+        "stream",
+        &format!("&id={song}&maxBitRate=0&format=raw&estimateContentLength=true&converted=false"),
+    );
+    let full = trace.get(&stream, &[("Range", "bytes=0-")]).await;
+    assert_eq!(full["byte_len"], json!(one.len()));
+    let middle = one.len() / 2;
+    let rest = trace
+        .get(&stream, &[("Range", &format!("bytes={middle}-"))])
+        .await;
+    assert_eq!(rest["byte_len"], json!(one.len() - middle));
+    trace
+        .get(
+            &get("scrobble", &format!("&id={song}&submission=true")),
+            &[],
+        )
+        .await;
+
+    assert_golden("library_music_assistant.trace.json", &trace.body());
     rig.stop().await;
 }
 
@@ -1759,7 +1926,7 @@ async fn cover_type(rig: &CompatApp, id: &str, auth: &str) -> String {
 /// public playlist opens by id, cover included, with the switch on or off,
 /// and a private one not shared with the user never does. An editor
 /// changes a shared playlist's songs from an app, and nothing else, and
-/// the answer names the playlist's owner.
+/// the answer names the playlist's owner only by a name they chose.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn apps_list_other_peoples_public_playlists_only_on_request() {
     let (rig, [_, _, song]) = covered_album("compat-public-playlists").await;
@@ -1979,7 +2146,7 @@ async fn apps_list_other_peoples_public_playlists_only_on_request() {
     assert_eq!(read["playlist"]["songCount"], 2, "{read}");
     let renamed = bob_call(format!("updatePlaylist?playlistId={shared_id}&name=Taken")).await;
     assert_eq!(renamed["status"], "failed", "{renamed}");
-    // Saving its songs whole from bob's app answers with ada as the owner.
+    // Saving its songs whole from bob's app names the owner as the read does.
     let saved = bob_call(format!(
         "createPlaylist?playlistId={shared_id}&songId={song}"
     ))
@@ -2009,6 +2176,108 @@ async fn apps_list_other_peoples_public_playlists_only_on_request() {
     assert_eq!(
         names(&subsonic_playlists(&rig, &ada_subsonic).await),
         ["AdaPrivate", "AdaPublic"]
+    );
+    rig.stop().await;
+}
+
+/// Apps show another user's playlist owner only by the name the owner
+/// chose, else an empty owner. The owner's own lists keep their username.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn other_peoples_playlists_name_their_owner_only_by_a_chosen_name() {
+    let rig = CompatApp::start("compat-playlist-owner").await;
+    let app = &rig.app;
+
+    let ada = app.login_user("ada").await;
+    let bob = app.login_user("bob").await;
+    let ada_headers = [("authorization", ada.authorization.as_str())];
+    let bob_headers = [("authorization", bob.authorization.as_str())];
+    let ada_secret = rig.app_password(&ada.authorization).await;
+    let bob_secret = rig.app_password(&bob.authorization).await;
+    let ada_subsonic = format!("u=ada&p={ada_secret}&v=1.16.1&c=two&f=json");
+    let bob_subsonic = format!("u=bob&p={bob_secret}&v=1.16.1&c=two&f=json");
+
+    let (status, made) = app
+        .call_through_busy(
+            "GET",
+            &rest("createPlaylist?name=AdaPublic", &ada_subsonic),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let id = made["subsonic-response"]["playlist"]["id"]
+        .as_str()
+        .expect("playlist id")
+        .to_owned();
+    let (status, body) = app
+        .call_through_busy(
+            "GET",
+            &rest(
+                &format!("updatePlaylist?playlistId={id}&public=true"),
+                &ada_subsonic,
+            ),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, saved) = app
+        .call_through_busy(
+            "PUT",
+            "/api/v3/me/connect-apps",
+            &bob_headers,
+            Some(json!({"include_public_playlists": true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+
+    // The owner an app shows for the playlist: in its list, then by its id.
+    let owner_read_by = async |auth: &str| {
+        let (status, listed) = app
+            .call_through_busy("GET", &rest("getPlaylists", auth), &[], None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        let (status, detail) = app
+            .call_through_busy(
+                "GET",
+                &rest(&format!("getPlaylist?id={id}"), auth),
+                &[],
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        let rows = &listed["subsonic-response"]["playlists"]["playlist"];
+        let in_list = named(rows, "name", "AdaPublic")["owner"].clone();
+        let by_id = detail["subsonic-response"]["playlist"]["owner"].clone();
+        (in_list, by_id)
+    };
+    assert_eq!(
+        owner_read_by(ada_subsonic.as_str()).await,
+        (json!("ada"), json!("ada"))
+    );
+    assert_eq!(
+        owner_read_by(bob_subsonic.as_str()).await,
+        (json!(""), json!(""))
+    );
+
+    // Ada chooses a name under Profile: bob reads it, and her own lists still
+    // carry her username.
+    let (status, renamed) = app
+        .call_through_busy(
+            "PATCH",
+            "/api/v3/me",
+            &ada_headers,
+            Some(json!({"display_name": "Ada Lovelace"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(
+        owner_read_by(ada_subsonic.as_str()).await,
+        (json!("ada"), json!("ada"))
+    );
+    assert_eq!(
+        owner_read_by(bob_subsonic.as_str()).await,
+        (json!("Ada Lovelace"), json!("Ada Lovelace"))
     );
     rig.stop().await;
 }
@@ -4143,6 +4412,226 @@ async fn jellyfin_played_marks_are_the_callers_and_leave_plays_alone() {
         jellyfin_names(&rig, &other, &filtered("IsPlayed"))
             .await
             .is_empty()
+    );
+    rig.stop().await;
+}
+
+/// An artist starred in an app is a seed in its person's next taste
+/// build, as a heart from the web UI is. The library's tracks of their
+/// weekly set reach their apps as "This week's set", made by the app and
+/// read-only, listed for nobody else, and gone after "Forget my history".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_stars_are_taste_and_the_set_reaches_its_owners_apps() {
+    const RADIOHEAD: &str = "a74b1b7f-71a5-4011-9441-d0b5e4122711";
+    const MEZZANINE: &str = "6ee4a7b4-1f2c-3d5e-8a9b-0c1d2e3f4a5b";
+    const MASSIVE_ATTACK: &str = "10adbe5e-a2c0-4bf3-8249-2b4cbf6e6ca8";
+    const SET_NAME: &str = "This week's set";
+    let rig = CompatApp::start("compat-discover-apps").await;
+    let auth = rig.subsonic_auth("journey");
+    let alice: String = rig
+        .app
+        .db()
+        .query_row(
+            "SELECT id FROM auth_users WHERE username = ?1",
+            [PLAYER],
+            |row| row.get(0),
+        )
+        .expect("the player's account");
+    rig.app
+        .seed(format!(
+            "INSERT OR REPLACE INTO local_artist_external_identities \
+             (local_artist_id, provider, provider_artist_id, decision_source, selected_at) \
+             SELECT id, 'musicbrainz', '{RADIOHEAD}', 'manual', 1000 FROM local_artists \
+             WHERE display_name = 'Radiohead';
+             INSERT INTO local_album_external_identities (local_album_id, provider, \
+             release_group_mbid, decision_source, selected_at) \
+             SELECT id, 'musicbrainz', '{MEZZANINE}', 'manual', 1 FROM local_albums \
+             WHERE title = 'Mezzanine';"
+        ))
+        .await;
+
+    let seeded = || {
+        rig.app
+            .db()
+            .query_row(
+                "SELECT COALESCE(MAX(is_seed), 0) FROM catalog_taste_artists \
+                 WHERE user_id = ?1 AND artist_mbid_lower = ?2",
+                [alice.as_str(), RADIOHEAD],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("taste rows read")
+            == 1
+    };
+    let rebuild = || async {
+        rig.app
+            .state()
+            .catalog
+            .discover
+            .taste
+            .run_once(&alice, |_| Ok(()))
+            .await
+            .expect("the taste build runs");
+    };
+    rebuild().await;
+    assert!(!seeded(), "Radiohead is no seed before the star");
+    let artists = subsonic(&rig, "getArtists", &auth).await;
+    let radiohead = artists["artists"]["index"]
+        .as_array()
+        .expect("index")
+        .iter()
+        .flat_map(|index| index["artist"].as_array().cloned().unwrap_or_default())
+        .find(|artist| artist["name"] == "Radiohead")
+        .expect("Radiohead listed")["id"]
+        .as_str()
+        .expect("artist id")
+        .to_owned();
+    let starred = subsonic(&rig, &format!("star?artistId={radiohead}"), &auth).await;
+    assert_eq!(starred["status"], "ok", "{starred}");
+    rebuild().await;
+    assert!(seeded(), "the star made Radiohead a seed");
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_millis() as i64;
+    let week_start = now_ms - 86_400_000;
+    rig.app
+        .seed(format!(
+            "INSERT INTO catalog_weekly_sets (user_id, week_start_at, built_at, short_reason, \
+             plays_counted, seeds, shelf_artists, shelf_albums, linked, tastes) \
+             VALUES ('{alice}', {week_start}, {week_start}, NULL, 3, 1, 0, 0, 0, '{{}}');
+             INSERT INTO catalog_weekly_set_picks (user_id, week_start_at, pick_no, \
+             release_group_mbid_lower, release_group_mbid, title, artist_mbid, artist_name, \
+             reason_line, evidence) VALUES ('{alice}', {week_start}, 1, '{MEZZANINE}', \
+             '{MEZZANINE}', 'Mezzanine', '{MASSIVE_ATTACK}', 'Massive Attack', 'Close to Radiohead.', \
+             '{{}}');"
+        ))
+        .await;
+    let (status, body) = rig
+        .app
+        .call_through_busy(
+            "POST",
+            "/api/v3/auth/login",
+            &[],
+            Some(json!({
+                "username": PLAYER,
+                "password": format!("{PLAYER}-password-1234"),
+                "transport": "bearer",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let web = format!("Bearer {}", body["token"].as_str().expect("session token"));
+    for on in [false, true] {
+        let (status, body) = rig
+            .app
+            .call_through_busy(
+                "PUT",
+                "/api/v3/discover/prefs",
+                &[("authorization", web.as_str())],
+                Some(json!({"set_day": "friday", "depth": "next_door", "app_playlists": on})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let playlists = |auth: String| {
+        let rig = &rig;
+        async move {
+            let listed = subsonic(rig, "getPlaylists", &auth).await;
+            listed["playlists"]["playlist"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        }
+    };
+    let set = rig
+        .app
+        .until("the set's playlist", || async {
+            playlists(auth.clone())
+                .await
+                .into_iter()
+                .find(|playlist| playlist["name"] == SET_NAME)
+        })
+        .await;
+    let id = set["id"].as_str().expect("playlist id").to_owned();
+    let songs = subsonic(&rig, &format!("getPlaylist?id={id}"), &auth).await;
+    let titles: Vec<&str> = songs["playlist"]["entry"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|song| song["title"].as_str().expect("title"))
+        .collect();
+    assert_eq!(titles, ["Teardrop"], "the set's album the library holds");
+    let renamed = subsonic(
+        &rig,
+        &format!("updatePlaylist?playlistId={id}&name=Mine"),
+        &auth,
+    )
+    .await;
+    assert_eq!(renamed["status"], "failed", "{renamed}");
+
+    let (status, listed) = rig
+        .app
+        .call_through_busy(
+            "GET",
+            "/api/v3/playlists",
+            &[("authorization", web.as_str())],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert!(
+        listed["playlists"]
+            .as_array()
+            .expect("playlists")
+            .iter()
+            .all(|playlist| playlist["name"] != SET_NAME),
+        "the web leaves it out: {listed}"
+    );
+    let (status, refused) = rig
+        .app
+        .call_through_busy(
+            "POST",
+            "/api/v3/playlists",
+            &[("authorization", web.as_str())],
+            Some(json!({"name": "Mine", "source_ref": "discover-list:week-set"})),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "nobody makes one by hand: {refused}"
+    );
+
+    let bob = rig.app.login_user("bob").await;
+    let bob_auth = format!(
+        "u=bob&p={}&v=1.16.1&c=journey&f=json",
+        rig.app_password(&bob.authorization).await
+    );
+    assert!(
+        playlists(bob_auth)
+            .await
+            .iter()
+            .all(|playlist| playlist["name"] != SET_NAME),
+        "another person never sees it"
+    );
+
+    let (status, body) = rig
+        .app
+        .call(
+            "DELETE",
+            "/api/v3/discover/history",
+            &[("authorization", web.as_str())],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(
+        playlists(auth.clone())
+            .await
+            .iter()
+            .all(|playlist| playlist["name"] != SET_NAME),
+        "forgotten with the set it was built from"
     );
     rig.stop().await;
 }

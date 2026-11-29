@@ -1,5 +1,6 @@
 <script lang="ts">
 	import {
+		AudioLines,
 		ChevronDown,
 		ChevronUp,
 		GripVertical,
@@ -9,6 +10,8 @@
 	} from 'lucide-svelte';
 
 	import {
+		getNzbgetConfigQuery,
+		getSabnzbdConfigQuery,
 		getSourcePriorityQuery,
 		createSaveSourcePriorityMutation
 	} from '$lib/features/downloads/queries/DownloadClientsQueries.svelte';
@@ -20,10 +23,25 @@
 	const priorityQuery = getSourcePriorityQuery();
 	const reorder = createSaveSourcePriorityMutation();
 	const sourcesQuery = getPluginSourcesQuery();
+	const sabnzbdQuery = getSabnzbdConfigQuery();
+	const nzbgetQuery = getNzbgetConfigQuery();
+
+	const sabnzbdActive = $derived(
+		sabnzbdQuery.data?.enabled === true &&
+			Boolean(sabnzbdQuery.data?.url) &&
+			Boolean(sabnzbdQuery.data?.api_key)
+	);
+	const nzbgetActive = $derived(
+		nzbgetQuery.data?.enabled === true && Boolean(nzbgetQuery.data?.url)
+	);
+
+	// The client that receives new Usenet jobs: SABnzbd when it is
+	// configured and enabled, NZBGet when it is.
+	const usenetClient = $derived(sabnzbdActive ? 'SABnzbd' : nzbgetActive ? 'NZBGet' : '');
 
 	const META: Record<string, { label: string; sub: string; icon: typeof Rss }> = {
 		soulseek: { label: 'Soulseek', sub: 'slskd', icon: HardDriveDownload },
-		usenet: { label: 'Usenet', sub: 'SABnzbd', icon: Rss }
+		deezer: { label: 'Deezer', sub: 'Deemix', icon: AudioLines }
 	};
 
 	const pluginLabels = $derived(
@@ -34,9 +52,10 @@
 			])
 		)
 	);
+	const BUILT_IN = ['soulseek', 'usenet', 'deezer'];
+
 	const knownKeys = $derived([
-		'soulseek',
-		'usenet',
+		...BUILT_IN,
 		...(sourcesQuery.data?.sources ?? []).map((source) => source.key)
 	]);
 	// Saved order wins; newly installed plugin keys append, and keys from removed
@@ -45,6 +64,8 @@
 	const order = $derived([...savedOrder, ...knownKeys.filter((key) => !savedOrder.includes(key))]);
 
 	function metaFor(source: string) {
+		if (source === 'usenet')
+			return { label: 'Usenet', sub: usenetClient, icon: Rss, missing: false };
 		const base = META[source];
 		if (base) return { ...base, missing: false };
 		if (pluginLabels[source])
@@ -57,10 +78,7 @@
 	function persist(next: string[]) {
 		const roster = sourcesQuery.data?.sources;
 		const payload = roster
-			? next.filter(
-					(key) =>
-						key === 'soulseek' || key === 'usenet' || roster.some((source) => source.key === key)
-				)
+			? next.filter((key) => BUILT_IN.includes(key) || roster.some((source) => source.key === key))
 			: next;
 		reorder.mutate(payload, {
 			onError: (error: Error) =>

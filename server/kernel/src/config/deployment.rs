@@ -48,8 +48,8 @@ pub const DEPLOYMENT_VARS: &[DeploymentVar] = &[
     },
     DeploymentVar {
         env_name: "COVER_CACHE_MAX_SIZE_MB",
-        default: "500",
-        note: "Size bound on the cover image cache under <cache>/covers.",
+        default: "automatic",
+        note: "Fixed bound on the cover cache under <cache>/covers; unset, it follows the library.",
     },
     DeploymentVar {
         env_name: "LIBRARY_DB_PATH",
@@ -104,12 +104,22 @@ pub const DEPLOYMENT_VARS: &[DeploymentVar] = &[
     DeploymentVar {
         env_name: "LOG_LEVEL",
         default: "INFO",
-        note: "DEBUG, INFO, WARNING or ERROR.",
+        note: "TRACE, DEBUG, INFO, WARNING (or WARN), ERROR or CRITICAL (the same as ERROR).",
     },
     DeploymentVar {
         env_name: "RUST_LOG",
         default: "",
         note: "Full tracing filter; overrides LOG_LEVEL when set.",
+    },
+    DeploymentVar {
+        env_name: "LOG_FORMAT",
+        default: "text",
+        note: "text, or json for one JSON object per line.",
+    },
+    DeploymentVar {
+        env_name: "NO_COLOR",
+        default: "",
+        note: "Set to anything to keep colour codes out of the log. Without it, colour is used only on a terminal.",
     },
     DeploymentVar {
         env_name: "TZ",

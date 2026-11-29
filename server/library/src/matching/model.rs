@@ -28,8 +28,10 @@ pub struct LocalTrack {
     /// release carries (see [`super::score::heard_on_candidates`]); empty
     /// when not printed or when no candidate carries any of them.
     pub fingerprint_recordings: Vec<String>,
-    /// Fork: ISRCs linked to the file (upper case), from the provider a
-    /// song was asked for on.
+    /// The file's ISRCs: as its tags give them, and (fork) those linked
+    /// from the provider a song was asked for on, upper case. Only a file
+    /// whose ids are on none of the release it names is matched by one
+    /// (see [`super::score::match_release_by_isrc`]).
     pub isrcs: Vec<String>,
 }
 

@@ -30,6 +30,13 @@ const RETRY_GAPS_MS: [i64; 8] = [
     24 * 3_600_000,
 ];
 
+/// The reasons drop import's local-only rule holds an upload or an
+/// import-folder album for: nothing names one album to place it as, the
+/// library has it already, or its tags name an album the library has.
+pub fn local_only_reason(reason: Reason) -> bool {
+    matches!(reason, Reason::NoAlbumMatch | Reason::TagsDisagree)
+}
+
 /// The gap before the next retry, after `tries` retries in a row.
 pub fn retry_gap(tries: i64) -> i64 {
     let step = usize::try_from(tries).unwrap_or(0);
@@ -544,6 +551,12 @@ impl<'c> HeldRows<'c> {
                 ],
             )?;
         }
+        // Drop import's local-only rule made this hold, or a file joined an
+        // entry holding one: it is never looked at again by itself.
+        if self.holds_local_only(entry_id)? {
+            self.conn
+                .execute(sql::MARK_LOOKED.text(), params![entry_id])?;
+        }
         Ok((entry_id, held))
     }
 
@@ -723,6 +736,10 @@ impl<'c> HeldRows<'c> {
                 detail.filter(|detail| !detail.is_empty())
             ],
         )?;
+        if local_only_reason(reason) {
+            self.conn
+                .execute(sql::MARK_FILE_LOOKED.text(), params![file_id])?;
+        }
         Ok(())
     }
 
@@ -858,26 +875,46 @@ impl<'c> HeldRows<'c> {
             .optional()
     }
 
-    /// Whether a download task still has a file held in an open entry: its
-    /// automatic retry waits while it does.
-    pub fn task_holds(&self, task_id: &str) -> rusqlite::Result<bool> {
+    /// Whether a download task has a file of its own held in an open entry.
+    /// For questions about that task's own files: whether its verdict or its
+    /// failure can be closed.
+    pub fn holds_own_file(&self, task_id: &str) -> rusqlite::Result<bool> {
         self.conn
             .query_row(sql::TASK_HOLDS.text(), params![task_id], |row| row.get(0))
     }
 
-    /// The tasks among `task_ids` that still have a file held in an open
-    /// entry.
-    pub fn tasks_holding(&self, task_ids: &[String]) -> rusqlite::Result<HashSet<String>> {
+    /// Whether a download task waits on a file held in an open entry: its
+    /// own, or, once it settled failed or partial, another task's for the
+    /// same ask. Its automatic retry and Wanted wait while it does, and it
+    /// reads as held for review.
+    pub fn ask_holds(&self, task_id: &str) -> rusqlite::Result<bool> {
+        self.conn
+            .query_row(sql::ASK_HOLDS.text(), params![task_id], |row| row.get(0))
+    }
+
+    /// The tasks among `task_ids` that [`Self::ask_holds`] holds, for a
+    /// list of tasks.
+    pub fn asks_holding(&self, task_ids: &[String]) -> rusqlite::Result<HashSet<String>> {
         if task_ids.is_empty() {
             return Ok(HashSet::new());
         }
         let mut statement = self
             .conn
-            .prepare_cached(&sql::tasks_holding(ListLen::new(task_ids.len())))?;
+            .prepare_cached(&sql::asks_holding(ListLen::new(task_ids.len())))?;
         let rows = statement
             .query_map(rusqlite::params_from_iter(task_ids), |row| row.get(0))?
             .collect::<Result<_, _>>()?;
         Ok(rows)
+    }
+
+    /// The owner (`None` for no user) and lowercased release group of
+    /// every open entry that names a group. The background sweeps leave
+    /// these albums alone until a person decides on their files.
+    pub fn open_albums(&self) -> rusqlite::Result<Vec<(Option<String>, String)>> {
+        let mut statement = self.conn.prepare_cached(sql::OPEN_ALBUMS.text())?;
+        let rows = statement.query_map([], sql::OpenAlbumRow::read)?;
+        rows.map(|row| row.map(|row| (row.user_id, row.release_group_mbid)))
+            .collect()
     }
 
     /// Open entries of one owner, or of everyone; with `admin`, those of
@@ -1093,10 +1130,33 @@ impl<'c> HeldRows<'c> {
         Ok(rows)
     }
 
+    /// Whether entry `entry_id` waits for its one look by drop import's
+    /// local-only rule: an upload or import-folder album held as no album
+    /// match before that rule existed, never retried or looked at since.
+    pub fn look_due(&self, entry_id: i64) -> rusqlite::Result<bool> {
+        Ok(self
+            .conn
+            .query_row(sql::ENTRY_LOOK_DUE.text(), params![entry_id], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    /// Whether entry `entry_id` holds a file for a reason drop import's
+    /// local-only rule holds files for.
+    fn holds_local_only(&self, entry_id: i64) -> rusqlite::Result<bool> {
+        self.conn.query_row(
+            sql::ENTRY_HOLDS_LOCAL_ONLY.text(),
+            params![entry_id],
+            |row| row.get(0),
+        )
+    }
+
     /// After an automatic retry: an entry that still has a file it
     /// retries by itself counts one more try and waits for the next gap;
-    /// one with none left starts again from the first try. Answers when
-    /// the next try is.
+    /// one with none left starts again from the first try, unless it had
+    /// its look, which it keeps. Answers when the next try is.
     pub fn schedule_retry(&self, entry_id: i64, now: i64) -> rusqlite::Result<Option<i64>> {
         let state: Option<(bool, i64)> = self
             .conn
@@ -1107,6 +1167,9 @@ impl<'c> HeldRows<'c> {
         let (tries, at) = match state {
             None => return Ok(None),
             Some((true, tries)) => (tries + 1, Some(now + retry_gap(tries))),
+            // An entry still holding a file the local-only rule could have
+            // looked at has had its look.
+            Some((false, _)) if self.holds_local_only(entry_id)? => (1, None),
             Some((false, _)) => (0, None),
         };
         self.conn

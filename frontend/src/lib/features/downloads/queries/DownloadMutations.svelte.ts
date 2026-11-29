@@ -1,5 +1,6 @@
 import { v3 } from '$lib/api/v3/endpoint';
 import { api } from '$lib/api/client';
+import { isAlreadyInLibrary } from '$lib/api/errors';
 import type { components } from '$lib/api/v3/openapi';
 import type { IntakeResponse, TrackIntakeResponse } from '$lib/features/requests/queries/types';
 import { authStore } from '$lib/stores/authStore.svelte';
@@ -25,8 +26,13 @@ import {
 	searchResultsChanged
 } from '$lib/queries/effects';
 
+/** Where a request was made, kept on the asker's own row. */
+export type MadeFrom = components['schemas']['MadeFrom'];
+
 interface AlbumRequestInput {
 	release_group_mbid: string;
+	/** The surface the request is made on. */
+	made_from: MadeFrom;
 	artist_name?: string | null;
 	album_title?: string | null;
 	year?: number | null;
@@ -81,6 +87,7 @@ export function createRequestAlbumMutation() {
 					year: input.year ?? null,
 					artist_mbid: input.artist_mbid ?? null,
 					release_mbid: input.release_mbid ?? null,
+					made_from: input.made_from,
 					...(input.monitor_artist || input.auto_download_artist
 						? {
 								monitor_artist: input.monitor_artist === true,
@@ -214,7 +221,11 @@ export function createRequestTrackMutation() {
 			});
 		},
 		onError: (err: unknown) =>
-			toastStore.show({ message: errorMessage(err, 'Track request failed'), type: 'error' })
+			toastStore.show(
+				isAlreadyInLibrary(err)
+					? { message: err.message, type: 'info' }
+					: { message: errorMessage(err, 'Track request failed'), type: 'error' }
+			)
 	}));
 }
 

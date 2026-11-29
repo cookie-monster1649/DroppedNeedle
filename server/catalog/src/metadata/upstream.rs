@@ -11,7 +11,9 @@
 use std::sync::Arc;
 
 use droppedneedle_auth::users::UsersDeps;
-use droppedneedle_kernel::runtime_config::secret_sections::AdvancedSettings;
+use droppedneedle_kernel::runtime_config::secret_sections::{
+    AdvancedSettings, SpotifySettings, YouTubeConnection,
+};
 use droppedneedle_kernel::runtime_config::sections::{
     ListenBrainzSettings, ListenSource, MusicBrainzSettings, UserPreferences, listenbrainz_reads_on,
 };
@@ -24,7 +26,9 @@ use droppedneedle_providers::lastfm::{LastFmClient, LastFmCredentials};
 use droppedneedle_providers::listenbrainz::ListenBrainzClient;
 use droppedneedle_providers::musicbrainz::{MbSource, MusicBrainzView};
 use droppedneedle_providers::preview::PreviewClient;
+use droppedneedle_providers::spotify::SpotifyClient;
 use droppedneedle_providers::wikidata::WikidataClient;
+use droppedneedle_providers::youtube::YouTubeApi;
 use droppedneedle_providers::{ProviderCacheStore, ProviderError, Providers, RequestPriority};
 
 use crate::discover::listening::shared::Lender;
@@ -52,6 +56,16 @@ pub trait CatalogSettings: Send + Sync {
     /// `None` while the preferences do not read.
     fn edition_preferences(&self) -> Option<droppedneedle_library::edition_prefs::Preferences> {
         Some(droppedneedle_library::edition_prefs::Preferences::default())
+    }
+    /// The Spotify app song links are read with: `None` while Spotify is
+    /// switched off, has no client id or secret, or does not read.
+    fn spotify_app(&self) -> Option<SpotifySettings> {
+        None
+    }
+    /// Whether YouTube is switched on, so song links may read a video's
+    /// title; off while its settings do not read.
+    fn youtube_on(&self) -> bool {
+        false
     }
 }
 
@@ -86,6 +100,8 @@ pub struct LiveCatalogSettings {
     advanced: Live<AdvancedSettings>,
     listenbrainz: Live<ListenBrainzSettings>,
     editions: LivePreferences,
+    spotify: Live<SpotifySettings>,
+    youtube: Live<YouTubeConnection>,
 }
 
 impl LiveCatalogSettings {
@@ -97,6 +113,8 @@ impl LiveCatalogSettings {
             advanced: config.live(),
             listenbrainz: config.live(),
             editions: LivePreferences::new(config),
+            spotify: config.live(),
+            youtube: config.live(),
         }
     }
 }
@@ -134,6 +152,19 @@ impl CatalogSettings for LiveCatalogSettings {
 
     fn edition_preferences(&self) -> Option<droppedneedle_library::edition_prefs::Preferences> {
         self.editions.current()
+    }
+
+    fn spotify_app(&self) -> Option<SpotifySettings> {
+        self.spotify
+            .read()
+            .map(|settings| (**settings).clone())
+            .filter(|app| {
+                app.enabled && !app.client_id.is_empty() && !app.client_secret.expose().is_empty()
+            })
+    }
+
+    fn youtube_on(&self) -> bool {
+        self.youtube.read().is_some_and(|youtube| youtube.enabled)
     }
 }
 
@@ -384,6 +415,16 @@ impl Upstream {
     /// The iTunes Search client behind purchase links.
     pub fn itunes(&self) -> &ITunesClient {
         &self.providers.itunes
+    }
+
+    /// The Spotify client behind song links.
+    pub fn spotify(&self) -> &SpotifyClient {
+        &self.providers.spotify
+    }
+
+    /// The YouTube client behind song links' video titles.
+    pub fn youtube(&self) -> &YouTubeApi {
+        &self.providers.youtube
     }
 
     /// The users store (roles, Last.fm links).

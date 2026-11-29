@@ -21,6 +21,7 @@ use tokio::sync::Mutex;
 
 use super::policy::UsenetPolicy;
 use crate::client_error::{ClientError, Service, retry_after};
+use crate::http::{check_and_read, join_url, retrying};
 use crate::landing::DownloadsFolder;
 use crate::landing::confine::{Place, place};
 use droppedneedle_kernel::http_client::{BodyError, read_capped, transport_error};
@@ -91,7 +92,17 @@ pub enum SabnzbdError {
     /// Enqueue without an NZB URL is meaningless for Usenet.
     #[error("enqueue requires an nzb_url for the usenet source")]
     MissingNzbUrl,
+    /// SABnzbd refused the host name in the address it was called on: the
+    /// name is missing from its host whitelist. Not a key problem.
+    #[error(
+        "SABnzbd refused the name in this address. Add it to SABnzbd's host whitelist (Config > Special)."
+    )]
+    HostNotWhitelisted,
 }
+
+/// What SABnzbd's 403 body says when the name in the address is not on its
+/// host whitelist (5.0.4: "Access denied - Hostname verification failed").
+pub const HOSTNAME_REFUSED: &str = "Hostname verification failed";
 
 impl SabnzbdError {
     /// Whether this failure means bad credentials.
@@ -427,7 +438,8 @@ fn looks_like_key(segment: &[u8]) -> bool {
 /// queue/history/delete) and is never logged. Debug is hand-written: the
 /// key never appears in debug output.
 pub struct SabnzbdClient {
-    /// The shared client, for SABnzbd's API.
+    /// The factory's client that follows a redirect only on the same host,
+    /// for SABnzbd's API: the key rides in the query.
     http: Client,
     /// The factory's client that follows no redirect, for an NZB fetched
     /// straight from its link: [`Self::fetch_nzb`] checks each hop.
@@ -450,8 +462,9 @@ impl std::fmt::Debug for SabnzbdClient {
 }
 
 impl SabnzbdClient {
-    /// Build over the injected clients: `http` for the API and `nzb_http`,
-    /// which follows no redirect, for NZB links. `base_url` is the SABnzbd
+    /// Build over the injected clients: `http`, which follows a redirect
+    /// only on the same host, for the API and `nzb_http`, which follows no
+    /// redirect, for NZB links. `base_url` is the SABnzbd
     /// origin (`/api` is appended per call).
     pub fn new(
         http: Client,
@@ -546,11 +559,11 @@ impl SabnzbdClient {
         let (body, content_type) = multipart_nzb(job_name, nzb_bytes)
             .await
             .map_err(|err| ClientError::transport(Service::Sabnzbd, transport_error(err)))?;
-        let url = self.api_url();
+        let url = self.api_url()?;
         let query = self.suffixed(&params);
         let response = self
             .http
-            .post(&url)
+            .post(url)
             .query(&query)
             .header(CONTENT_TYPE, content_type)
             .body(body)
@@ -590,11 +603,11 @@ impl SabnzbdClient {
             pp_text = value.to_string();
             params.push(("pp", &pp_text));
         }
-        let url = self.api_url();
+        let url = self.api_url()?;
         let query = self.suffixed(&params);
         let response = self
             .http
-            .get(&url)
+            .get(url)
             .query(&query)
             .timeout(timeout)
             .send()
@@ -670,8 +683,11 @@ impl SabnzbdClient {
         .await
     }
 
-    fn api_url(&self) -> String {
-        format!("{}/api", self.base_url)
+    fn api_url(&self) -> Result<reqwest::Url, SabnzbdError> {
+        join_url(&self.base_url, &["api"]).ok_or_else(|| {
+            ClientError::transport(Service::Sabnzbd, "the SABnzbd URL is not a usable address")
+                .into()
+        })
     }
 
     /// Params with `output=json` + `apikey` forced to the end (Lidarr
@@ -690,14 +706,14 @@ impl SabnzbdClient {
     where
         T: serde::de::DeserializeOwned,
     {
-        let url = self.api_url();
+        let url = self.api_url()?;
         let query = self.suffixed(params);
         let query_refs: Vec<(&str, &str)> = query
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
         let response = self
-            .get_with_retry(&self.http, &url, &query_refs, timeout)
+            .get_with_retry(&self.http, url.as_str(), &query_refs, timeout)
             .await
             .map_err(|err| ClientError::transport(Service::Sabnzbd, transport_error(err)))?;
         let data = self.parse_json(response).await?;
@@ -724,10 +740,12 @@ impl SabnzbdClient {
         response: reqwest::Response,
     ) -> Result<serde_json::Value, SabnzbdError> {
         let status = response.status().as_u16();
-        // A 3xx here is a redirect the client did not follow, not an answer.
-        if status >= 300 {
+        if status == 403 {
             let wait = retry_after(response.headers());
             let snippet = response_snippet(response).await;
+            if snippet.contains(HOSTNAME_REFUSED) {
+                return Err(SabnzbdError::HostNotWhitelisted);
+            }
             return Err(ClientError::for_status(
                 Service::Sabnzbd,
                 status,
@@ -736,48 +754,21 @@ impl SabnzbdClient {
             )
             .into());
         }
-        let bytes = read_capped(response, MAX_SABNZBD_BODY_BYTES)
-            .await
-            .map_err(|error| match error {
-                BodyError::TooLarge => non_json("the answer is too large to read".to_owned()),
-                BodyError::Transport(detail) => {
-                    ClientError::transport(Service::Sabnzbd, detail).into()
-                }
-            })?;
+        let bytes = check_and_read(
+            response,
+            Service::Sabnzbd,
+            MAX_SABNZBD_BODY_BYTES,
+            || "the answer is too large to read".to_owned(),
+            None,
+            true,
+        )
+        .await?;
         parse_body(&String::from_utf8_lossy(&bytes))
     }
 
     async fn parse_add(&self, response: reqwest::Response) -> Result<AddResponse, SabnzbdError> {
         let data = self.parse_json(response).await?;
         serde_json::from_value(data).map_err(|err| non_json(decode_failure(&err)))
-    }
-}
-
-/// Send an idempotent request again on a transport error or a 5xx, with
-/// exponential backoff. 4xx and logical errors return for the caller. Never
-/// used for an add: sending one again could add the job twice.
-pub(super) async fn retrying<F, Fut>(
-    send: F,
-    max_attempts: u32,
-    backoff: Duration,
-) -> Result<reqwest::Response, reqwest::Error>
-where
-    F: Fn() -> Fut,
-    Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
-{
-    let max_attempts = max_attempts.max(1);
-    let mut attempt = 0;
-    loop {
-        match send().await {
-            Ok(response) if response.status().as_u16() < 500 => return Ok(response),
-            Ok(response) if attempt + 1 >= max_attempts => return Ok(response),
-            Ok(_) => {}
-            Err(err) if attempt + 1 >= max_attempts => return Err(err),
-            Err(_) => {}
-        }
-        attempt += 1;
-        let wait = backoff.saturating_mul(2u32.saturating_pow(attempt - 1));
-        tokio::time::sleep(wait).await;
     }
 }
 
@@ -1230,6 +1221,16 @@ impl SabnzbdQueue {
                 } else {
                     format!("SABnzbd {version}")
                 },
+            },
+            Err(SabnzbdError::Client(error @ ClientError::Redirected { .. })) => Health {
+                status: "error".to_owned(),
+                version: None,
+                message: error.to_string(),
+            },
+            Err(error @ SabnzbdError::HostNotWhitelisted) => Health {
+                status: "error".to_owned(),
+                version: None,
+                message: error.to_string(),
             },
             Err(err) => {
                 // Health surfaces a plain summary; the technical detail

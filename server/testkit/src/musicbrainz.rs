@@ -20,13 +20,15 @@
 //!   each request.
 //! - `tests/fixtures/musicbrainz/spotify_*` are written by hand in the
 //!   shapes of the recorded release search and lookup, for the albums of
-//!   the Spotify mock's playlist.
+//!   the Spotify mock's playlist, and of a recorded recording search by
+//!   ISRC, for the resolver's ISRC proof.
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 
 use axum::{
-    extract::Query,
+    extract::{Query, State},
     http::{StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
@@ -202,7 +204,250 @@ const RECORDINGS: &[Recording] = &[
         param: Some(("query", Some("isrc:USRC17607839"))),
         body: include_str!("../../tests/fixtures/musicbrainz/spotify_isrc_midnight.json"),
     },
+    // musicbrainz/spotify_isrc_*.json (hand-written in the shape of a
+    // recording search by `isrc:`, recorded from musicbrainz.org on
+    // 2026-11-19): a soundtrack and a single beside it, and a same-named
+    // album and single, each carrying the searched recording.
+    Recording {
+        path: "/recording",
+        inc: &[],
+        param: Some(("query", Some("isrc:QZAAA2600001"))),
+        body: include_str!("../../tests/fixtures/musicbrainz/spotify_isrc_soundtrack.json"),
+    },
+    Recording {
+        path: "/recording",
+        inc: &[],
+        param: Some(("query", Some("isrc:QZAAA2600002"))),
+        body: include_str!("../../tests/fixtures/musicbrainz/spotify_isrc_single.json"),
+    },
+    // musicbrainz/sync_isrc_bohemian_rhapsody.json (recorded from
+    // musicbrainz.org on 2026-11-24, cut to six releases): a song on
+    // various-artists compilations and on its artist's own album.
+    Recording {
+        path: "/recording",
+        inc: &[],
+        param: Some(("query", Some("isrc:GBUM71029604"))),
+        body: include_str!("../../tests/fixtures/musicbrainz/sync_isrc_bohemian_rhapsody.json"),
+    },
+    // musicbrainz/file_album_*.json (hand-written in the shape of the
+    // recorded recording search): the songs of a playlist file's albums,
+    // searched by title, artist and album. Willow Fen's albums: one found,
+    // a same-named EP, a one-track single, a soundtrack, two compilations
+    // of one title, an album whose deluxe edition holds a bonus track, a
+    // search that counts more than it shows, and a bootleg.
+    Recording {
+        path: "/recording",
+        inc: &[],
+        param: Some((
+            "query",
+            Some(
+                r#"recording:"Paper Lanterns" AND artist:"Willow Fen" AND release:"Harbour Lights""#,
+            ),
+        )),
+        body: include_str!("../../tests/fixtures/musicbrainz/file_album_found.json"),
+    },
+    Recording {
+        path: "/recording",
+        inc: &[],
+        param: Some((
+            "query",
+            Some(r#"recording:"Salt Road" AND artist:"Willow Fen" AND release:"Harbour Lights""#),
+        )),
+        body: include_str!("../../tests/fixtures/musicbrainz/file_album_found_second.json"),
+    },
+    Recording {
+        path: "/recording",
+        inc: &[],
+        param: Some((
+            "query",
+            Some(r#"recording:"Tin Roof" AND artist:"Willow Fen" AND release:"Copper Sky""#),
+        )),
+        body: include_str!("../../tests/fixtures/musicbrainz/file_album_ep_tie.json"),
+    },
+    Recording {
+        path: "/recording",
+        inc: &[],
+        param: Some((
+            "query",
+            Some(r#"recording:"Lone Star" AND artist:"Willow Fen" AND release:"Lone Star""#),
+        )),
+        body: include_str!("../../tests/fixtures/musicbrainz/file_album_single_only.json"),
+    },
+    Recording {
+        path: "/recording",
+        inc: &[],
+        param: Some((
+            "query",
+            Some(r#"recording:"Paper Lanterns" AND artist:"Fen" AND release:"Harbour Lights""#),
+        )),
+        body: include_str!("../../tests/fixtures/musicbrainz/file_album_substring.json"),
+    },
+    Recording {
+        path: "/recording",
+        inc: &[],
+        param: Some((
+            "query",
+            Some(r#"recording:"Night Drive" AND artist:"Willow Fen" AND release:"Midnight Run""#),
+        )),
+        body: include_str!("../../tests/fixtures/musicbrainz/file_album_soundtrack.json"),
+    },
+    Recording {
+        path: "/recording",
+        inc: &[],
+        param: Some((
+            "query",
+            Some(r#"recording:"Bright Days" AND artist:"Willow Fen" AND release:"Greatest Hits""#),
+        )),
+        body: include_str!("../../tests/fixtures/musicbrainz/file_album_greatest_hits.json"),
+    },
+    Recording {
+        path: "/recording",
+        inc: &[],
+        param: Some((
+            "query",
+            Some(r#"recording:"Copper Wire" AND artist:"Willow Fen" AND release:"Deep Water""#),
+        )),
+        body: include_str!("../../tests/fixtures/musicbrainz/file_album_two_songs_first.json"),
+    },
+    Recording {
+        path: "/recording",
+        inc: &[],
+        param: Some((
+            "query",
+            Some(r#"recording:"Iron Gate" AND artist:"Willow Fen" AND release:"Deep Water""#),
+        )),
+        body: include_str!("../../tests/fixtures/musicbrainz/file_album_two_songs_second.json"),
+    },
+    Recording {
+        path: "/recording",
+        inc: &[],
+        param: Some((
+            "query",
+            Some(r#"recording:"Common Song" AND artist:"Willow Fen" AND release:"Everyday""#),
+        )),
+        body: include_str!("../../tests/fixtures/musicbrainz/file_album_over_limit.json"),
+    },
+    Recording {
+        path: "/recording",
+        inc: &[],
+        param: Some((
+            "query",
+            Some(
+                r#"recording:"Ghost Light" AND artist:"Willow Fen" AND release:"Live at the Mill""#,
+            ),
+        )),
+        body: include_str!("../../tests/fixtures/musicbrainz/file_album_bootleg.json"),
+    },
+    // musicbrainz/file_album_none.json: ISRCs MusicBrainz does not know, and
+    // a listing search under an album title it has none of.
+    Recording {
+        path: "/recording",
+        inc: &[],
+        param: Some(("query", Some("isrc:QZBBB2600001"))),
+        body: include_str!("../../tests/fixtures/musicbrainz/file_album_none.json"),
+    },
+    Recording {
+        path: "/recording",
+        inc: &[],
+        param: Some(("query", Some("isrc:QZBBB2600002"))),
+        body: include_str!("../../tests/fixtures/musicbrainz/file_album_none.json"),
+    },
+    Recording {
+        path: "/recording",
+        inc: &[],
+        param: Some((
+            "query",
+            Some(
+                r#"recording:"Signal Fire" AND artist:"Aurora Current" AND release:"Another Night""#,
+            ),
+        )),
+        body: include_str!("../../tests/fixtures/musicbrainz/file_album_none.json"),
+    },
+    // musicbrainz/spotify_listing_*.json (hand-written in the shapes of
+    // the recorded release search and lookup): albums whose ISRCs
+    // MusicBrainz doesn't know. Quiet Harbor's album lists no ISRCs, beside
+    // a same-named single; Ember Line's release lists other ISRCs.
+    Recording {
+        path: "/release",
+        inc: &[],
+        param: Some((
+            "query",
+            Some(r#"release:"Quiet Harbor" AND artist:"Aurora Current""#),
+        )),
+        body: include_str!("../../tests/fixtures/musicbrainz/spotify_listing_search_harbor.json"),
+    },
+    Recording {
+        path: "/release/5907a1b0-0000-4000-8000-000000000f15",
+        inc: &["isrcs", "recordings", "release-groups"],
+        param: None,
+        body: include_str!("../../tests/fixtures/musicbrainz/spotify_listing_release_harbor.json"),
+    },
+    Recording {
+        path: "/release/5907a1b0-0000-4000-8000-000000000f16",
+        inc: &["isrcs", "recordings", "release-groups"],
+        param: None,
+        body: include_str!(
+            "../../tests/fixtures/musicbrainz/spotify_listing_release_harbor_single.json"
+        ),
+    },
+    Recording {
+        path: "/release",
+        inc: &[],
+        param: Some((
+            "query",
+            Some(r#"release:"Ember Line" AND artist:"Aurora Current""#),
+        )),
+        body: include_str!("../../tests/fixtures/musicbrainz/spotify_listing_search_ember.json"),
+    },
+    Recording {
+        path: "/release/5907a1b0-0000-4000-8000-000000000f17",
+        inc: &["isrcs", "recordings", "release-groups"],
+        param: None,
+        body: include_str!("../../tests/fixtures/musicbrainz/spotify_listing_release_ember.json"),
+    },
 ];
+
+/// The first ISRC the synced songs of the Spotify journeys use:
+/// `QZSYN26` and a five-digit song number.
+pub const SYNC_ISRC_PREFIX: &str = "QZSYN26";
+
+/// The release group the MusicBrainz mock puts synced song `n` on: an
+/// album of its own, titled `Album n` as the Spotify mock's song is.
+#[must_use]
+pub fn sync_group(n: u32) -> String {
+    format!("5907a1b0-0000-4000-8000-0000000d{n:04}")
+}
+
+/// The recording the mock gives synced song `n`.
+#[must_use]
+pub fn sync_recording(n: u32) -> String {
+    format!("5907a1b0-0000-4000-8000-0000000e{n:04}")
+}
+
+/// A recording search by the ISRC of synced song `n`, written by hand in
+/// the shape of the recorded one (`search_recording_isrc_bohemian_rhapsody.json`):
+/// one recording, by Aurora Current, on one official release of its own
+/// album. Songs numbered 900 and up are ones MusicBrainz does not know.
+fn sync_isrc_answer(query: &str) -> Option<String> {
+    let n: u32 = query
+        .strip_prefix("isrc:")?
+        .strip_prefix(SYNC_ISRC_PREFIX)?
+        .parse()
+        .ok()?;
+    if n >= 900 {
+        return Some(
+            r#"{"created":"2026-11-24T00:00:00.000Z","count":0,"offset":0,"recordings":[]}"#
+                .to_owned(),
+        );
+    }
+    let artist = r#"{"name":"Aurora Current","artist":{"id":"5907a1b0-0000-4000-8000-000000000c01","name":"Aurora Current","sort-name":"Aurora Current"}}"#;
+    Some(format!(
+        r#"{{"created":"2026-11-24T00:00:00.000Z","count":1,"offset":0,"recordings":[{{"id":"{recording}","score":100,"title":"Song {n}","length":200000,"video":null,"artist-credit":[{artist}],"isrcs":["{prefix}{n:05}"],"releases":[{{"id":"5907a1b0-0000-4000-8000-0000000f{n:04}","title":"Album {n}","status":"Official","date":"2024-01-01","artist-credit":[{artist}],"release-group":{{"id":"{group}","title":"Album {n}","primary-type":"Album"}},"track-count":10}}]}}]}}"#,
+        recording = sync_recording(n),
+        group = sync_group(n),
+        prefix = SYNC_ISRC_PREFIX,
+    ))
+}
 
 /// The recording for a request, if one was made for it.
 fn find(path: &str, query: &HashMap<String, String>) -> Option<&'static str> {
@@ -231,8 +476,28 @@ fn find(path: &str, query: &HashMap<String, String>) -> Option<&'static str> {
         .map(|recording| recording.body)
 }
 
-async fn answer(uri: Uri, Query(query): Query<HashMap<String, String>>) -> Response {
+/// The requests the mock answered, in order, as path and query.
+type Calls = Arc<Mutex<Vec<String>>>;
+
+async fn answer(
+    State(calls): State<Calls>,
+    uri: Uri,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Ok(mut calls) = calls.lock() {
+        calls.push(uri.to_string());
+    }
     let path = uri.path().strip_prefix("/ws/2").unwrap_or_default();
+    if path == "/recording"
+        && let Some(body) = query.get("query").and_then(|query| sync_isrc_answer(query))
+    {
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+            body,
+        )
+            .into_response();
+    }
     let (status, body) = match find(path, &query) {
         Some(body) => (StatusCode::OK, body),
         None => {
@@ -248,14 +513,15 @@ async fn answer(uri: Uri, Query(query): Query<HashMap<String, String>>) -> Respo
         .into_response()
 }
 
-fn router() -> axum::Router {
-    axum::Router::new().fallback(answer)
+fn router(calls: Calls) -> axum::Router {
+    axum::Router::new().fallback(answer).with_state(calls)
 }
 
 /// A running mock MusicBrainz. Point a client at [`Self::base_url`].
 /// Dropping it stops the server.
 pub struct MockMusicBrainz {
     addr: SocketAddr,
+    calls: Calls,
     _guard: ServerGuard,
 }
 
@@ -273,15 +539,28 @@ impl MockMusicBrainz {
         let addr = listener
             .local_addr()
             .map_err(|error| format!("mock musicbrainz has an address: {error}"))?;
+        let calls = Calls::default();
+        let app = router(calls.clone());
         let guard = ServerGuard::new(tokio::spawn(async move {
-            if let Err(error) = axum::serve(listener, router()).await {
+            if let Err(error) = axum::serve(listener, app).await {
                 eprintln!("mock musicbrainz stopped: {error}");
             }
         }));
         Ok(Self {
             addr,
+            calls,
             _guard: guard,
         })
+    }
+
+    /// Every request the mock answered so far, in order, as path and
+    /// query: what a test counts MusicBrainz calls by.
+    #[must_use]
+    pub fn calls(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .map(|calls| calls.clone())
+            .unwrap_or_default()
     }
 
     /// The `/ws/2` base a client is configured with.

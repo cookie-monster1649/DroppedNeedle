@@ -7,7 +7,8 @@
 //!   math, recovery classification, quarantine, and the worker that
 //!   drives every download through them.
 //! - [`slskd`] and [`usenet`] own the source clients and indexers, which
-//!   all fail with one [`client_error::ClientError`].
+//!   all fail with one [`client_error::ClientError`]; [`deemix`] owns the
+//!   Deemix client and its session.
 //! - [`flows`] runs the wanted watcher, follow poll, upgrade sweep and
 //!   request-status sweep.
 //! - [`follows`] owns the follows, their auto-download approvals and the
@@ -40,13 +41,16 @@ pub mod bulk_requests;
 pub mod client_error;
 pub mod clients;
 pub mod db;
+pub mod deemix;
 pub mod dispatch;
 pub mod downloads;
 pub mod drop_import;
 pub mod edition;
 pub mod flows;
+pub mod folder_overlap;
 pub mod follows;
 pub mod held;
+pub(crate) mod http;
 pub mod import_folder;
 pub mod imports;
 pub mod intake;
@@ -54,6 +58,7 @@ pub mod landing;
 pub mod library_ready;
 pub mod library_removal;
 pub mod playlist_import;
+pub mod playlist_requests;
 pub mod plugin_events;
 pub mod plugin_source;
 pub mod probes;
@@ -63,6 +68,7 @@ pub mod requests;
 pub mod search;
 pub mod search_jobs;
 pub mod settings;
+pub mod setup_folders;
 pub mod slskd;
 pub mod sources;
 // Fork: stand-in albums linked to their MusicBrainz group.

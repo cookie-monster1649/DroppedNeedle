@@ -151,7 +151,8 @@
 			coverUrl: crateCoverUrl(t),
 			sourceType: 'local',
 			format: (t.format ?? '').toLowerCase(),
-			duration: t.duration_seconds ?? undefined
+			duration: t.duration_seconds ?? undefined,
+			playedFrom: { kind: 'library' }
 		};
 	}
 
@@ -201,7 +202,10 @@
 			(a, b) => a.disc_number - b.disc_number || a.track_number - b.track_number
 		);
 		const cover = albumCoverUrl(album);
-		return tracks.map((t) => matchTrackToQueueItem(t, cover));
+		return tracks.map((t) => ({
+			...matchTrackToQueueItem(t, cover),
+			playedFrom: { kind: 'album', id: album.id }
+		}));
 	}
 
 	async function queueAlbum(album: SpinAlbum) {
@@ -498,8 +502,10 @@
 						{#if authStore.isAdmin}
 							Add a music folder in <a
 								href={withBasePath('/settings?tab=library')}
-								class="link link-accent">Settings &rarr; Library</a
-							>, then run a scan.
+								class="link link-accent"
+							>
+								Settings &rarr; Library
+							</a>, then run a scan.
 						{:else}
 							Ask an admin to add a music folder.
 						{/if}

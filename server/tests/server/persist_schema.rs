@@ -12,7 +12,7 @@ use regex::Regex;
 use rusqlite::Connection;
 
 use crate::common::ScratchDir;
-use crate::common::sources::workspace_sources;
+use crate::common::sources::{is_sql_file, split_literals, workspace_sources};
 
 /// A fresh database from the baseline, in memory.
 fn migrated() -> Connection {
@@ -72,15 +72,15 @@ fn schema_rows(connection: &Connection) -> Vec<(String, String, String, Option<S
 fn fresh_migrate_marks_version_and_seeds() {
     let connection = migrated();
     assert_eq!(scalar(&connection, "PRAGMA user_version"), latest_version());
-    // 180 upstream tables, plus the extension ledger and the catalogue
+    // Upstream's tables, plus the extension ledger and the catalogue
     // extension's tables (fork).
-    assert_eq!(table_names(&connection).len(), 204);
+    assert_eq!(table_names(&connection).len(), 235);
     assert_eq!(
         scalar(
             &connection,
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'"
         ),
-        73
+        78
     );
 
     let catalog: (i64, i64) = connection
@@ -147,12 +147,14 @@ fn legacy_and_swap_tables_are_absent() {
         "youtube_links_old",
         "youtube_track_links_old",
         "ignored_releases_legacy",
+        "catalog_ignored_releases",
         "cache_meta",
         "library_artists",
         "library_albums",
         "library_files",
         "manual_review_queue",
         "library_album_meta",
+        "durable_loops",
     ] {
         assert!(!tables.contains(&name.to_owned()), "{name} must be absent");
     }
@@ -382,7 +384,175 @@ const SHIPPED: &[(&str, &str)] = &[
         "0152_playlist_unlinked_entries.sql",
         "637f4833cb49e7c5678f31df2c463a0ed6ff4f8c6064df1d8327dd661d3c3ee5",
     ),
+    (
+        "0153_local_track_isrcs.sql",
+        "cd4ddee023119ba0a705bee354c3d7234d978b8584de72949398354a2c863e8b",
+    ),
+    (
+        "0154_library_scan_confirmed_scopes.sql",
+        "41aee22cc7a19f69fefee51e79499455b480475502e0dff08c9ce5d41eb8e150",
+    ),
+    (
+        "0155_library_loudness_measurements.sql",
+        "6d53788e67ce93e42735f99e4cd5451a236b2005f8b261c75cf05f76ce304da6",
+    ),
+    (
+        "0156_download_attempts_deezer.sql",
+        "63ce857b68c35e1e4094de1cc92eac0d296b2dc34449dc3aed23b1a12c665abf",
+    ),
+    (
+        "0157_media_playback_events.sql",
+        "53b57f329b5c0eac69a90d7b9b3402da446bf3001ba517ef341b0ab5f22b9d95",
+    ),
+    (
+        "0158_play_history_user_cascade.sql",
+        "228a517b9f45ca71403476e314f5759f0731933576d9345c85cf918b31d3d58d",
+    ),
+    (
+        "0159_discover_feedback.sql",
+        "171fb0511674ef464e9e6d883bb199dd2c031c90814a2e8fad82b5d9cf1f9b05",
+    ),
+    (
+        "0160_discover_picks.sql",
+        "d938a966ff6114bfb93eb6928843b05196ca5937b0aa69adf3e752712547be78",
+    ),
+    (
+        "0161_listening_history.sql",
+        "8320c7052fc7186cdcab1cf30426d3aeaf694678a9f1a84b1ad0f1edca921a5b",
+    ),
+    (
+        "0162_kept_facts.sql",
+        "9266c0f45ccb7b2d2ca23d70029b3f48b5f2eab8530bac60ecc9ebdc030ae7a5",
+    ),
+    (
+        "0163_taste_groups.sql",
+        "f0b4bf32802c8e684b081146b4de3ece1a255fb18b267c942584a0133ba704d8",
+    ),
+    (
+        "0164_discover_pool.sql",
+        "001749c613ff6b85165b3889ad81875e607f1ff26c78b10aec992a80d45d20d8",
+    ),
+    (
+        "0165_discover_tunings.sql",
+        "7152b80406102ccecfca548fda7a0a69c2bd3fb0f5c12c546462dd40e3661af2",
+    ),
+    (
+        "0166_playlist_entry_isrcs.sql",
+        "f922b00f2c3648386c251061d5d6a97c062da5c99897a366f6052ea30bf44247",
+    ),
+    (
+        "0167_request_batch_sources.sql",
+        "077e5773856ebe6c8e02fa7997a9d6a09f3192076a6cdf3a96b4eb71623f9c0a",
+    ),
+    (
+        "0168_later_albums.sql",
+        "4f9aa6692cc7024c8fc2a0ae39b485de626cb4297844c77a26d0b43cc567f80e",
+    ),
+    (
+        "0169_playlist_source_songs.sql",
+        "b8cf02e4357a3c34d3041f2824dc89bd98ae21d5a4666e4a37ec48bf8e6836f3",
+    ),
+    (
+        "0170_playlist_syncs.sql",
+        "b20ac5bcccd90548022449d986bf89a8d9f28fe740f5e2a295e8fb474edfb509",
+    ),
+    (
+        "0171_app_connect_sessions.sql",
+        "45ac54c0a284d83543aa4461071aed1a25b3e1d23e7a976fcd18b5352ac266fd",
+    ),
+    (
+        "0172_weekly_sets.sql",
+        "2e0175f71ab051a9d139be0c8d4250d091179552c786a738496b524071f68f86",
+    ),
+    (
+        "0173_drop_durable_loops.sql",
+        "1a4ae17eb87b07c6c66a9c7ac256e7623a13a52d41ccf979c65403f514396aeb",
+    ),
+    (
+        "0174_album_primary_format.sql",
+        "63e2a6a2d00f042e46f40e2a999c5f875b4e003add30e654caf11717a7733feb",
+    ),
+    (
+        "0175_loudness_edges.sql",
+        "e378e687719d946eb8fb84c7565ce818754b56e4aeb2d484b9c3113e5e6abdde",
+    ),
+    (
+        "0176_rotation_lists.sql",
+        "50d97def1285f6d22d736f10aeac057815816ff725a2b13bef80d505325a1174",
+    ),
+    (
+        "0177_stated_artists.sql",
+        "85f708b264e0467d214f294671edceae3401d87c217eae98132c68646bc1a5a5",
+    ),
+    (
+        "0178_cached_page_kinds.sql",
+        "171e4d7b6009d00b27acfe012a244cf89aff77d47bea3ec7f2d795660c7c020a",
+    ),
+    (
+        "0179_section_switches.sql",
+        "3d6fe4f8d8784b9d58f87554ce4252a4377b982ca80c52cb6e909a05aaa72df6",
+    ),
+    (
+        "0180_tuning_statements.sql",
+        "5be94c62f5adee547e372b77983123bd6fbae88c9fa95a735b4b1a10a0cd4555",
+    ),
+    (
+        "0181_band_links.sql",
+        "2c428dfdaba9a07d89da84511d8ecff53037389a53e4ce96d01632dc120027c4",
+    ),
+    (
+        "0182_discover_depth.sql",
+        "55f852492e310599672bb3b172ad1c38bacd8c83cb1a35d0cc42cdc4098dc97a",
+    ),
+    (
+        "0183_library_sound_analyses.sql",
+        "4500e209fc37c4f063ff0482460ec9b9b356c312cdd797ce65c2be2b983e90ee",
+    ),
+    (
+        "0184_daily_mixes.sql",
+        "4966b349ce02691b4531ecd62d5ead95d4fd9ea5c041749ba71fa00f08892e28",
+    ),
+    (
+        "0185_discover_app_playlists.sql",
+        "3240dd59344c8bc45687d104e938badc25ed7bfd84b7495a26f9fc7b058c1095",
+    ),
+    (
+        "0186_efficiency_indexes.sql",
+        "e533d65d291d90201300d201f3b2f36beacfa61af633c52dd167db1821fd7054",
+    ),
 ];
+
+/// Upgrading an instance keeps existing sessions valid and outside the
+/// replacement namespace reserved for newly connected apps.
+#[test]
+fn app_connect_upgrade_preserves_existing_sessions() {
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 171)
+        .unwrap();
+    let conn = migrate(
+        Connection::open_in_memory().unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO auth_users (id, display_name, created_at) VALUES ('u', 'Listener', 1);
+         INSERT INTO auth_tokens
+             (id, user_id, token_hash, issued_at, expires_at, last_seen_at, session_kind, label)
+         VALUES ('browser', 'u', 'browser-hash', 1, 100, 1, 'standard', NULL),
+                ('phone',   'u', 'phone-hash',   1, 100, 1, 'companion', 'My Player');",
+    )
+    .unwrap();
+    let conn = migrate(conn, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    assert_eq!(
+        texts(
+            &conn,
+            "SELECT token_hash FROM auth_tokens WHERE revoked = 0 AND app_connect_key IS NULL ORDER BY id",
+            []
+        ),
+        ["browser-hash", "phone-hash"]
+    );
+}
 
 /// The files in `server/migrations/`, by name.
 fn migration_files() -> Vec<(String, Vec<u8>)> {
@@ -1598,6 +1768,2428 @@ fn playlist_unlinked_entries_upgrade_adds_one_index() {
     );
 }
 
+/// 0153 adds only the ISRC column to the edition tags, and a row stored
+/// before it reads NULL there: unread, so the scan can tell it from a file
+/// read with none.
+#[test]
+fn local_track_isrcs_upgrade_adds_one_unread_column() {
+    let dir = ScratchDir::new("local-track-isrcs");
+    let path = dir.join("app.db");
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..18], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 152);
+    connection
+        .execute_batch(
+            "PRAGMA foreign_keys = OFF; \
+             INSERT INTO local_track_edition_tags (local_track_id, media, total_tracks) \
+                 VALUES ('t', 'CD', 12);",
+        )
+        .unwrap();
+    let mut before = schema_rows(&connection);
+    before.retain(|(_, name, _, _)| name != "local_track_edition_tags");
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..19], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 153);
+    let mut after = schema_rows(&connection);
+    after.retain(|(_, name, _, _)| name != "local_track_edition_tags");
+    assert_eq!(after, before, "nothing else changes");
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT media || ' ' || total_tracks || ' ' || COALESCE(isrcs, 'unread') \
+             FROM local_track_edition_tags",
+            [],
+        ),
+        ["CD 12 unread"]
+    );
+}
+
+/// 0154 adds `library_scan_confirmed_scopes` and nullable missing/indexed
+/// counts on `library_scan_failures` and `library_scan_held_scopes`. Existing
+/// failure and held-scope rows survive with NULL counts, and the new table's
+/// foreign keys cascade on run delete and set null on user delete.
+#[test]
+fn confirmed_scopes_upgrade_preserves_existing_holds_and_failures() {
+    let dir = ScratchDir::new("scan-confirmed-scopes");
+    let path = dir.join("app.db");
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..19], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 153);
+    connection
+        .execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at) VALUES ('u1', 'Admin', 1);
+             INSERT INTO library_scan_runs (id, kind, trigger, state, phase, aggregate_scope,
+                 queued_at, updated_at)
+             VALUES ('r1', 'incremental', 'manual', 'completed', 'reconciling', 'all', 10, 20);
+             INSERT INTO library_scan_failures (run_id, root_id, relative_path, failure_code,
+                 failure_detail, phase, recorded_at)
+             VALUES ('r1', 'root-1', '.', 'MASS_MISSING_GUARD', 'gone', 'discovering', 15);
+             INSERT INTO library_scan_held_scopes (root_id, relative_path, held_at)
+             VALUES ('root-1', '.', 10);",
+        )
+        .unwrap();
+    let mut before = schema_rows(&connection);
+    before.retain(|(_, name, _, _)| {
+        !matches!(
+            name.as_str(),
+            "library_scan_failures" | "library_scan_held_scopes"
+        )
+    });
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..20], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 154);
+    let mut after = schema_rows(&connection);
+    after.retain(|(_, name, table, _)| {
+        !matches!(
+            name.as_str(),
+            "library_scan_failures"
+                | "library_scan_held_scopes"
+                | "library_scan_confirmed_scopes"
+                | "idx_scan_confirmed_scopes_user"
+        ) && table != "library_scan_confirmed_scopes"
+    });
+    assert_eq!(after, before, "nothing else changes");
+
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT root_id || ':' || relative_path || ':' \
+             || COALESCE(CAST(missing_count AS TEXT), 'null') || ':' \
+             || COALESCE(CAST(indexed_count AS TEXT), 'null') \
+             FROM library_scan_held_scopes",
+            [],
+        ),
+        ["root-1:.:null:null"]
+    );
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT run_id || ':' || root_id || ':' || relative_path || ':' \
+             || COALESCE(CAST(missing_count AS TEXT), 'null') || ':' \
+             || COALESCE(CAST(indexed_count AS TEXT), 'null') \
+             FROM library_scan_failures",
+            [],
+        ),
+        ["r1:root-1:.:null:null"]
+    );
+
+    connection
+        .execute_batch("PRAGMA foreign_keys = ON")
+        .unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO library_scan_confirmed_scopes
+                 (run_id, root_id, relative_path, confirmed_by_user_id, confirmed_at)
+             VALUES ('r1', 'root-1', '.', 'u1', 30);
+             DELETE FROM auth_users WHERE id = 'u1';",
+        )
+        .unwrap();
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT COALESCE(confirmed_by_user_id, 'null') FROM library_scan_confirmed_scopes",
+            [],
+        ),
+        ["null"],
+        "deleting the confirming user sets confirmed_by_user_id to NULL"
+    );
+    connection
+        .execute("DELETE FROM library_scan_runs WHERE id = 'r1'", [])
+        .unwrap();
+    assert_eq!(
+        scalar(
+            &connection,
+            "SELECT COUNT(*) FROM library_scan_confirmed_scopes"
+        ),
+        0,
+        "deleting the run cascades its confirmed scopes"
+    );
+}
+
+/// 0155 adds `library_loudness_measurements`, empty, and changes nothing
+/// else. A row goes with its track, and the table refuses a measured row
+/// without its numbers and an unmeasurable one with them.
+#[test]
+fn loudness_measurements_upgrade_adds_one_empty_table() {
+    let dir = ScratchDir::new("loudness-measurements");
+    let path = dir.join("app.db");
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..20], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 154);
+    let before = schema_rows(&connection);
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..21], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 155);
+    let mut after = schema_rows(&connection);
+    after.retain(|row| !before.contains(row));
+    assert_eq!(
+        after
+            .iter()
+            .map(|(kind, name, table, _)| (kind.as_str(), name.as_str(), table.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "index",
+                "sqlite_autoindex_library_loudness_measurements_1",
+                "library_loudness_measurements"
+            ),
+            (
+                "table",
+                "library_loudness_measurements",
+                "library_loudness_measurements"
+            ),
+        ]
+    );
+    assert!(
+        after[1]
+            .3
+            .as_deref()
+            .is_some_and(|sql| sql.ends_with("STRICT")),
+        "{:?}",
+        after[1].3
+    );
+    assert_eq!(
+        scalar(
+            &connection,
+            "SELECT COUNT(*) FROM library_loudness_measurements"
+        ),
+        0
+    );
+
+    connection
+        .execute_batch(
+            "PRAGMA foreign_keys = ON;
+             INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded,
+                 album_artist_id, grouping_source, created_at, updated_at)
+             VALUES ('a', 'r', 'k', 'A', 'a', '00000000-0000-4000-8000-000000000002',
+                 'automatic', 1, 1);
+             INSERT INTO local_tracks (id, local_album_id, root_id, file_path,
+                 relative_path, path_hash, file_size_bytes, file_mtime_ns,
+                 stat_revision, title, title_folded, album_title, album_title_folded,
+                 file_format, ingest_source, imported_at, membership_source)
+             VALUES ('t', 'a', 'r', '/m/t', 't', 't', 1, 1, '1:1', 'T', 't', 'A', 'a',
+                 'flac', 'scan', 1, 'automatic');
+             INSERT INTO library_loudness_measurements
+                 (local_track_id, stat_revision, outcome, peak, blocks, measured_at)
+             VALUES ('t', '1:1', 'measured', 0.5, x'01', 1);",
+        )
+        .unwrap();
+    for refused in [
+        "INSERT INTO library_loudness_measurements \
+         (local_track_id, stat_revision, outcome, peak, blocks, measured_at) \
+         VALUES ('t', '1:1', 'measured', NULL, x'01', 1)",
+        "INSERT INTO library_loudness_measurements \
+         (local_track_id, stat_revision, outcome, peak, blocks, measured_at) \
+         VALUES ('t', '1:1', 'unmeasurable', 0.5, NULL, 1)",
+    ] {
+        connection
+            .execute("DELETE FROM library_loudness_measurements", [])
+            .unwrap();
+        assert!(connection.execute(refused, []).is_err(), "{refused}");
+    }
+    connection
+        .execute_batch(
+            "INSERT INTO library_loudness_measurements
+                 (local_track_id, stat_revision, outcome, peak, blocks, measured_at)
+             VALUES ('t', '1:1', 'unmeasurable', NULL, NULL, 1);
+             DELETE FROM local_tracks WHERE id = 't';",
+        )
+        .unwrap();
+    assert_eq!(
+        scalar(
+            &connection,
+            "SELECT COUNT(*) FROM library_loudness_measurements"
+        ),
+        0,
+        "deleting the track deletes its row"
+    );
+}
+
+/// 0156 lets an attempt be stored under the source `deezer`. The attempts
+/// table is rebuilt: every row keeps its id and rowid, the old orphan of
+/// its child stays the only one, the child's key still names it, nothing
+/// else in the schema changes, and the triggers still move the revisions.
+#[test]
+fn download_attempts_deezer_upgrade_keeps_every_row() {
+    let dir = ScratchDir::new("download-attempts-deezer");
+    let path = dir.join("app.db");
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..21], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 155);
+    connection
+        .execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO auth_users (id, display_name, created_at) VALUES ('u1', 'U', 1);
+             INSERT INTO download_tasks (id, user_id, release_group_mbid, artist_name,
+                 album_title, created_at, updated_at)
+                 VALUES ('t1', 'u1', 'rg-1', 'Band', 'LP', 1, 1);
+             INSERT INTO download_attempts (rowid, id, task_id, source, candidate_index,
+                 job_name, handle_json, state, created_at, updated_at, row_revision)
+                 VALUES (7, 'a1', 't1', 'soulseek', 0, 'peer/LP', '{}', 'complete', 2, 3, 4),
+                        (9, 'a2', 't1', 'plugin:toy', 1, '', '{}', 'acquiring', 5, 6, 1),
+                        (11, 'a3', 't1', 'usenet', 2, 'nzb-1', '{}', 'preserved', 7, 8, 2);
+             INSERT INTO download_import_decisions (id, task_id, attempt_id, outcome,
+                 decided_at)
+                 VALUES (1, 't1', 'a1', 'imported', 9),
+                        (2, 't1', 'gone', 'rejected', 10);",
+        )
+        .unwrap();
+    let rows = |connection: &Connection| {
+        (
+            table_rows(connection, "download_attempts", "rowid, *"),
+            table_rows(connection, "download_import_decisions", "rowid, *"),
+        )
+    };
+    let others = |connection: &Connection| {
+        let mut rows = schema_rows(connection);
+        rows.retain(|(kind, name, _, _)| !(kind == "table" && name == "download_attempts"));
+        rows
+    };
+    let orphans = |connection: &Connection| {
+        texts(
+            connection,
+            "SELECT \"table\" || ':' || \"rowid\" || ':' || parent FROM pragma_foreign_key_check",
+            [],
+        )
+    };
+    let table = |connection: &Connection| {
+        texts(
+            connection,
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'download_attempts'",
+            [],
+        )
+    };
+    let (before_rows, before_schema) = (rows(&connection), others(&connection));
+    let before_table = table(&connection);
+    assert_eq!(
+        orphans(&connection),
+        ["download_import_decisions:2:download_attempts"]
+    );
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..22], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 156);
+    assert_eq!(rows(&connection), before_rows, "every row as it was");
+    assert_eq!(others(&connection), before_schema, "nothing else changes");
+    assert_eq!(
+        orphans(&connection),
+        ["download_import_decisions:2:download_attempts"],
+        "the old orphan stays the only one"
+    );
+    let child = texts(
+        &connection,
+        "SELECT sql FROM sqlite_master WHERE name = 'download_import_decisions'",
+        [],
+    );
+    assert!(
+        child[0].contains("attempt_id TEXT REFERENCES download_attempts(id) ON DELETE SET NULL"),
+        "the child still names the table: {child:?}"
+    );
+    assert_eq!(
+        table(&connection),
+        before_table
+            .iter()
+            .map(|sql| sql.replace(
+                "source IN ('soulseek','usenet')",
+                "source IN ('soulseek','usenet','deezer')"
+            ))
+            .collect::<Vec<_>>(),
+        "the table is as it was but for the source check"
+    );
+
+    connection
+        .execute_batch("PRAGMA foreign_keys = ON")
+        .unwrap();
+    let revisions = |connection: &Connection| {
+        (
+            scalar(
+                connection,
+                "SELECT revision FROM download_activity_global_revision",
+            ),
+            scalar(
+                connection,
+                "SELECT COALESCE((SELECT revision FROM download_activity_user_revisions \
+                 WHERE user_id = 'u1'), 0)",
+            ),
+        )
+    };
+    let (global, user) = revisions(&connection);
+    connection
+        .execute_batch(
+            "INSERT INTO download_attempts (id, task_id, source, candidate_index, job_name,
+                 handle_json, state, created_at, updated_at)
+                 VALUES ('a4', 't1', 'deezer', 3, 'album_302127_9', '{}', 'acquiring', 12, 12);",
+        )
+        .expect("a Deezer attempt is stored");
+    assert_eq!(revisions(&connection), (global + 1, user + 1), "insert");
+    connection
+        .execute_batch("UPDATE download_attempts SET state = 'in_use' WHERE id = 'a4'")
+        .unwrap();
+    assert_eq!(revisions(&connection), (global + 2, user + 2), "state");
+    connection
+        .execute_batch("DELETE FROM download_attempts WHERE id = 'a4'")
+        .unwrap();
+    assert_eq!(revisions(&connection), (global + 3, user + 3), "delete");
+    let refused = connection
+        .execute_batch(
+            "INSERT INTO download_attempts (id, task_id, source, candidate_index,
+                 handle_json, state, created_at, updated_at)
+                 VALUES ('a5', 't1', 'soulseek2', 4, '{}', 'acquiring', 13, 13);",
+        )
+        .expect_err("an unknown source is refused");
+    assert!(
+        refused.to_string().contains("CHECK constraint failed"),
+        "{refused}"
+    );
+    connection
+        .execute_batch("DELETE FROM download_attempts WHERE id = 'a1'")
+        .unwrap();
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT COALESCE(attempt_id, '-') FROM download_import_decisions ORDER BY id",
+            [],
+        ),
+        ["-", "gone"],
+        "the child's key still acts on the table"
+    );
+}
+
+/// 0157 adds `media_playback_events`, empty, with its index on the person
+/// and the end time, and changes nothing else. An event goes with its
+/// account, names its library track with no key (a track's removal never
+/// waits on it), and the table refuses a value outside each list and a
+/// time it cannot hold.
+#[test]
+fn playback_events_upgrade_adds_one_empty_table() {
+    let dir = ScratchDir::new("playback-events");
+    let path = dir.join("app.db");
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..22], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 156);
+    let before = schema_rows(&connection);
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..23], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 157);
+    let after = schema_rows(&connection);
+    assert!(
+        before.iter().all(|row| after.contains(row)),
+        "nothing else changes"
+    );
+    let added: Vec<_> = after.iter().filter(|row| !before.contains(row)).collect();
+    assert_eq!(
+        added
+            .iter()
+            .map(|(kind, name, table, _)| (kind.as_str(), name.as_str(), table.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "index",
+                "idx_media_playback_events_user_ended",
+                "media_playback_events"
+            ),
+            (
+                "index",
+                "sqlite_autoindex_media_playback_events_1",
+                "media_playback_events"
+            ),
+            ("table", "media_playback_events", "media_playback_events"),
+        ]
+    );
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT name FROM pragma_index_info('idx_media_playback_events_user_ended') \
+             ORDER BY seqno",
+            [],
+        ),
+        ["user_id", "ended_at"]
+    );
+    assert!(
+        added[2]
+            .3
+            .as_deref()
+            .is_some_and(|sql| sql.ends_with("STRICT")),
+        "{:?}",
+        added[2].3
+    );
+    assert_eq!(
+        scalar(&connection, "SELECT COUNT(*) FROM media_playback_events"),
+        0
+    );
+
+    let insert = "INSERT INTO media_playback_events (id, user_id, local_track_id, track_name, \
+         artist_name, source, client, started_at, ended_at, listened_ms, duration_ms, \
+         ended_by, came_from, came_from_id, counted) VALUES ";
+    connection
+        .execute_batch(&format!(
+            "PRAGMA foreign_keys = ON;
+             INSERT INTO auth_users (id, display_name, created_at)
+                 VALUES ('u1', 'U', 1), ('u2', 'V', 1);
+             {insert}
+                 ('e1', 'u1', 'no-such-track', 'T', 'A', 'local', 'web', 1000, 21000, 20000,
+                  240000, 'skipped', 'album', 'album-1', 0),
+                 ('e2', 'u2', NULL, 'T', 'A', 'plugin', 'jellyfin', 1000, 2000, 0, NULL,
+                  'unknown', 'later_pile', NULL, 1);"
+        ))
+        .expect("events are stored");
+    let good = concat!(
+        "'x', 'u1', NULL, 'T', 'A', 'local', 'web', ",
+        "1, 2, 0, NULL, 'finished', 'album', NULL, 0"
+    );
+    connection
+        .execute(&format!("{insert}({good})"), [])
+        .expect("the row the refusals start from is stored");
+    connection
+        .execute("DELETE FROM media_playback_events WHERE id = 'x'", [])
+        .unwrap();
+    for (column, from, to) in [
+        ("source", "'local'", "'spotify'"),
+        ("client", "'web'", "'app'"),
+        ("ended_by", "'finished'", "'paused'"),
+        ("came_from", "'album'", "'home'"),
+        ("started_at", "'web', 1,", "'web', 'soon',"),
+        ("listened_ms", "2, 0, NULL", "2, -1, NULL"),
+        ("duration_ms", "2, 0, NULL", "2, 0, 0"),
+        ("counted", "NULL, 0", "NULL, 2"),
+    ] {
+        let refused = good.replacen(from, to, 1);
+        assert_ne!(refused, good, "{column}");
+        assert!(
+            connection
+                .execute(&format!("{insert}({refused})"), [])
+                .is_err(),
+            "{column}"
+        );
+    }
+    connection
+        .execute("DELETE FROM auth_users WHERE id = 'u1'", [])
+        .unwrap();
+    assert_eq!(
+        texts(&connection, "SELECT id FROM media_playback_events", []),
+        ["e2"],
+        "an account's events go with it"
+    );
+}
+
+/// 0158 gives a play's account a foreign key that cascades. The plays of
+/// an account deleted before it go at the upgrade, and so do the album play
+/// summary rows of every account that is gone. Every other play keeps its
+/// id and rowid, the old orphan stays the only one, nothing else in the
+/// schema changes but the two delete triggers' guard and the account's
+/// trigger (the indexes and other triggers come back as they were), and
+/// the summary is what the rule works out from the plays and marks left.
+/// Afterwards a play needs its account, a play or mark taken off a live
+/// account still moves the summary, and deleting an account takes its
+/// plays, marks and summary rows and nobody else's.
+#[test]
+fn play_history_upgrade_plays_go_with_the_account() {
+    let dir = ScratchDir::new("play-history-user-cascade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 158)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    assert_eq!(
+        scalar(&connection, "PRAGMA user_version"),
+        MIGRATIONS[at - 1].version
+    );
+    // Plays in milliseconds on whole seconds, as the summary keeps them.
+    // `gone` is an account deleted before the upgrade, `ghost` one that
+    // left only a summary row, and p7 names a track that is not there.
+    connection
+        .execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at)
+                 VALUES ('u1', 'One', 1), ('u2', 'Two', 1);
+             INSERT INTO local_artists (id, display_name, folded_name, kind, created_at,
+                 updated_at) VALUES ('a1', 'Artist', 'artist', 'group', 1, 1);
+             INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded,
+                 album_artist_id, grouping_source, created_at, updated_at)
+                 VALUES ('al1', 'r1', 'g1', 'First', 'first', 'a1', 'automatic', 1, 1),
+                        ('al2', 'r1', 'g2', 'Second', 'second', 'a1', 'automatic', 1, 1);
+             INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path,
+                 path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded,
+                 album_title, album_title_folded, file_format, availability, ingest_source,
+                 imported_at, membership_source)
+                 VALUES ('t1', 'al1', 'r1', '/m/1', '1', 'h1', 1, 1, 's', 'A', 'a', 'First',
+                         'first', 'flac', 'indexed', 'scan', 1, 'automatic'),
+                        ('t2', 'al1', 'r1', '/m/2', '2', 'h2', 1, 1, 's', 'B', 'b', 'First',
+                         'first', 'flac', 'indexed', 'scan', 1, 'automatic'),
+                        ('t3', 'al2', 'r1', '/m/3', '3', 'h3', 1, 1, 's', 'C', 'c', 'Second',
+                         'second', 'flac', 'indexed', 'scan', 1, 'automatic');
+             INSERT INTO library_play_history (rowid, id, user_id, local_track_id,
+                 local_album_id, track_name, artist_name, recording_mbid, source, played_at)
+                 VALUES (10, 'p1', 'u1', 't1', 'al1', 'A', 'Artist', 'rec-1', 'web', 1000000),
+                        (20, 'g1', 'gone', 't1', 'al1', 'A', 'Artist', NULL, NULL, 1500000),
+                        (30, 'p2', 'u1', 't2', 'al1', 'B', 'Artist', NULL, NULL, 2000000),
+                        (40, 'p3', 'u1', NULL, 'al2', 'C', 'Artist', NULL, NULL, 3000000),
+                        (50, 'g2', 'gone', NULL, 'al2', 'C', 'Artist', NULL, NULL, 3500000),
+                        (60, 'p4', 'u2', 't3', 'al2', 'C', 'Artist', NULL, NULL, 4000000),
+                        (70, 'p5', 'u2', 't1', 'al1', 'A', 'Artist', NULL, NULL, 5000000),
+                        (80, 'p6', 'u1', NULL, NULL, 'Loose', 'Someone', NULL, NULL, 6000000),
+                        (90, 'g3', 'gone', NULL, NULL, 'Loose', 'Someone', NULL, NULL, 7000000);
+             INSERT INTO catalog_user_play_marks (user_id, local_track_id, marked_played_at)
+                 VALUES ('u1', 't3', 10000000), ('u2', 't2', 6000000);
+             INSERT INTO library_user_album_plays (user_id, local_album_id, plays,
+                 last_played_at, played) VALUES ('ghost', 'al1', 1, NULL, 0);
+             PRAGMA foreign_keys = OFF;
+             INSERT INTO library_play_history (rowid, id, user_id, local_track_id, track_name,
+                 artist_name, played_at)
+                 VALUES (100, 'p7', 'u1', 'missing', 'Lost', 'Someone', 8000000);",
+        )
+        .unwrap();
+    let kept = "library_play_history WHERE user_id IN (SELECT id FROM auth_users)";
+    let summary = |connection: &Connection, accounts: &str| {
+        texts(
+            connection,
+            &format!(
+                "SELECT user_id || ':' || local_album_id || ':' || plays || ':' || \
+                 COALESCE(last_played_at, '-') || ':' || played \
+                 FROM library_user_album_plays WHERE user_id {accounts} \
+                 ORDER BY user_id, local_album_id"
+            ),
+            [],
+        )
+    };
+    let guarded = [
+        "trg_user_album_plays_play_delete",
+        "trg_user_album_plays_mark_delete",
+        "trg_user_album_plays_account_delete",
+    ];
+    let others = |connection: &Connection| {
+        let mut rows = schema_rows(connection);
+        rows.retain(|(kind, name, _, _)| {
+            let rebuilt_table = kind == "table" && name == "library_play_history";
+            !(rebuilt_table || guarded.contains(&name.as_str()))
+        });
+        rows
+    };
+    let triggers = |connection: &Connection| {
+        guarded.map(|name| {
+            texts(
+                connection,
+                "SELECT tbl_name || ': ' || sql FROM sqlite_master \
+                 WHERE type = 'trigger' AND name = ?1",
+                [name],
+            )
+            .join("")
+        })
+    };
+    let orphans = |connection: &Connection| {
+        texts(
+            connection,
+            "SELECT \"table\" || ':' || \"rowid\" || ':' || parent FROM pragma_foreign_key_check",
+            [],
+        )
+    };
+    let table = |connection: &Connection| {
+        texts(
+            connection,
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'library_play_history'",
+            [],
+        )
+    };
+    let before_plays = table_rows(&connection, kept, "rowid, *");
+    let before_summary = summary(&connection, "IN (SELECT id FROM auth_users)");
+    let (before_schema, before_table) = (others(&connection), table(&connection));
+    let before_triggers = triggers(&connection);
+    assert_eq!(before_plays.len(), 7);
+    assert_eq!(
+        summary(&connection, "NOT IN (SELECT id FROM auth_users)").len(),
+        3,
+        "the gone accounts' summary rows are there to remove"
+    );
+    assert_eq!(
+        orphans(&connection),
+        ["library_play_history:100:local_tracks"]
+    );
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 158);
+    assert_eq!(
+        table_rows(&connection, "library_play_history", "rowid, *"),
+        before_plays,
+        "every play of an account as it was, and none of a gone one"
+    );
+    assert_eq!(others(&connection), before_schema, "nothing else changes");
+    assert_eq!(
+        orphans(&connection),
+        ["library_play_history:100:local_tracks"],
+        "the old orphan stays the only one"
+    );
+    assert_eq!(
+        table(&connection),
+        before_table
+            .iter()
+            .map(|sql| sql.replace(
+                "user_id TEXT NOT NULL,",
+                "user_id TEXT NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,"
+            ))
+            .collect::<Vec<_>>(),
+        "the table is as it was but for the account's key"
+    );
+    let gone_skips = "EXISTS (SELECT 1 FROM auth_users WHERE id = OLD.user_id)";
+    assert_eq!(
+        triggers(&connection),
+        [
+            before_triggers[0].replace(
+                "WHEN OLD.local_track_id IS NOT NULL OR OLD.local_album_id IS NOT NULL\n",
+                &format!(
+                    "WHEN (OLD.local_track_id IS NOT NULL OR OLD.local_album_id IS NOT NULL)\n \
+                     AND {gone_skips}\n"
+                ),
+            ),
+            before_triggers[1].replace(
+                "ON catalog_user_play_marks\nBEGIN",
+                &format!("ON catalog_user_play_marks\nWHEN {gone_skips}\nBEGIN"),
+            ),
+            "auth_users: CREATE TRIGGER trg_user_album_plays_account_delete\n\
+             AFTER DELETE ON auth_users\n\
+             BEGIN\n    \
+             DELETE FROM library_user_album_plays WHERE user_id = OLD.id;\n\
+             END"
+            .to_owned(),
+        ],
+        "the delete triggers skip a gone account, whose rows its own trigger removes"
+    );
+    assert!(before_triggers[2].is_empty());
+    let all = "IS NOT NULL";
+    assert_eq!(
+        summary(&connection, all),
+        before_summary,
+        "the summary stays"
+    );
+    // The rule: a track's plays, else 1 for a played mark, plus plays with
+    // an album and no track; the latest in whole seconds; played when
+    // every indexed track has a play or a mark.
+    assert_eq!(
+        summary(&connection, all),
+        [
+            "u1:al1:2:2000000:1",
+            "u1:al2:2:10000000:1",
+            "u2:al1:2:6000000:1",
+            "u2:al2:1:4000000:1",
+        ],
+        "the summary is the rule's, from what is left"
+    );
+
+    connection
+        .execute_batch("PRAGMA foreign_keys = ON")
+        .unwrap();
+    let refused = connection
+        .execute_batch(
+            "INSERT INTO library_play_history (id, user_id, track_name, artist_name,
+                 played_at) VALUES ('p8', 'nobody', 'A', 'Artist', 9000000)",
+        )
+        .expect_err("a play needs its account");
+    assert!(
+        refused
+            .to_string()
+            .contains("FOREIGN KEY constraint failed"),
+        "{refused}"
+    );
+    connection
+        .execute_batch(
+            "INSERT INTO library_play_history (id, user_id, local_track_id, local_album_id,
+                 track_name, artist_name, played_at)
+                 VALUES ('p9', 'u2', 't2', 'al1', 'B', 'Artist', 9000000);",
+        )
+        .unwrap();
+    assert_eq!(
+        summary(&connection, "= 'u2'"),
+        ["u2:al1:2:9000000:1", "u2:al2:1:4000000:1"],
+        "a new play still moves the summary"
+    );
+    connection
+        .execute_batch(
+            "DELETE FROM library_play_history WHERE id = 'p2';
+             DELETE FROM catalog_user_play_marks WHERE user_id = 'u1';",
+        )
+        .unwrap();
+    assert_eq!(
+        summary(&connection, "= 'u1'"),
+        ["u1:al1:1:1000000:0", "u1:al2:1:3000000:0"],
+        "a play or mark taken off a live account still moves the summary"
+    );
+    let u1_plays = table_rows(
+        &connection,
+        "library_play_history WHERE user_id = 'u1'",
+        "rowid, *",
+    );
+    connection
+        .execute_batch("DELETE FROM auth_users WHERE id = 'u2'")
+        .unwrap();
+    assert_eq!(
+        table_rows(&connection, "library_play_history", "rowid, *"),
+        u1_plays,
+        "the account's plays go with it, and only those"
+    );
+    assert_eq!(
+        scalar(
+            &connection,
+            "SELECT COUNT(*) FROM catalog_user_play_marks WHERE user_id = 'u2'"
+        ),
+        0,
+        "and its marks"
+    );
+    assert_eq!(
+        summary(&connection, all),
+        ["u1:al1:1:1000000:0", "u1:al2:1:3000000:0"],
+        "its summary rows go too, and the rest is still the rule's"
+    );
+}
+
+/// 0159 moves every hidden album into the table of what people told
+/// Discover: each lands as a "no" about the album, keyed by its person and
+/// lowercased release group, dated when it was hidden and lapsing a year
+/// later, as before. The old table and its index go, and nothing else in
+/// the schema or the rows changes. Afterwards a kind or a target outside
+/// its list is refused, only "not this artist" is about an artist, and a
+/// person's answers go with their account.
+#[test]
+fn discover_feedback_upgrade_carries_every_hidden_album() {
+    let dir = ScratchDir::new("discover-feedback-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 159)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 158);
+    connection
+        .execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at)
+                 VALUES ('u1', 'One', 1), ('u2', 'Two', 1);
+             INSERT INTO catalog_ignored_releases (user_id, release_group_mbid_lower,
+                 release_group_mbid, artist_mbid, release_name, artist_name, ignored_at)
+                 VALUES ('u1', 'rg-a', 'RG-A', 'ar-1', 'First', 'Someone', 1000),
+                        ('u1', 'rg-b', 'RG-B', '', 'Second', '', 2000),
+                        ('u2', 'rg-a', 'RG-A', 'ar-1', 'First', 'Someone', 3000);
+             INSERT INTO catalog_mbid_resolutions (source_mbid_lower, source_mbid,
+                 release_group_mbid) VALUES ('rel-1', 'rel-1', 'rg-a');",
+        )
+        .unwrap();
+    let others = |connection: &Connection| {
+        let mut rows = schema_rows(connection);
+        rows.retain(|(_, _, table, _)| {
+            table != "catalog_ignored_releases" && table != "catalog_discover_feedback"
+        });
+        rows
+    };
+    let before_schema = others(&connection);
+    let before_resolutions = table_rows(&connection, "catalog_mbid_resolutions", "rowid, *");
+    let before_users = table_rows(&connection, "auth_users", "rowid, *");
+    assert_eq!(
+        scalar(&connection, "SELECT COUNT(*) FROM catalog_ignored_releases"),
+        3
+    );
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 159);
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT user_id || ':' || target || ':' || target_mbid_lower || ':' || kind || ':' \
+             || release_group_mbid || ':' || artist_mbid || ':' || release_name || ':' \
+             || artist_name || ':' || created_at || ':' || expires_at \
+             FROM catalog_discover_feedback ORDER BY user_id, target_mbid_lower",
+            []
+        ),
+        [
+            "u1:album:rg-a:no:RG-A:ar-1:First:Someone:1000:31536001000",
+            "u1:album:rg-b:no:RG-B::Second::2000:31536002000",
+            "u2:album:rg-a:no:RG-A:ar-1:First:Someone:3000:31536003000",
+        ],
+        "every hidden album arrives as a no, keyed and dated, with its year"
+    );
+    assert!(!table_names(&connection).contains(&"catalog_ignored_releases".to_owned()));
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT name FROM sqlite_master WHERE name LIKE '%ignored%'",
+            []
+        ),
+        Vec::<String>::new(),
+        "the old index goes with its table"
+    );
+    assert_eq!(others(&connection), before_schema, "nothing else changes");
+    assert_eq!(
+        table_rows(&connection, "catalog_mbid_resolutions", "rowid, *"),
+        before_resolutions
+    );
+    assert_eq!(
+        table_rows(&connection, "auth_users", "rowid, *"),
+        before_users
+    );
+
+    connection
+        .execute_batch("PRAGMA foreign_keys = ON")
+        .unwrap();
+    for (target, mbid, kind, user) in [
+        ("album", "rg-c", "maybe", "u1"),
+        ("label", "rg-c", "no", "u1"),
+        ("artist", "ar-1", "no", "u1"),
+        ("album", "rg-c", "not_artist", "u1"),
+        ("album", "rg-c", "no", "nobody"),
+    ] {
+        let refused = connection.execute(
+            "INSERT INTO catalog_discover_feedback (user_id, target, target_mbid_lower, kind, \
+             created_at) VALUES (?1, ?2, ?3, ?4, 1)",
+            [user, target, mbid, kind],
+        );
+        assert!(refused.is_err(), "{user} {target} {mbid} {kind}");
+    }
+    connection
+        .execute_batch(
+            "INSERT INTO catalog_discover_feedback (user_id, target, target_mbid_lower, kind,
+                 created_at) VALUES ('u2', 'artist', 'ar-1', 'not_artist', 4000);
+             DELETE FROM auth_users WHERE id = 'u1';",
+        )
+        .unwrap();
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT user_id || ':' || target_mbid_lower FROM catalog_discover_feedback \
+             ORDER BY rowid",
+            []
+        ),
+        ["u2:rg-a", "u2:ar-1"],
+        "an account's answers go with it, and only those"
+    );
+}
+
+/// 0160 adds the pick record, empty, and a place a request, a batch or an
+/// answer was made on to each of their rows. Every requester, batch and
+/// answer stored before it survives as it was, with no place; nothing else
+/// in the schema changes. A place or a pick's surface outside the list is
+/// refused, and a person's picks go with their account.
+#[test]
+fn discover_picks_upgrade_keeps_every_row_with_no_place() {
+    let dir = ScratchDir::new("discover-picks-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 160)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 159);
+    connection
+        .execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at)
+                 VALUES ('u1', 'One', 1), ('u2', 'Two', 1);
+             INSERT INTO request_history (musicbrainz_id_lower, musicbrainz_id, artist_name,
+                 album_title, requested_at, status, user_id)
+                 VALUES ('rg-a', 'RG-A', 'Someone', 'First', 1000, 'pending', 'u1');
+             INSERT INTO request_history_requesters (user_id, musicbrainz_id_lower,
+                 requested_at, requested_by_name)
+                 VALUES ('u1', 'rg-a', 1000, 'One'), ('u2', 'rg-a', 2000, NULL);
+             INSERT INTO acquire_discovery_batches (id, user_id, name, source_section,
+                 created_at) VALUES ('b1', 'u1', 'Batch', 'fresh_releases', 3000);
+             INSERT INTO catalog_discover_feedback (user_id, target, target_mbid_lower, kind,
+                 created_at) VALUES ('u2', 'album', 'rg-b', 'no', 4000);",
+        )
+        .unwrap();
+    let kept = [
+        "request_history_requesters",
+        "acquire_discovery_batches",
+        "catalog_discover_feedback",
+    ];
+    let others = |connection: &Connection| {
+        let mut rows = schema_rows(connection);
+        rows.retain(|(_, _, table, _)| {
+            !kept.contains(&table.as_str()) && table != "catalog_discover_picks"
+        });
+        rows
+    };
+    let before_schema = others(&connection);
+    let before: Vec<Vec<String>> = kept
+        .iter()
+        .map(|table| table_rows(&connection, table, "rowid, *"))
+        .collect();
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 160);
+    for (table, rows) in kept.iter().zip(&before) {
+        let after = table_rows(&connection, table, "rowid, *");
+        let carried: Vec<String> = rows.iter().map(|row| format!("{row}|Null")).collect();
+        assert_eq!(after, carried, "{table} keeps its rows, with no place");
+        assert_eq!(
+            scalar(
+                &connection,
+                &format!("SELECT COUNT(*) FROM {table} WHERE made_from IS NOT NULL")
+            ),
+            0,
+            "{table}"
+        );
+    }
+    assert_eq!(
+        scalar(&connection, "SELECT COUNT(*) FROM catalog_discover_picks"),
+        0
+    );
+    assert_eq!(others(&connection), before_schema, "nothing else changes");
+
+    connection
+        .execute_batch("PRAGMA foreign_keys = ON")
+        .unwrap();
+    for refused in [
+        "UPDATE request_history_requesters SET made_from = 'somewhere' WHERE user_id = 'u1'",
+        "UPDATE acquire_discovery_batches SET made_from = 'Deck' WHERE id = 'b1'",
+        "UPDATE catalog_discover_feedback SET made_from = '' WHERE user_id = 'u2'",
+        "INSERT INTO catalog_discover_picks (user_id, release_group_mbid_lower, \
+         release_group_mbid, first_surface, first_offered_at, last_offered_at, evidence) \
+         VALUES ('u1', 'rg-c', 'rg-c', 'chart', 1, 1, '{}')",
+        "INSERT INTO catalog_discover_picks (user_id, release_group_mbid_lower, \
+         release_group_mbid, first_surface, first_offered_at, last_offered_at, evidence) \
+         VALUES ('nobody', 'rg-c', 'rg-c', 'deck', 1, 1, '{}')",
+    ] {
+        assert!(connection.execute_batch(refused).is_err(), "{refused}");
+    }
+    connection
+        .execute_batch(
+            "UPDATE request_history_requesters SET made_from = 'passed_on' WHERE user_id = 'u1';
+             INSERT INTO catalog_discover_picks (user_id, release_group_mbid_lower,
+                 release_group_mbid, first_surface, first_offered_at, last_offered_at,
+                 evidence, requested_from)
+                 VALUES ('u1', 'rg-c', 'rg-c', 'deck', 1, 1, '{}', 'top_picks'),
+                        ('u2', 'rg-c', 'rg-c', 'weekly_set', 1, 1, '{}', NULL);
+             DELETE FROM auth_users WHERE id = 'u1';",
+        )
+        .unwrap();
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT user_id || ':' || release_group_mbid_lower FROM catalog_discover_picks",
+            []
+        ),
+        ["u2:rg-c"],
+        "an account's picks go with it, and only those"
+    );
+}
+
+/// 0161 adds the imported listens and the import rows, both empty, and
+/// changes nothing else. A listen is kept once by its person, second and
+/// names without case; a state or source outside its list is refused; and
+/// a person's listens and import go with their account.
+#[test]
+fn listening_history_upgrade_adds_two_empty_tables() {
+    let dir = ScratchDir::new("listening-history-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 161)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 160);
+    let before = schema_rows(&connection);
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 161);
+    let after = schema_rows(&connection);
+    assert!(
+        before.iter().all(|row| after.contains(row)),
+        "nothing else changes"
+    );
+    let added: Vec<_> = after.iter().filter(|row| !before.contains(row)).collect();
+    assert_eq!(
+        added
+            .iter()
+            .map(|(kind, name, table, _)| (kind.as_str(), name.as_str(), table.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "index",
+                "idx_media_imported_listens_once",
+                "media_imported_listens"
+            ),
+            (
+                "index",
+                "idx_media_imported_listens_user_artist",
+                "media_imported_listens"
+            ),
+            (
+                "index",
+                "sqlite_autoindex_media_history_imports_1",
+                "media_history_imports"
+            ),
+            ("table", "media_history_imports", "media_history_imports"),
+            ("table", "media_imported_listens", "media_imported_listens"),
+        ]
+    );
+    for (_, name, _, sql) in &added {
+        if name.starts_with("media_") {
+            assert!(
+                sql.as_deref().is_some_and(|sql| sql.ends_with("STRICT")),
+                "{name}: {sql:?}"
+            );
+        }
+    }
+    for table in ["media_imported_listens", "media_history_imports"] {
+        assert_eq!(
+            scalar(&connection, &format!("SELECT COUNT(*) FROM {table}")),
+            0
+        );
+    }
+
+    connection
+        .execute_batch(
+            "PRAGMA foreign_keys = ON;
+             INSERT INTO auth_users (id, display_name, created_at)
+                 VALUES ('u1', 'One', 1), ('u2', 'Two', 1);
+             INSERT INTO media_imported_listens (user_id, listened_at, artist_name,
+                 track_name, imported_at)
+                 VALUES ('u1', 1000, 'Artist', 'Song', 5), ('u2', 1000, 'Artist', 'Song', 5),
+                        ('u1', 2000, 'Artist', 'Song', 5);
+             INSERT INTO media_history_imports (user_id, state, source, updated_at)
+                 VALUES ('u1', 'current', 'upload', 5), ('u2', 'pending', 'export', 5);",
+        )
+        .expect("listens and imports are stored");
+    for refused in [
+        "INSERT INTO media_imported_listens (user_id, listened_at, artist_name, track_name, \
+         imported_at) VALUES ('u1', 1000, 'ARTIST', 'song', 6)",
+        "INSERT INTO media_imported_listens (user_id, listened_at, artist_name, track_name, \
+         imported_at) VALUES ('nobody', 1000, 'Artist', 'Song', 6)",
+        "INSERT INTO media_imported_listens (user_id, listened_at, artist_name, track_name, \
+         imported_at) VALUES ('u1', 'soon', 'Artist', 'Other', 6)",
+        "UPDATE media_history_imports SET state = 'done' WHERE user_id = 'u1'",
+        "UPDATE media_history_imports SET source = 'lastfm' WHERE user_id = 'u1'",
+        "UPDATE media_history_imports SET entries_read = -1 WHERE user_id = 'u1'",
+    ] {
+        assert!(connection.execute_batch(refused).is_err(), "{refused}");
+    }
+    connection
+        .execute("DELETE FROM auth_users WHERE id = 'u1'", [])
+        .unwrap();
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT user_id FROM media_imported_listens UNION ALL \
+             SELECT user_id FROM media_history_imports",
+            []
+        ),
+        ["u2", "u2"],
+        "an account's listens and import go with it, and only those"
+    );
+}
+
+/// 0162 adds the kept provider facts and the background read meter, all
+/// empty, and changes nothing else: the rows a database held before it
+/// survive as they were. A kind, source or outcome outside its list is
+/// refused.
+#[test]
+fn kept_facts_upgrade_adds_empty_tables_and_keeps_every_row() {
+    let dir = ScratchDir::new("kept-facts-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 162)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 161);
+    connection
+        .execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at) VALUES ('u1', 'One', 1);
+             INSERT INTO catalog_discover_feedback (user_id, target, target_mbid_lower, kind,
+                 created_at) VALUES ('u1', 'album', 'rg-b', 'no', 4000);
+             INSERT INTO catalog_discover_picks (user_id, release_group_mbid_lower,
+                 release_group_mbid, first_surface, first_offered_at, last_offered_at, evidence)
+                 VALUES ('u1', 'rg-c', 'rg-c', 'deck', 1, 1, '{}');",
+        )
+        .unwrap();
+    let kept = [
+        "auth_users",
+        "catalog_discover_feedback",
+        "catalog_discover_picks",
+    ];
+    let added = [
+        "catalog_fact_fetches",
+        "catalog_artist_neighbours",
+        "catalog_artist_listeners",
+        "catalog_artist_albums",
+        "catalog_background_read_days",
+    ];
+    let before_schema = schema_rows(&connection);
+    let before: Vec<Vec<String>> = kept
+        .iter()
+        .map(|table| table_rows(&connection, table, "rowid, *"))
+        .collect();
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 162);
+    for (table, rows) in kept.iter().zip(&before) {
+        assert_eq!(&table_rows(&connection, table, "rowid, *"), rows, "{table}");
+    }
+    for table in added {
+        assert_eq!(
+            scalar(&connection, &format!("SELECT COUNT(*) FROM {table}")),
+            0,
+            "{table} starts empty"
+        );
+    }
+    let mut after_schema = schema_rows(&connection);
+    after_schema.retain(|(_, _, table, _)| !added.contains(&table.as_str()));
+    assert_eq!(after_schema, before_schema, "nothing else changes");
+
+    for refused in [
+        "INSERT INTO catalog_fact_fetches (artist_mbid, kind, source, due_at, read_at) \
+         VALUES ('a', 'tags', 'listenbrainz', 1, 1)",
+        "INSERT INTO catalog_fact_fetches (artist_mbid, kind, source, due_at, read_at) \
+         VALUES ('a', 'listeners', 'spotify', 1, 1)",
+        "INSERT INTO catalog_fact_fetches (artist_mbid, kind, source, outcome, due_at, read_at) \
+         VALUES ('a', 'listeners', 'listenbrainz', 'maybe', 1, 1)",
+        "INSERT INTO catalog_artist_neighbours (artist_mbid, source, rank, neighbour_mbid, \
+         score) VALUES ('a', 'musicbrainz', 0, 'b', 1.0)",
+        "INSERT INTO catalog_background_read_days (day, source, reads) \
+         VALUES (1, 'lastfm', 1)",
+    ] {
+        assert!(connection.execute_batch(refused).is_err(), "{refused}");
+    }
+    connection
+        .execute_batch(
+            "INSERT INTO catalog_fact_fetches (artist_mbid, kind, source, outcome, fetched_at,
+                 due_at, read_at) VALUES ('a', 'neighbours', 'listenbrainz_labs', 'found', 1, 2, 1);
+             INSERT INTO catalog_artist_neighbours (artist_mbid, source, rank, neighbour_mbid,
+                 neighbour_name, score) VALUES ('a', 'listenbrainz_labs', 0, 'b', 'B', 12.0);
+             INSERT INTO catalog_background_read_days (day, source, reads)
+                 VALUES (1, 'listenbrainz_labs', 3);",
+        )
+        .unwrap();
+}
+
+/// 0163 adds the four taste tables, all empty, and changes nothing else:
+/// the rows a database held before it survive as they were. A trend
+/// outside its list, a negative count or a row for no account is refused,
+/// and an account's rows go with it.
+#[test]
+fn taste_tables_upgrade_adds_four_empty_tables() {
+    let dir = ScratchDir::new("taste-tables-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 163)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 162);
+    connection
+        .execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at)
+                 VALUES ('u1', 'One', 1), ('u2', 'Two', 1);
+             INSERT INTO library_play_history (id, user_id, track_name, artist_name, played_at)
+                 VALUES ('p1', 'u1', 'Song', 'Someone', 1000);
+             INSERT INTO media_imported_listens (user_id, listened_at, artist_name,
+                 track_name, imported_at) VALUES ('u1', 1000, 'Someone', 'Song', 5);",
+        )
+        .unwrap();
+    let kept = [
+        "auth_users",
+        "library_play_history",
+        "media_imported_listens",
+    ];
+    let added = [
+        "catalog_taste_builds",
+        "catalog_taste_groups",
+        "catalog_taste_artists",
+        "catalog_known_release_groups",
+    ];
+    let before_schema = schema_rows(&connection);
+    let before: Vec<Vec<String>> = kept
+        .iter()
+        .map(|table| table_rows(&connection, table, "rowid, *"))
+        .collect();
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 163);
+    for (table, rows) in kept.iter().zip(&before) {
+        assert_eq!(&table_rows(&connection, table, "rowid, *"), rows, "{table}");
+    }
+    let mut after_schema = schema_rows(&connection);
+    for (_, name, table, sql) in &after_schema {
+        if added.contains(&table.as_str()) && name == table {
+            assert!(
+                sql.as_deref().is_some_and(|sql| sql.ends_with("STRICT")),
+                "{name}: {sql:?}"
+            );
+        }
+    }
+    for table in added {
+        assert_eq!(
+            scalar(&connection, &format!("SELECT COUNT(*) FROM {table}")),
+            0,
+            "{table} starts empty"
+        );
+    }
+    after_schema.retain(|(_, _, table, _)| !added.contains(&table.as_str()));
+    assert_eq!(after_schema, before_schema, "nothing else changes");
+
+    connection
+        .execute_batch(
+            "PRAGMA foreign_keys = ON;
+             INSERT INTO catalog_taste_builds (user_id, built_at, plays_counted,
+                 imported_listens_counted, artists_played, seeds, incomplete)
+                 VALUES ('u1', 1, 1, 1, 1, 1, 0), ('u2', 1, 0, 0, 0, 0, 1);
+             INSERT INTO catalog_taste_groups (user_id, group_no, anchor_artist_mbid,
+                 anchor_name, share, recent_share, trend)
+                 VALUES ('u1', 0, 'a', 'A', 1.0, 1.0, 'steady'),
+                        ('u2', 0, 'a', 'A', 1.0, 0.0, 'fading');
+             INSERT INTO catalog_taste_artists (user_id, artist_mbid_lower, artist_mbid,
+                 name, plays, imported_listens, months_active, weight, is_seed, group_no)
+                 VALUES ('u1', 'a', 'a', 'A', 1, 1, 1, 1.2, 1, 0),
+                        ('u2', 'a', 'a', 'A', 0, 0, 0, 2.0, 1, NULL);
+             INSERT INTO catalog_known_release_groups (user_id, release_group_mbid_lower,
+                 plays, last_played_at) VALUES ('u1', 'rg', 1, 1000), ('u2', 'rg', 2, 1000);",
+        )
+        .expect("taste rows are stored");
+    for refused in [
+        "INSERT INTO catalog_taste_groups (user_id, group_no, anchor_artist_mbid, anchor_name, \
+         share, recent_share, trend) VALUES ('u1', 1, 'b', 'B', 0.5, 0.5, 'falling')",
+        "INSERT INTO catalog_taste_groups (user_id, group_no, anchor_artist_mbid, anchor_name, \
+         share, recent_share, trend) VALUES ('nobody', 0, 'b', 'B', 0.5, 0.5, 'steady')",
+        "INSERT INTO catalog_taste_artists (user_id, artist_mbid_lower, artist_mbid, name, \
+         plays, imported_listens, months_active, weight, is_seed) \
+         VALUES ('u1', 'b', 'b', 'B', -1, 0, 0, 1.0, 0)",
+        "INSERT INTO catalog_taste_artists (user_id, artist_mbid_lower, artist_mbid, name, \
+         plays, imported_listens, months_active, weight, is_seed) \
+         VALUES ('u1', 'b', 'b', 'B', 1, 0, 1, 1.0, 2)",
+        "UPDATE catalog_taste_builds SET incomplete = 2 WHERE user_id = 'u1'",
+        "INSERT INTO catalog_known_release_groups (user_id, release_group_mbid_lower, plays, \
+         last_played_at) VALUES ('u1', 'rg-2', 0, 1000)",
+        "INSERT INTO catalog_taste_builds (user_id, built_at, plays_counted, \
+         imported_listens_counted, artists_played, seeds, incomplete) \
+         VALUES ('u1', 'soon', 0, 0, 0, 0, 0)",
+    ] {
+        assert!(connection.execute_batch(refused).is_err(), "{refused}");
+    }
+    connection
+        .execute("DELETE FROM auth_users WHERE id = 'u1'", [])
+        .unwrap();
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT user_id FROM catalog_taste_builds UNION ALL \
+             SELECT user_id FROM catalog_taste_groups UNION ALL \
+             SELECT user_id FROM catalog_taste_artists UNION ALL \
+             SELECT user_id FROM catalog_known_release_groups",
+            []
+        ),
+        ["u2", "u2", "u2", "u2"],
+        "an account's taste goes with it, and only its own"
+    );
+}
+
+/// 0164 adds the three pool tables, all empty, and changes nothing else:
+/// the rows a database held before it survive as they were. A kind or a
+/// source outside its list, a negative count, a path for no candidate or a
+/// row for no account is refused, and an account's rows go with it.
+#[test]
+fn discover_pool_upgrade_adds_three_empty_tables() {
+    let dir = ScratchDir::new("discover-pool-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 164)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 163);
+    connection
+        .execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at)
+                 VALUES ('u1', 'One', 1), ('u2', 'Two', 1);
+             INSERT INTO catalog_taste_builds (user_id, built_at, plays_counted,
+                 imported_listens_counted, artists_played, seeds, incomplete)
+                 VALUES ('u1', 1, 1, 0, 1, 1, 0);
+             INSERT INTO catalog_discover_picks (user_id, release_group_mbid_lower,
+                 release_group_mbid, first_surface, first_offered_at, last_offered_at,
+                 evidence) VALUES ('u1', 'rg', 'rg', 'deck', 1, 1, '{}');",
+        )
+        .unwrap();
+    let kept = [
+        "auth_users",
+        "catalog_taste_builds",
+        "catalog_discover_picks",
+    ];
+    let added = [
+        "catalog_discover_pool_builds",
+        "catalog_discover_candidates",
+        "catalog_discover_candidate_paths",
+    ];
+    let before_schema = schema_rows(&connection);
+    let before: Vec<Vec<String>> = kept
+        .iter()
+        .map(|table| table_rows(&connection, table, "rowid, *"))
+        .collect();
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 164);
+    for (table, rows) in kept.iter().zip(&before) {
+        assert_eq!(&table_rows(&connection, table, "rowid, *"), rows, "{table}");
+    }
+    let mut after_schema = schema_rows(&connection);
+    for (_, name, table, sql) in &after_schema {
+        if added.contains(&table.as_str()) && name == table {
+            assert!(
+                sql.as_deref().is_some_and(|sql| sql.ends_with("STRICT")),
+                "{name}: {sql:?}"
+            );
+        }
+    }
+    for table in added {
+        assert_eq!(
+            scalar(&connection, &format!("SELECT COUNT(*) FROM {table}")),
+            0,
+            "{table} starts empty"
+        );
+    }
+    after_schema.retain(|(_, _, table, _)| !added.contains(&table.as_str()));
+    assert_eq!(after_schema, before_schema, "nothing else changes");
+
+    connection
+        .execute_batch(
+            "PRAGMA foreign_keys = ON;
+             INSERT INTO catalog_discover_pool_builds (user_id, built_at, incomplete,
+                 waiting_for, seeds_used, neighbours_found, known_left_out, hubs_left_out,
+                 artists_ranked, artists_without_album, new_artist_candidates,
+                 source_pick_candidates, gap_candidates, shelf_candidates, fresh_candidates,
+                 thread_candidates)
+                 VALUES ('u1', 1, 1, '[\"a\"]', 2, 3, 1, NULL, 2, 0, 1, 0, 0, 0, 0, 0),
+                        ('u2', 1, 0, '[]', 1, 1, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0);
+             INSERT INTO catalog_discover_candidates (user_id, release_group_mbid_lower,
+                 rank, kind, title, artist_mbid, artist_name,
+                 credited_artist_mbids, support, group_no, group_support)
+                 VALUES ('u1', 'rg', 0, 'new_artist', 'T', 'a', 'A', '[]', 1.0, 0, 1.0),
+                        ('u2', 'rg', 0, 'source_pick', 'T', 'a', 'A', '[]', 0.0,
+                            NULL, 0.0);
+             INSERT INTO catalog_discover_candidate_paths (user_id, release_group_mbid_lower,
+                 path_no, kind, source, artist_mbid, link_strength, link_rank, link_of,
+                 named_by_labs, named_by_lastfm)
+                 VALUES ('u1', 'rg', 0, 'seed', 'listenbrainz_labs', 's', 0.5, 1, 100, 1, 0),
+                        ('u2', 'rg', 0, 'source', 'listenbrainz', NULL, NULL, NULL, NULL,
+                            0, 0);",
+        )
+        .expect("pool rows are stored");
+    for refused in [
+        "INSERT INTO catalog_discover_candidates (user_id, release_group_mbid_lower, \
+         rank, kind, title, artist_mbid, artist_name, \
+         credited_artist_mbids, support, group_support) \
+         VALUES ('u1', 'rg-2', 1, 'chart', 'T', 'a', 'A', '[]', 1.0, 1.0)",
+        "INSERT INTO catalog_discover_candidates (user_id, release_group_mbid_lower, \
+         rank, kind, title, artist_mbid, artist_name, \
+         credited_artist_mbids, support, group_support) \
+         VALUES ('nobody', 'rg-2', 1, 'gap', 'T', 'a', 'A', '[]', 1.0, 1.0)",
+        "INSERT INTO catalog_discover_candidates (user_id, release_group_mbid_lower, \
+         rank, kind, title, artist_mbid, artist_name, \
+         credited_artist_mbids, support, group_support) \
+         VALUES ('u1', 'rg-2', -1, 'gap', 'T', 'a', 'A', '[]', 1.0, 1.0)",
+        "INSERT INTO catalog_discover_candidate_paths (user_id, release_group_mbid_lower, \
+         path_no, kind, source, named_by_labs, named_by_lastfm) \
+         VALUES ('u1', 'rg', 1, 'seed', 'spotify', 0, 0)",
+        "INSERT INTO catalog_discover_candidate_paths (user_id, release_group_mbid_lower, \
+         path_no, kind, source, named_by_labs, named_by_lastfm) \
+         VALUES ('u1', 'rg', 1, 'hunch', 'lastfm', 0, 0)",
+        "INSERT INTO catalog_discover_candidate_paths (user_id, release_group_mbid_lower, \
+         path_no, kind, source, named_by_labs, named_by_lastfm) \
+         VALUES ('u1', 'no-such-rg', 0, 'seed', 'lastfm', 0, 0)",
+        "UPDATE catalog_discover_pool_builds SET hubs_left_out = -1 WHERE user_id = 'u1'",
+        "UPDATE catalog_discover_pool_builds SET incomplete = 2 WHERE user_id = 'u1'",
+    ] {
+        assert!(connection.execute_batch(refused).is_err(), "{refused}");
+    }
+    connection
+        .execute("DELETE FROM auth_users WHERE id = 'u1'", [])
+        .unwrap();
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT user_id FROM catalog_discover_pool_builds UNION ALL \
+             SELECT user_id FROM catalog_discover_candidates UNION ALL \
+             SELECT user_id FROM catalog_discover_candidate_paths",
+            []
+        ),
+        ["u2", "u2", "u2"],
+        "an account's pool goes with it, and only its own"
+    );
+}
+
+/// 0165 adds the tunings table, empty, and the closest-new mark on pool
+/// paths, which the paths a database held read as not; nothing else
+/// changes. A kind outside its list, a second row for one person, kind and
+/// target, a mark that is not 0 or 1 or a row for no account is refused,
+/// and an account's tunings go with it.
+#[test]
+fn discover_tunings_upgrade_adds_one_empty_table() {
+    let dir = ScratchDir::new("discover-tunings-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 165)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 164);
+    connection
+        .execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at)
+                 VALUES ('u1', 'One', 1), ('u2', 'Two', 1);
+             INSERT INTO catalog_discover_candidates (user_id, release_group_mbid_lower,
+                 rank, kind, title, artist_mbid, artist_name,
+                 credited_artist_mbids, support, group_no, group_support)
+                 VALUES ('u1', 'rg', 0, 'new_artist', 'T', 'a', 'A', '[]', 1.0, 0, 1.0);
+             INSERT INTO catalog_discover_candidate_paths (user_id, release_group_mbid_lower,
+                 path_no, kind, source, artist_mbid, link_strength, link_rank, link_of,
+                 named_by_labs, named_by_lastfm)
+                 VALUES ('u1', 'rg', 0, 'seed', 'listenbrainz_labs', 's', 0.5, 1, 100, 1, 0);",
+        )
+        .unwrap();
+    let kept = ["auth_users", "catalog_discover_candidates"];
+    let before_schema = schema_rows(&connection);
+    let before: Vec<Vec<String>> = kept
+        .iter()
+        .map(|table| table_rows(&connection, table, "rowid, *"))
+        .collect();
+    let paths_before = table_rows(&connection, "catalog_discover_candidate_paths", "rowid, *");
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 165);
+    for (table, rows) in kept.iter().zip(&before) {
+        assert_eq!(&table_rows(&connection, table, "rowid, *"), rows, "{table}");
+    }
+    let paths_after: Vec<String> =
+        table_rows(&connection, "catalog_discover_candidate_paths", "rowid, *");
+    let marked: Vec<String> = paths_before
+        .iter()
+        .map(|row| format!("{row}|Integer(0)"))
+        .collect();
+    assert_eq!(
+        paths_after, marked,
+        "a path keeps its values and reads as not the closest new"
+    );
+    let mut after_schema = schema_rows(&connection);
+    let added = "catalog_discover_tunings";
+    let table_sql = after_schema
+        .iter()
+        .find(|(_, name, _, _)| name == added)
+        .and_then(|(_, _, _, sql)| sql.clone());
+    assert!(
+        table_sql
+            .as_deref()
+            .is_some_and(|sql| sql.ends_with("STRICT")),
+        "{table_sql:?}"
+    );
+    assert_eq!(
+        scalar(&connection, "SELECT COUNT(*) FROM catalog_discover_tunings"),
+        0,
+        "the tunings start empty"
+    );
+    after_schema
+        .retain(|(_, _, table, _)| table != added && table != "catalog_discover_candidate_paths");
+    let mut before_rest = before_schema;
+    before_rest.retain(|(_, _, table, _)| table != "catalog_discover_candidate_paths");
+    assert_eq!(after_schema, before_rest, "nothing else changes");
+
+    connection
+        .execute_batch(
+            "PRAGMA foreign_keys = ON;
+             INSERT INTO catalog_discover_tunings (user_id, kind, target, target_name,
+                 created_at)
+                 VALUES ('u1', 'less_from_seed', 's', 'S', 1),
+                        ('u1', 'less_of_kind', 'k', '', 1),
+                        ('u2', 'not_this_source', 'listenbrainz', '', 1);
+             UPDATE catalog_discover_candidate_paths SET link_closest_new = 1;",
+        )
+        .expect("tunings are stored");
+    for refused in [
+        "INSERT INTO catalog_discover_tunings (user_id, kind, target, target_name, created_at) \
+         VALUES ('u1', 'more_of_this', 's', 'S', 1)",
+        "INSERT INTO catalog_discover_tunings (user_id, kind, target, target_name, created_at) \
+         VALUES ('u1', 'less_from_seed', 's', 'S', 2)",
+        "INSERT INTO catalog_discover_tunings (user_id, kind, target, target_name, created_at) \
+         VALUES ('nobody', 'less_from_seed', 's', 'S', 1)",
+        "UPDATE catalog_discover_candidate_paths SET link_closest_new = 2",
+    ] {
+        assert!(connection.execute_batch(refused).is_err(), "{refused}");
+    }
+    connection
+        .execute("DELETE FROM auth_users WHERE id = 'u1'", [])
+        .unwrap();
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT user_id FROM catalog_discover_tunings",
+            []
+        ),
+        ["u2"],
+        "an account's tunings go with it, and only its own"
+    );
+}
+
+/// 0166 gives playlist entries an ISRC column: every entry written before
+/// reads none, and nothing else changes. Only a 12-character ISRC is
+/// stored.
+#[test]
+fn playlist_entry_isrcs_upgrade_adds_an_empty_column() {
+    let dir = ScratchDir::new("playlist-entry-isrcs-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 166)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    let before_version = scalar(&connection, "PRAGMA user_version");
+    assert!(before_version < 166, "{before_version}");
+    connection
+        .execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at) VALUES ('u1', 'One', 1);
+             INSERT INTO catalog_playlists (id, name, created_at, updated_at, user_id, is_public)
+                 VALUES ('p1', 'Road Trip', 1, 1, 'u1', 0);
+             INSERT INTO catalog_playlist_tracks (id, playlist_id, position, track_name,
+                 artist_name, album_name, source_type, created_at)
+                 VALUES ('e1', 'p1', 0, 'Song', 'Someone', 'Album', '', 1);",
+        )
+        .unwrap();
+    let kept = ["auth_users", "catalog_playlists", "catalog_playlist_tracks"];
+    let before_schema = schema_rows(&connection);
+    let before: Vec<Vec<String>> = kept
+        .iter()
+        .map(|table| table_rows(&connection, table, "rowid, *"))
+        .collect();
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 166);
+    for (table, rows) in kept.iter().zip(&before).take(2) {
+        assert_eq!(&table_rows(&connection, table, "rowid, *"), rows, "{table}");
+    }
+    let entries = table_rows(&connection, "catalog_playlist_tracks", "rowid, *");
+    let without_isrc: Vec<String> = entries
+        .iter()
+        .map(|row| {
+            row.strip_suffix("|Null")
+                .unwrap_or_else(|| panic!("an old entry reads no isrc: {row}"))
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(without_isrc, before[2], "the old entry keeps every value");
+    let mut after_schema = schema_rows(&connection);
+    after_schema.retain(|(_, name, _, _)| name != "catalog_playlist_tracks");
+    let mut unchanged = before_schema.clone();
+    unchanged.retain(|(_, name, _, _)| name != "catalog_playlist_tracks");
+    assert_eq!(after_schema, unchanged, "nothing else changes");
+
+    connection
+        .execute_batch("UPDATE catalog_playlist_tracks SET isrc = 'USRC17607839' WHERE id = 'e1'")
+        .expect("an ISRC is stored");
+    assert!(
+        connection
+            .execute_batch(
+                "UPDATE catalog_playlist_tracks SET isrc = 'USRC1760783' WHERE id = 'e1'"
+            )
+            .is_err(),
+        "a short ISRC is refused"
+    );
+}
+
+/// 0167 gives request batches their source and their albums a song count
+/// and a request generation: every batch made before is Discover's and its
+/// albums carry neither, and nothing else changes. A source outside its
+/// list, a count below one and a negative generation are refused.
+#[test]
+fn request_batch_sources_upgrade_reads_old_batches_as_discovers() {
+    let dir = ScratchDir::new("request-batch-sources-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 167)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 166);
+    connection
+        .execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at) VALUES ('u1', 'One', 1);
+             INSERT INTO acquire_discovery_batches (id, user_id, name, source_section,
+                 created_at) VALUES ('b1', 'u1', 'Fresh', 'fresh_releases', 1);
+             INSERT INTO acquire_discovery_batch_items (batch_id, release_group_mbid,
+                 artist_mbid, album_name, artist_name, outcome, added_at)
+                 VALUES ('b1', 'rg', '', 'Album', 'Someone', 'requested', 1);",
+        )
+        .unwrap();
+    let tables = ["acquire_discovery_batches", "acquire_discovery_batch_items"];
+    let before_schema = schema_rows(&connection);
+    let columns: Vec<String> = tables
+        .iter()
+        .map(|table| {
+            let sql = format!("SELECT name FROM pragma_table_info('{table}')");
+            format!("rowid, {}", texts(&connection, &sql, []).join(", "))
+        })
+        .collect();
+    let before: Vec<Vec<String>> = tables
+        .iter()
+        .map(|table| table_rows(&connection, table, "rowid, *"))
+        .collect();
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 167);
+    for ((table, columns), rows) in tables.iter().zip(&columns).zip(&before) {
+        assert_eq!(&table_rows(&connection, table, columns), rows, "{table}");
+    }
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT source FROM acquire_discovery_batches",
+            []
+        ),
+        ["discover"],
+        "an old batch is Discover's"
+    );
+    assert_eq!(
+        scalar(
+            &connection,
+            "SELECT COUNT(*) FROM acquire_discovery_batch_items \
+             WHERE song_count IS NULL AND request_generation IS NULL"
+        ),
+        1,
+        "an old album counts no songs and names no request"
+    );
+    let mut after_schema = schema_rows(&connection);
+    after_schema.retain(|(_, name, _, _)| !tables.contains(&name.as_str()));
+    let mut unchanged = before_schema.clone();
+    unchanged.retain(|(_, name, _, _)| !tables.contains(&name.as_str()));
+    assert_eq!(after_schema, unchanged, "nothing else changes");
+
+    connection
+        .execute_batch(
+            "INSERT INTO acquire_discovery_batches (id, user_id, name, source_section,
+                 created_at, source) VALUES ('b2', 'u1', 'Road Trip', '', 1, 'playlist');
+             INSERT INTO acquire_discovery_batch_items (batch_id, release_group_mbid,
+                 artist_mbid, album_name, artist_name, outcome, added_at, song_count)
+                 VALUES ('b2', 'rg', '', 'Album', 'Someone', 'requested', 1, 3);",
+        )
+        .expect("a playlist batch is stored");
+    for refused in [
+        "UPDATE acquire_discovery_batches SET source = 'mix' WHERE id = 'b2'",
+        "UPDATE acquire_discovery_batch_items SET song_count = 0 WHERE batch_id = 'b2'",
+        "UPDATE acquire_discovery_batch_items SET request_generation = -1 WHERE batch_id = 'b2'",
+    ] {
+        assert!(connection.execute_batch(refused).is_err(), "{refused}");
+    }
+}
+
+/// 0168 adds the Later pile, empty, and changes nothing else. A second row
+/// for one person and album, or a row for no account, is refused, and an
+/// account's pile goes with it.
+#[test]
+fn later_albums_upgrade_adds_one_empty_table() {
+    let dir = ScratchDir::new("later-albums-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 168)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 167);
+    connection
+        .execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at)
+                 VALUES ('u1', 'One', 1), ('u2', 'Two', 1);",
+        )
+        .unwrap();
+    let before_schema = schema_rows(&connection);
+    let users = table_rows(&connection, "auth_users", "rowid, *");
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 168);
+    assert_eq!(table_rows(&connection, "auth_users", "rowid, *"), users);
+    let mut after_schema = schema_rows(&connection);
+    let added = "catalog_later_albums";
+    let table_sql = after_schema
+        .iter()
+        .find(|(_, name, _, _)| name == added)
+        .and_then(|(_, _, _, sql)| sql.clone());
+    assert!(
+        table_sql
+            .as_deref()
+            .is_some_and(|sql| sql.ends_with("STRICT")),
+        "{table_sql:?}"
+    );
+    assert_eq!(
+        scalar(&connection, "SELECT COUNT(*) FROM catalog_later_albums"),
+        0,
+        "the pile starts empty"
+    );
+    after_schema.retain(|(_, _, table, _)| table != added);
+    assert_eq!(after_schema, before_schema, "nothing else changes");
+
+    connection
+        .execute_batch(
+            "PRAGMA foreign_keys = ON;
+             INSERT INTO catalog_later_albums (user_id, release_group_mbid_lower,
+                 release_group_mbid, title, artist_mbid, artist_name, added_at)
+                 VALUES ('u1', 'rg', 'RG', 'Album', NULL, 'Someone', 1),
+                        ('u2', 'rg', 'RG', 'Album', 'a', 'Someone', 1);",
+        )
+        .expect("the pile is stored");
+    for refused in [
+        "INSERT INTO catalog_later_albums (user_id, release_group_mbid_lower, \
+         release_group_mbid, title, artist_name, added_at) \
+         VALUES ('u1', 'rg', 'RG', 'Album', 'Someone', 2)",
+        "INSERT INTO catalog_later_albums (user_id, release_group_mbid_lower, \
+         release_group_mbid, title, artist_name, added_at) \
+         VALUES ('nobody', 'rg', 'RG', 'Album', 'Someone', 1)",
+    ] {
+        assert!(connection.execute_batch(refused).is_err(), "{refused}");
+    }
+    connection
+        .execute("DELETE FROM auth_users WHERE id = 'u1'", [])
+        .unwrap();
+    assert_eq!(
+        texts(&connection, "SELECT user_id FROM catalog_later_albums", []),
+        ["u2"],
+        "an account's pile goes with it, and only its own"
+    );
+}
+
+/// 0169 adds the songs a playlist took from its source, empty: a playlist
+/// imported before has none, and nothing else changes. A song's row
+/// outlives its entry, goes with its playlist, and holds only the album
+/// kinds and picks its enums spell.
+#[test]
+fn playlist_source_songs_upgrade_adds_an_empty_table() {
+    let dir = ScratchDir::new("playlist-source-songs-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 169)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 168);
+    connection
+        .execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at) VALUES ('u1', 'One', 1);
+             INSERT INTO catalog_playlists (id, name, created_at, updated_at, user_id, is_public,
+                 source_ref) VALUES ('p1', 'Road Trip', 1, 1, 'u1', 0, 'spotify:sp1');
+             INSERT INTO catalog_playlist_tracks (id, playlist_id, position, track_name,
+                 artist_name, album_name, source_type, created_at)
+                 VALUES ('e1', 'p1', 0, 'Song', 'Someone', 'Album', '', 1),
+                        ('e2', 'p1', 1, 'Other', 'Someone', 'Album', '', 1);",
+        )
+        .unwrap();
+    let kept = ["auth_users", "catalog_playlists", "catalog_playlist_tracks"];
+    let before_schema = schema_rows(&connection);
+    let before: Vec<Vec<String>> = kept
+        .iter()
+        .map(|table| table_rows(&connection, table, "rowid, *"))
+        .collect();
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .execute_batch("PRAGMA foreign_keys = ON")
+        .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 169);
+    for (table, rows) in kept.iter().zip(&before) {
+        assert_eq!(&table_rows(&connection, table, "rowid, *"), rows, "{table}");
+    }
+    assert_eq!(
+        scalar(
+            &connection,
+            "SELECT COUNT(*) FROM catalog_playlist_source_songs"
+        ),
+        0,
+        "a playlist imported before has no songs kept"
+    );
+    let mut after_schema = schema_rows(&connection);
+    after_schema.retain(|(_, _, table, _)| table != "catalog_playlist_source_songs");
+    assert_eq!(after_schema, before_schema, "nothing else changes");
+
+    connection
+        .execute_batch(
+            "INSERT INTO catalog_playlist_source_songs (playlist_id, source_song_id, entry_id,
+                 seen_at, album_source_id, album_title, album_artist, album_kind, album_tracks,
+                 album_pick)
+                 VALUES ('p1', 'sp-t1', 'e1', 1, 'sp-a1', 'Album', 'Someone', 'compilation', 12,
+                     'own_album'),
+                        ('p1', 'sp-t2', 'e2', 1, NULL, '', '', NULL, NULL, NULL);
+             DELETE FROM catalog_playlist_tracks WHERE id = 'e1';",
+        )
+        .expect("songs are kept");
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT source_song_id || ':' || COALESCE(entry_id, '-') \
+             FROM catalog_playlist_source_songs ORDER BY source_song_id",
+            []
+        ),
+        ["sp-t1:-", "sp-t2:e2"],
+        "a song removed by hand stays kept"
+    );
+    for refused in [
+        "UPDATE catalog_playlist_source_songs SET album_kind = 'ep' WHERE source_song_id = 'sp-t2'",
+        "UPDATE catalog_playlist_source_songs SET album_pick = 'mine' WHERE source_song_id = 'sp-t2'",
+        "UPDATE catalog_playlist_source_songs SET album_tracks = 0 WHERE source_song_id = 'sp-t2'",
+        "UPDATE catalog_playlist_source_songs SET source_song_id = '' WHERE source_song_id = 'sp-t2'",
+    ] {
+        assert!(connection.execute_batch(refused).is_err(), "{refused}");
+    }
+    connection
+        .execute_batch("DELETE FROM catalog_playlists WHERE id = 'p1'")
+        .unwrap();
+    assert_eq!(
+        scalar(
+            &connection,
+            "SELECT COUNT(*) FROM catalog_playlist_source_songs"
+        ),
+        0,
+        "the songs go with their playlist"
+    );
+}
+
+/// 0170 adds the synced playlists, empty: no playlist imported before is
+/// synced, and nothing else changes. A sync goes with its playlist, keeps
+/// its grant when the reviewer's account goes, and holds only the reasons
+/// and grant states its enums spell.
+#[test]
+fn playlist_syncs_upgrade_adds_an_empty_table() {
+    let dir = ScratchDir::new("playlist-syncs-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 170)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 169);
+    connection
+        .execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at) VALUES ('u1', 'One', 1),
+                 ('a1', 'Admin', 1);
+             INSERT INTO catalog_playlists (id, name, created_at, updated_at, user_id, is_public,
+                 source_ref) VALUES ('p1', 'Road Trip', 1, 1, 'u1', 0, 'spotify:sp1');",
+        )
+        .unwrap();
+    let kept = ["auth_users", "catalog_playlists"];
+    let before_schema = schema_rows(&connection);
+    let before: Vec<Vec<String>> = kept
+        .iter()
+        .map(|table| table_rows(&connection, table, "rowid, *"))
+        .collect();
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .execute_batch("PRAGMA foreign_keys = ON")
+        .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 170);
+    for (table, rows) in kept.iter().zip(&before) {
+        assert_eq!(&table_rows(&connection, table, "rowid, *"), rows, "{table}");
+    }
+    assert_eq!(
+        scalar(&connection, "SELECT COUNT(*) FROM acquire_playlist_syncs"),
+        0,
+        "no playlist is synced"
+    );
+    let mut after_schema = schema_rows(&connection);
+    after_schema.retain(|(_, _, table, _)| table != "acquire_playlist_syncs");
+    assert_eq!(after_schema, before_schema, "nothing else changes");
+
+    connection
+        .execute_batch(
+            "INSERT INTO acquire_playlist_syncs (playlist_id, enabled, enabled_at, next_check_at,
+                 failure, hold, grant_state, grant_reviewed_by_id, grant_reviewed_by_name,
+                 grant_reviewed_at)
+                 VALUES ('p1', 1, 1, 1, 'rate_limited', 'quota', 'approved', 'a1', 'Admin', 1);
+             DELETE FROM auth_users WHERE id = 'a1';",
+        )
+        .expect("a sync is kept");
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT grant_state || ':' || COALESCE(grant_reviewed_by_id, '-') \
+             FROM acquire_playlist_syncs",
+            []
+        ),
+        ["approved:-"],
+        "the grant outlives its reviewer's account"
+    );
+    for refused in [
+        "UPDATE acquire_playlist_syncs SET failure = 'boom'",
+        "UPDATE acquire_playlist_syncs SET hold = 'disk'",
+        "UPDATE acquire_playlist_syncs SET grant_state = 'maybe'",
+        "UPDATE acquire_playlist_syncs SET enabled = 2",
+        "UPDATE acquire_playlist_syncs SET snapshot_id = ''",
+    ] {
+        assert!(connection.execute_batch(refused).is_err(), "{refused}");
+    }
+    connection
+        .execute_batch("DELETE FROM catalog_playlists WHERE id = 'p1'")
+        .unwrap();
+    assert_eq!(
+        scalar(&connection, "SELECT COUNT(*) FROM acquire_playlist_syncs"),
+        0,
+        "a sync goes with its playlist"
+    );
+}
+
+/// 0172 adds the weekly sets, their picks and the set day, empty, and
+/// changes nothing else. A week holds one set, a pick needs its set and
+/// goes with it, the closed lists hold only their enums' values, and an
+/// account's rows go with it.
+#[test]
+fn weekly_sets_upgrade_adds_three_empty_tables() {
+    let dir = ScratchDir::new("weekly-sets-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 172)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 171);
+    connection
+        .execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at)
+                 VALUES ('u1', 'One', 1), ('u2', 'Two', 1);",
+        )
+        .unwrap();
+    let before_schema = schema_rows(&connection);
+    let users = table_rows(&connection, "auth_users", "rowid, *");
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .execute_batch("PRAGMA foreign_keys = ON")
+        .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 172);
+    assert_eq!(table_rows(&connection, "auth_users", "rowid, *"), users);
+    let added = [
+        "catalog_weekly_sets",
+        "catalog_weekly_set_picks",
+        "catalog_discover_prefs",
+    ];
+    let mut after_schema = schema_rows(&connection);
+    for table in added {
+        let table_sql = after_schema
+            .iter()
+            .find(|(_, name, _, _)| name == table)
+            .and_then(|(_, _, _, sql)| sql.clone());
+        assert!(
+            table_sql
+                .as_deref()
+                .is_some_and(|sql| sql.ends_with("STRICT")),
+            "{table}: {table_sql:?}"
+        );
+        assert_eq!(
+            scalar(&connection, &format!("SELECT COUNT(*) FROM {table}")),
+            0,
+            "{table} starts empty"
+        );
+    }
+    after_schema.retain(|(_, _, table, _)| !added.contains(&table.as_str()));
+    assert_eq!(after_schema, before_schema, "nothing else changes");
+
+    let set = |user: &str| {
+        format!(
+            "INSERT INTO catalog_weekly_sets (user_id, week_start_at, built_at, short_reason,
+                 plays_counted, seeds, shelf_artists, shelf_albums, linked, tastes)
+                 VALUES ('{user}', 1, 2, 'rest_known', 3, 1, 0, 0, 0, '{{}}');"
+        )
+    };
+    let pick = |user: &str, no: i64| {
+        format!(
+            "INSERT INTO catalog_weekly_set_picks (user_id, week_start_at, pick_no,
+                 release_group_mbid_lower, release_group_mbid, title, artist_mbid, artist_name,
+                 reason_line, evidence)
+                 VALUES ('{user}', 1, {no}, 'rg', 'RG', 'Album', 'a', 'Someone',
+                 'Close to Someone.', '{{}}');"
+        )
+    };
+    connection
+        .execute_batch(
+            &[
+                set("u1"),
+                set("u2"),
+                pick("u1", 1),
+                pick("u2", 1),
+                "INSERT INTO catalog_discover_prefs (user_id, set_day, updated_at)
+                     VALUES ('u1', 'monday', 1);
+                 INSERT INTO catalog_discover_prefs (user_id, updated_at) VALUES ('u2', 1);"
+                    .to_owned(),
+            ]
+            .concat(),
+        )
+        .expect("sets, picks and set days are stored");
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT set_day FROM catalog_discover_prefs ORDER BY user_id",
+            []
+        ),
+        ["monday", "friday"],
+        "no day chosen is Friday"
+    );
+    for refused in [
+        set("u1"),
+        pick("u1", 1),
+        pick("u1", 9),
+        pick("nobody", 2),
+        "INSERT INTO catalog_weekly_set_picks (user_id, week_start_at, pick_no,
+             release_group_mbid_lower, release_group_mbid, title, artist_mbid, artist_name,
+             reason_line, evidence)
+             VALUES ('u1', 7, 1, 'rg', 'RG', 'Album', 'a', 'Someone', 'x', '{}')"
+            .to_owned(),
+        "UPDATE catalog_weekly_sets SET short_reason = 'tired'".to_owned(),
+        "UPDATE catalog_discover_prefs SET set_day = 'someday'".to_owned(),
+        "UPDATE catalog_weekly_sets SET linked = 2".to_owned(),
+    ] {
+        assert!(connection.execute_batch(&refused).is_err(), "{refused}");
+    }
+    connection
+        .execute("DELETE FROM catalog_weekly_sets WHERE user_id = 'u2'", [])
+        .unwrap();
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT user_id FROM catalog_weekly_set_picks",
+            []
+        ),
+        ["u1"],
+        "a pick goes with its set"
+    );
+    connection
+        .execute("DELETE FROM auth_users WHERE id = 'u1'", [])
+        .unwrap();
+    for table in added {
+        assert_eq!(
+            scalar(
+                &connection,
+                &format!("SELECT COUNT(*) FROM {table} WHERE user_id = 'u1'")
+            ),
+            0,
+            "{table}: an account's rows go with it"
+        );
+    }
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT user_id FROM catalog_discover_prefs",
+            []
+        ),
+        ["u2"],
+        "and only its own"
+    );
+}
+
+/// 0173 drops the loop liveness table, rows and all, and changes nothing
+/// else: the supervisor keeps that state in memory.
+#[test]
+fn durable_loops_upgrade_drops_the_table() {
+    let dir = ScratchDir::new("drop-durable-loops-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 173)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 172);
+    connection
+        .execute_batch(
+            "INSERT INTO durable_loops (name, state, last_heartbeat_at, last_error, updated_at)
+                 VALUES ('wal-checkpoint', 'running', 5, NULL, 5),
+                        ('precache', 'failed', 6, 'PANICKED', 6);
+             INSERT INTO auth_users (id, display_name, created_at) VALUES ('u1', 'One', 1);",
+        )
+        .unwrap();
+    let mut before_schema = schema_rows(&connection);
+    let users = table_rows(&connection, "auth_users", "rowid, *");
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 173);
+    assert_eq!(table_rows(&connection, "auth_users", "rowid, *"), users);
+    before_schema.retain(|(_, _, table, _)| table != "durable_loops");
+    assert_eq!(
+        schema_rows(&connection),
+        before_schema,
+        "the table is gone and nothing else changes"
+    );
+}
+
+/// 0174 fills `local_albums.primary_format` from each album's indexed
+/// tracks: the most common codec (ALAC for an m4a file with a bit depth,
+/// the first by name on a tie), lowercased, and NULL for an album with no
+/// indexed track.
+#[test]
+fn album_primary_format_upgrade_backfills_every_album() {
+    let dir = ScratchDir::new("album-primary-format-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 174)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 173);
+    let album = |id: &str| {
+        format!(
+            "INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, \
+             album_artist_name, album_artist_name_folded, album_artist_id, year, \
+             grouping_source, created_at, updated_at) VALUES ('{id}', 'root', 'k-{id}', '{id}', \
+             '{id}', 'A', 'a', 'artist', 2000, 'automatic', 1, 1);"
+        )
+    };
+    let track = |id: &str, album: &str, format: &str, depth: &str, availability: &str| {
+        format!(
+            "INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, \
+             path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, \
+             album_title, album_title_folded, file_format, bit_depth, availability, \
+             ingest_source, imported_at, membership_source) VALUES ('{id}', '{album}', 'root', \
+             '/m/{id}', '{id}', 'h-{id}', 1, 1, 'r', 'T', 't', 'X', 'x', '{format}', {depth}, \
+             '{availability}', 'scan', 1, 'automatic');"
+        )
+    };
+    let seed = [
+        "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, \
+         updated_at) VALUES ('artist', 'A', 'a', 'group', 1, 1);"
+            .to_owned(),
+        album("lossless"),
+        track("l1", "lossless", "flac", "16", "indexed"),
+        track("l2", "lossless", "flac", "16", "indexed"),
+        track("l3", "lossless", "mp3", "NULL", "indexed"),
+        track("l4", "lossless", "mp3", "NULL", "missing"),
+        track("l5", "lossless", "mp3", "NULL", "missing"),
+        album("apple"),
+        track("p1", "apple", "m4a", "24", "indexed"),
+        track("p2", "apple", "m4a", "NULL", "indexed"),
+        track("p3", "apple", "m4a", "16", "indexed"),
+        album("tied"),
+        track("t1", "tied", "ogg", "NULL", "indexed"),
+        track("t2", "tied", "mp3", "NULL", "indexed"),
+        album("gone"),
+        track("g1", "gone", "flac", "16", "missing"),
+        album("empty"),
+    ]
+    .concat();
+    connection.execute_batch(&seed).unwrap();
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 174);
+    let formats: Vec<(String, Option<String>)> = connection
+        .prepare("SELECT id, primary_format FROM local_albums ORDER BY rowid")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let named = |id: &str, format: Option<&str>| (id.to_owned(), format.map(str::to_owned));
+    assert_eq!(
+        formats,
+        [
+            named("lossless", Some("flac")),
+            named("apple", Some("alac")),
+            named("tied", Some("mp3")),
+            named("gone", None),
+            named("empty", None),
+        ]
+    );
+}
+
+/// 0175 gives loudness rows where the sound starts, fades out and ends,
+/// and the measurement version: every row measured before keeps each of
+/// its values, reads no edges and is version 1, and nothing else changes.
+/// Edges are all set or none, in order, and only on a measured row.
+#[test]
+fn loudness_edges_upgrade_reads_old_rows_as_version_one() {
+    let dir = ScratchDir::new("loudness-edges-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 175)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    assert_eq!(
+        scalar(&connection, "PRAGMA user_version"),
+        MIGRATIONS[at - 1].version
+    );
+    connection
+        .execute_batch(
+            "INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded,
+                 album_artist_id, grouping_source, created_at, updated_at)
+             VALUES ('a', 'r', 'k', 'A', 'a', '00000000-0000-4000-8000-000000000002',
+                 'automatic', 1, 1);
+             INSERT INTO local_tracks (id, local_album_id, root_id, file_path,
+                 relative_path, path_hash, file_size_bytes, file_mtime_ns,
+                 stat_revision, title, title_folded, album_title, album_title_folded,
+                 file_format, ingest_source, imported_at, membership_source)
+             VALUES ('t1', 'a', 'r', '/m/1', '1', '1', 1, 1, '1:1', 'T', 't', 'A', 'a',
+                     'flac', 'scan', 1, 'automatic'),
+                 ('t2', 'a', 'r', '/m/2', '2', '2', 1, 1, '2:2', 'T', 't', 'A', 'a',
+                     'flac', 'scan', 1, 'automatic');
+             INSERT INTO library_loudness_measurements
+                 (local_track_id, stat_revision, outcome, peak, blocks, measured_at)
+             VALUES ('t1', '1:1', 'measured', 0.5, x'01', 1),
+                 ('t2', '2:2', 'unmeasurable', NULL, NULL, 2);",
+        )
+        .unwrap();
+    let before_schema = schema_rows(&connection);
+    let before = table_rows(&connection, "library_loudness_measurements", "rowid, *");
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 175);
+    let rows = table_rows(&connection, "library_loudness_measurements", "rowid, *");
+    let old: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            row.strip_suffix("|Null|Null|Null|Integer(1)")
+                .unwrap_or_else(|| panic!("an old row reads no edges at version 1: {row}"))
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(old, before, "the old rows keep every value");
+    let mut after_schema = schema_rows(&connection);
+    after_schema.retain(|(_, name, _, _)| name != "library_loudness_measurements");
+    let mut unchanged = before_schema.clone();
+    unchanged.retain(|(_, name, _, _)| name != "library_loudness_measurements");
+    assert_eq!(after_schema, unchanged, "nothing else changes");
+
+    connection
+        .execute_batch(
+            "UPDATE library_loudness_measurements SET sound_start_ms = 0,
+                 fade_start_ms = 180000, sound_end_ms = 190000, measure_version = 2
+             WHERE local_track_id = 't1'",
+        )
+        .expect("a measured row keeps its edges");
+    for refused in [
+        "UPDATE library_loudness_measurements SET sound_start_ms = 0, fade_start_ms = 1,
+             sound_end_ms = 2 WHERE local_track_id = 't2'",
+        "UPDATE library_loudness_measurements SET fade_start_ms = NULL
+             WHERE local_track_id = 't1'",
+        "UPDATE library_loudness_measurements SET sound_start_ms = 185000
+             WHERE local_track_id = 't1'",
+        "UPDATE library_loudness_measurements SET fade_start_ms = 195000
+             WHERE local_track_id = 't1'",
+        "UPDATE library_loudness_measurements SET sound_start_ms = -1
+             WHERE local_track_id = 't1'",
+        "UPDATE library_loudness_measurements SET measure_version = 0
+             WHERE local_track_id = 't1'",
+    ] {
+        assert!(connection.execute_batch(refused).is_err(), "{refused}");
+    }
+}
+
 /// 0146 adds the table of recycle bin paths v2 used, empty, and changes
 /// nothing else: only an upgrade from v2 records a path in it.
 #[test]
@@ -1878,6 +4470,1169 @@ fn artist_join_undo_upgrade_keeps_the_action_log() {
     );
 }
 
+/// 0176 adds the lists on rotation and their switch, empty, and changes
+/// nothing else. A person has one row an idea, an idea outside the list is
+/// refused, a playlist is one list at most and its delete leaves the row
+/// with no playlist, and an account's rows go with it.
+#[test]
+fn rotation_lists_upgrade_adds_two_empty_tables() {
+    let dir = ScratchDir::new("rotation-lists-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 176)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 175);
+    connection
+        .execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at)
+                 VALUES ('u1', 'One', 1), ('u2', 'Two', 1);
+             INSERT INTO catalog_playlists (id, name, created_at, updated_at, user_id)
+                 VALUES ('p1', 'Lossless', 1, 1, 'u1'), ('p2', 'Deep cuts', 1, 1, 'u2');",
+        )
+        .unwrap();
+    let before_schema = schema_rows(&connection);
+    let playlists = table_rows(&connection, "catalog_playlists", "rowid, *");
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .execute_batch("PRAGMA foreign_keys = ON")
+        .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 176);
+    assert_eq!(
+        table_rows(&connection, "catalog_playlists", "rowid, *"),
+        playlists
+    );
+    let added = ["catalog_rotation_lists", "catalog_rotation_prefs"];
+    let mut after_schema = schema_rows(&connection);
+    for table in added {
+        let table_sql = after_schema
+            .iter()
+            .find(|(_, name, _, _)| name == table)
+            .and_then(|(_, _, _, sql)| sql.clone());
+        assert!(
+            table_sql
+                .as_deref()
+                .is_some_and(|sql| sql.ends_with("STRICT")),
+            "{table}: {table_sql:?}"
+        );
+        assert_eq!(
+            scalar(&connection, &format!("SELECT COUNT(*) FROM {table}")),
+            0,
+            "{table} starts empty"
+        );
+    }
+    after_schema.retain(|(_, _, table, _)| !added.contains(&table.as_str()));
+    assert_eq!(after_schema, before_schema, "nothing else changes");
+
+    connection
+        .execute_batch(
+            "INSERT INTO catalog_rotation_lists (user_id, idea, playlist_id, match_count,
+                 last_live_at, checked_at) VALUES ('u1', 'lossless', 'p1', 30, 5, 5);
+             INSERT INTO catalog_rotation_lists (user_id, idea, decade, match_count)
+                 VALUES ('u1', 'decade', 1990, 25);
+             INSERT INTO catalog_rotation_lists (user_id, idea, playlist_id)
+                 VALUES ('u2', 'deep_cuts', 'p2');
+             INSERT INTO catalog_rotation_prefs (user_id, enabled, updated_at)
+                 VALUES ('u2', 0, 1);",
+        )
+        .expect("lists and a switch are stored");
+    for refused in [
+        "INSERT INTO catalog_rotation_lists (user_id, idea) VALUES ('u1', 'lossless')",
+        "INSERT INTO catalog_rotation_lists (user_id, idea) VALUES ('u1', 'mood')",
+        "INSERT INTO catalog_rotation_lists (user_id, idea, playlist_id)
+             VALUES ('u1', 'five_stars', 'p1')",
+        "INSERT INTO catalog_rotation_lists (user_id, idea) VALUES ('nobody', 'lossless')",
+        "UPDATE catalog_rotation_lists SET decade = 1995 WHERE idea = 'decade'",
+        "UPDATE catalog_rotation_lists SET pinned = 2",
+        "UPDATE catalog_rotation_prefs SET enabled = 2",
+    ] {
+        assert!(connection.execute_batch(refused).is_err(), "{refused}");
+    }
+    connection
+        .execute("DELETE FROM catalog_playlists WHERE id = 'p1'", [])
+        .unwrap();
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT idea || ' ' || COALESCE(playlist_id, '-') || ' ' || last_live_at
+                 FROM catalog_rotation_lists WHERE user_id = 'u1' AND idea = 'lossless'",
+            []
+        ),
+        ["lossless - 5"],
+        "a deleted list keeps its row and when it was live"
+    );
+    connection
+        .execute("DELETE FROM auth_users WHERE id = 'u2'", [])
+        .unwrap();
+    for table in added {
+        assert_eq!(
+            scalar(
+                &connection,
+                &format!("SELECT COUNT(*) FROM {table} WHERE user_id = 'u2'")
+            ),
+            0,
+            "{table}: an account's rows go with it"
+        );
+    }
+}
+
+/// 0177 adds the artists people named as ones they love, empty, and
+/// changes nothing else. A second row for one person and artist, or a row
+/// for no account, is refused, and an account's list goes with it.
+#[test]
+fn stated_artists_upgrade_adds_one_empty_table() {
+    let dir = ScratchDir::new("stated-artists-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 177)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 176);
+    connection
+        .execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at)
+                 VALUES ('u1', 'One', 1), ('u2', 'Two', 1);",
+        )
+        .unwrap();
+    let before_schema = schema_rows(&connection);
+    let users = table_rows(&connection, "auth_users", "rowid, *");
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 177);
+    assert_eq!(table_rows(&connection, "auth_users", "rowid, *"), users);
+    let mut after_schema = schema_rows(&connection);
+    let added = "catalog_stated_artists";
+    let table_sql = after_schema
+        .iter()
+        .find(|(_, name, _, _)| name == added)
+        .and_then(|(_, _, _, sql)| sql.clone());
+    assert!(
+        table_sql
+            .as_deref()
+            .is_some_and(|sql| sql.ends_with("STRICT")),
+        "{table_sql:?}"
+    );
+    assert_eq!(
+        scalar(&connection, "SELECT COUNT(*) FROM catalog_stated_artists"),
+        0,
+        "the list starts empty"
+    );
+    after_schema.retain(|(_, _, table, _)| table != added);
+    assert_eq!(after_schema, before_schema, "nothing else changes");
+
+    connection
+        .execute_batch(
+            "PRAGMA foreign_keys = ON;
+             INSERT INTO catalog_stated_artists (user_id, artist_mbid_lower, artist_mbid,
+                 artist_name, stated_at)
+                 VALUES ('u1', 'a', 'A', 'Someone', 1), ('u2', 'a', 'A', 'Someone', 1);",
+        )
+        .expect("the list is stored");
+    for refused in [
+        "INSERT INTO catalog_stated_artists (user_id, artist_mbid_lower, artist_mbid, \
+         artist_name, stated_at) VALUES ('u1', 'a', 'A', 'Someone', 2)",
+        "INSERT INTO catalog_stated_artists (user_id, artist_mbid_lower, artist_mbid, \
+         artist_name, stated_at) VALUES ('nobody', 'a', 'A', 'Someone', 1)",
+    ] {
+        assert!(connection.execute_batch(refused).is_err(), "{refused}");
+    }
+    connection
+        .execute("DELETE FROM auth_users WHERE id = 'u1'", [])
+        .unwrap();
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT user_id FROM catalog_stated_artists",
+            []
+        ),
+        ["u2"],
+        "an account's list goes with it, and only its own"
+    );
+}
+
+/// 0178 rebuilds the page cache with the three kinds left. Home's rows, the
+/// Daily Mixes and a Discover page of today's shape are copied with their
+/// rowids; the queue deck's rows, the Top Picks memo and a Discover page
+/// that would not read (from before the weekly set, naming a section that
+/// left, or not JSON) are dropped. An album that only shares a gone key's
+/// name keeps its page, and nothing else in the schema changes.
+#[test]
+fn cached_page_kinds_upgrade_keeps_the_live_rows() {
+    let dir = ScratchDir::new("cached-page-kinds-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 178)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    let page = |sections: &str, skipped: &str| {
+        format!(
+            r#"{{"page": {{"sections": [{sections}], "section_states": [],
+                "weekly_set_enabled": true, "service_prompts": [], "genre_artwork": {{}},
+                "genre_artwork_schema_version": "v2", "refreshing": false}},
+                "skipped": [{skipped}]}}"#
+        )
+    };
+    let radio = r#"{"key": "radio_sections", "zone": "made_for_you",
+        "content": {"shape": "shelves", "shelves": []}}"#;
+    let titled = r#"{"key": "radio_sections", "zone": "made_for_you", "content": {"shape":
+        "shelves", "shelves": [{"title": "rediscover", "type": "albums", "items": [{"kind":
+        "album", "title": "top_picks"}]}]}}"#;
+    let chart = r#"{"key": "lastfm_weekly_album_chart", "zone": "trending_now",
+        "content": {"shape": "shelf", "shelf": {"title": "Chart", "type": "albums",
+        "items": []}}}"#;
+    let before_weekly = r#"{"page": {"sections": [], "discover_queue_enabled": true}}"#;
+    let rows = [
+        ("u1", "discover", page(radio, r#""genre_list""#)),
+        ("u2", "discover", page(titled, "")),
+        ("u3", "discover", page(chart, "")),
+        ("u4", "discover", page(radio, r#""top_picks""#)),
+        ("u5", "discover", before_weekly.to_owned()),
+        ("u6", "discover", "not json".to_owned()),
+        (
+            "u1",
+            "home",
+            r#"{"sections": [], "skipped": []}"#.to_owned(),
+        ),
+        ("u1", "daily_mixes", "[]".to_owned()),
+        ("u1", "queue", "{}".to_owned()),
+        ("u1", "top_picks", "{}".to_owned()),
+    ];
+    connection
+        .execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at) VALUES ('u1', 'One', 1),
+                 ('u2', 'Two', 1), ('u3', 'Three', 1), ('u4', 'Four', 1), ('u5', 'Five', 1),
+                 ('u6', 'Six', 1);",
+        )
+        .unwrap();
+    for (user, kind, payload) in &rows {
+        connection
+            .execute(
+                "INSERT INTO catalog_cached_pages (user_id, page, source, listenbrainz,
+                     lastfm, payload, built_at) VALUES (?1, ?2, 'source', 1, 0,
+                     CAST(?3 AS BLOB), 5)",
+                rusqlite::params![user, kind, payload],
+            )
+            .unwrap();
+    }
+    let columns = "rowid, user_id, page, source, listenbrainz, lastfm, \
+        CAST(payload AS TEXT), built_at";
+    // In insert order: u1's and u2's Discover pages, u1's Home and mixes.
+    let kept: Vec<String> = table_rows(&connection, "catalog_cached_pages", columns)
+        .into_iter()
+        .enumerate()
+        .filter(|(at, _)| [0, 1, 6, 7].contains(at))
+        .map(|(_, row)| row)
+        .collect();
+    let before_schema = schema_rows(&connection);
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .execute_batch("PRAGMA foreign_keys = ON")
+        .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 178);
+    assert_eq!(
+        table_rows(&connection, "catalog_cached_pages", columns),
+        kept
+    );
+    let mut after_schema = schema_rows(&connection);
+    let table_sql = after_schema
+        .iter()
+        .find(|(_, name, _, _)| name == "catalog_cached_pages")
+        .and_then(|(_, _, _, sql)| sql.clone())
+        .unwrap();
+    assert!(
+        table_sql.contains("CHECK (page IN ('discover', 'home', 'daily_mixes'))")
+            && table_sql.ends_with("STRICT"),
+        "{table_sql}"
+    );
+    let cache_rows = |rows: &mut Vec<(String, String, String, Option<String>)>| {
+        rows.retain(|(_, _, table, _)| table != "catalog_cached_pages");
+    };
+    let mut before_schema = before_schema;
+    cache_rows(&mut before_schema);
+    cache_rows(&mut after_schema);
+    assert_eq!(after_schema, before_schema, "nothing else changes");
+
+    for refused in [
+        "INSERT INTO catalog_cached_pages (user_id, page, source, listenbrainz, lastfm,
+             payload, built_at) VALUES ('u2', 'queue', 's', 0, 0, X'00', 1)",
+        "INSERT INTO catalog_cached_pages (user_id, page, source, listenbrainz, lastfm,
+             payload, built_at) VALUES ('nobody', 'home', 's', 0, 0, X'00', 1)",
+    ] {
+        assert!(connection.execute_batch(refused).is_err(), "{refused}");
+    }
+    connection
+        .execute("DELETE FROM auth_users WHERE id = 'u1'", [])
+        .unwrap();
+    assert_eq!(
+        texts(&connection, "SELECT user_id FROM catalog_cached_pages", []),
+        ["u2"],
+        "an account's pages go with it"
+    );
+}
+
+/// 0179 carries the Discover section switches over this release's changes: a
+/// deck switched off is the week switched off, the two renames keep their
+/// switch, New from your artists is off only for a person who had both of
+/// the sections it replaces off, Milestone Anniversaries' switch moves to
+/// Home, and the switches of sections that left are gone. A rename that
+/// meets a row already under its new key keeps that row, and every other
+/// row is unchanged.
+#[test]
+fn section_switches_upgrade_carries_each_change() {
+    let dir = ScratchDir::new("section-switches-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 179)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    let mut seed = String::from(
+        "INSERT INTO auth_users (id, display_name, created_at) VALUES ('u1', 'One', 1),
+             ('u2', 'Two', 1), ('u3', 'Three', 1), ('u4', 'Four', 1);",
+    );
+    for (user, page, key, enabled, at) in [
+        ("u1", "discover", "discover_queue", 0, 1),
+        ("u1", "discover", "missing_essentials", 0, 2),
+        ("u1", "discover", "rediscover", 0, 3),
+        ("u1", "discover", "fresh_releases", 0, 4),
+        ("u1", "discover", "new_from_followed", 0, 5),
+        ("u1", "discover", "anniversaries", 0, 6),
+        ("u1", "discover", "top_picks", 0, 7),
+        ("u1", "discover", "listeners_like_you", 0, 7),
+        ("u1", "discover", "because_you_listen_to", 0, 7),
+        ("u1", "discover", "artists_you_might_like", 0, 7),
+        ("u1", "discover", "popular_in_your_genres", 0, 7),
+        ("u1", "discover", "unexplored_genres", 0, 7),
+        ("u1", "discover", "globally_trending", 0, 7),
+        ("u1", "discover", "lastfm_recent_scrobbles", 0, 7),
+        ("u1", "discover", "lastfm_weekly_artist_chart", 0, 7),
+        ("u1", "discover", "lastfm_weekly_album_chart", 0, 7),
+        ("u1", "discover", "genre_list", 0, 8),
+        ("u1", "home", "popular_albums", 0, 9),
+        ("u1", "sidebar", "youtube", 0, 9),
+        ("u2", "discover", "fresh_releases", 0, 10),
+        ("u3", "discover", "fresh_releases", 1, 11),
+        ("u3", "discover", "new_from_followed", 0, 12),
+        ("u4", "discover", "discover_queue", 0, 13),
+        ("u4", "discover", "weekly_set", 1, 14),
+        ("u4", "discover", "anniversaries", 0, 15),
+        ("u4", "home", "anniversaries", 1, 16),
+        ("u4", "home", "discover_queue", 0, 17),
+    ] {
+        seed += &format!(
+            "INSERT INTO app_section_prefs (user_id, page, section_key, enabled, updated_at)
+                 VALUES ('{user}', '{page}', '{key}', {enabled}, {at});"
+        );
+    }
+    connection.execute_batch(&seed).unwrap();
+    let before_schema = schema_rows(&connection);
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 179);
+    assert_eq!(schema_rows(&connection), before_schema, "no schema change");
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT user_id || ' ' || page || ' ' || section_key || ' ' || enabled || ' '
+                 || updated_at FROM app_section_prefs ORDER BY user_id, page, section_key",
+            []
+        ),
+        [
+            "u1 discover from_your_shelves 0 3",
+            "u1 discover gaps_in_your_artists 0 2",
+            "u1 discover genre_list 0 8",
+            "u1 discover new_from_your_artists 0 5",
+            "u1 discover weekly_set 0 1",
+            "u1 home anniversaries 0 6",
+            "u1 home popular_albums 0 9",
+            "u1 sidebar youtube 0 9",
+            "u4 discover weekly_set 1 14",
+            "u4 home anniversaries 1 16",
+            "u4 home discover_queue 0 17",
+        ]
+        .map(str::to_owned)
+    );
+}
+
+/// 0180 rebuilds the tunings with "More from this" and "That was a phase"
+/// among the kinds, and a group's anchor and name for a statement about a
+/// whole group. Every row carries across, rowid and all, with no group; a
+/// kind outside the list, or one of anchor and name without the other, is
+/// refused, and an account's tunings go with it, and only its own.
+#[test]
+fn tuning_statements_upgrade_carries_every_row() {
+    let dir = ScratchDir::new("tuning-statements-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 180)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at)
+                 VALUES ('u1', 'One', 1), ('u2', 'Two', 1);
+             INSERT INTO catalog_discover_tunings (user_id, kind, target, target_name,
+                 created_at)
+                 VALUES ('u1', 'less_from_seed', 's1', 'S1', 5),
+                        ('u1', 'less_from_seed', 's2', 'S2', 6),
+                        ('u2', 'less_from_seed', 's1', 'S1', 7);",
+        )
+        .unwrap();
+    let before = table_rows(&connection, "catalog_discover_tunings", "rowid, *");
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 180);
+    assert_eq!(
+        table_rows(
+            &connection,
+            "catalog_discover_tunings",
+            "rowid, user_id, kind, target, target_name, created_at"
+        ),
+        before,
+        "every row carries across"
+    );
+    assert_eq!(
+        scalar(
+            &connection,
+            "SELECT COUNT(*) FROM catalog_discover_tunings \
+             WHERE group_label IS NOT NULL OR group_anchor_mbid IS NOT NULL"
+        ),
+        0,
+        "no row was about a group"
+    );
+
+    connection
+        .execute_batch(
+            "PRAGMA foreign_keys = ON;
+             INSERT INTO catalog_discover_tunings (user_id, kind, target, target_name,
+                 group_anchor_mbid, group_label, created_at)
+                 VALUES ('u1', 'more_from_seed', 's3', 'S3', NULL, NULL, 8),
+                        ('u1', 'phase', 's4', 'S4', 's4', 'S4', 9),
+                        ('u2', 'phase', 's1', 'S1', NULL, NULL, 9);",
+        )
+        .expect("the new kinds are stored");
+    for refused in [
+        "INSERT INTO catalog_discover_tunings (user_id, kind, target, target_name, created_at) \
+         VALUES ('u1', 'muted', 's', 'S', 1)",
+        "INSERT INTO catalog_discover_tunings (user_id, kind, target, target_name, created_at) \
+         VALUES ('u1', 'phase', 's4', 'S4', 2)",
+        "INSERT INTO catalog_discover_tunings (user_id, kind, target, target_name, created_at) \
+         VALUES ('nobody', 'phase', 's', 'S', 1)",
+        "INSERT INTO catalog_discover_tunings (user_id, kind, target, target_name, \
+         group_label, created_at) VALUES ('u1', 'phase', 's5', 'S5', 'S4', 1)",
+        "INSERT INTO catalog_discover_tunings (user_id, kind, target, target_name, \
+         group_anchor_mbid, created_at) VALUES ('u1', 'phase', 's5', 'S5', 's4', 1)",
+    ] {
+        assert!(connection.execute_batch(refused).is_err(), "{refused}");
+    }
+    connection
+        .execute("DELETE FROM auth_users WHERE id = 'u1'", [])
+        .unwrap();
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT user_id || ' ' || kind FROM catalog_discover_tunings ORDER BY kind",
+            []
+        ),
+        ["u2 less_from_seed", "u2 phase"],
+        "an account's tunings go with it, and only its own"
+    );
+}
+
+/// 0181 rebuilds the kept facts' fetch rows with band links among their
+/// kinds and the pool's paths with what a band-link path holds, and adds
+/// the band links table, empty. Every fetch row and path carries across,
+/// rowid and all, the fetch rows' indexes are made again and nothing else
+/// changes. A band link and a band-link path are stored; a kind, direction,
+/// role or source outside its list, and a member with no name, are
+/// refused; an account's paths still go with it, and only its own.
+#[test]
+fn band_links_upgrade_carries_every_fetch_row_and_path() {
+    let dir = ScratchDir::new("band-links-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 181)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at)
+                 VALUES ('u1', 'One', 1), ('u2', 'Two', 1);
+             INSERT INTO catalog_fact_fetches (artist_mbid, kind, source, outcome, fetched_at,
+                 failing_since_at, failures, due_at, wanted_at, want_order, read_at)
+                 VALUES ('a', 'neighbours', 'listenbrainz_labs', 'found', 1, NULL, 0, 9, NULL,
+                     NULL, 1),
+                        ('a', 'albums', 'musicbrainz', 'failed', NULL, 3, 2, 7, 3, 1, 3),
+                        ('b', 'album_counts', 'listenbrainz', NULL, NULL, NULL, 0, 4, 4, 0, 4);
+             INSERT INTO catalog_discover_candidates (user_id, release_group_mbid_lower,
+                 rank, kind, title, artist_mbid, artist_name, credited_artist_mbids, support,
+                 group_no, group_support)
+                 VALUES ('u1', 'rg', 0, 'new_artist', 'T', 'a', 'A', '[]', 1.0, 0, 1.0),
+                        ('u2', 'rg', 0, 'source_pick', 'T', 'a', 'A', '[]', 0.0, NULL, 0.0);
+             INSERT INTO catalog_discover_candidate_paths (user_id, release_group_mbid_lower,
+                 path_no, kind, source, fetched_at, artist_mbid, artist_name, artist_plays,
+                 artist_weight, artist_albums_owned, link_strength, link_rank, link_of,
+                 named_by_labs, named_by_lastfm, known_credit_mbid, link_closest_new)
+                 VALUES ('u1', 'rg', 0, 'seed', 'listenbrainz_labs', 5, 's', 'S', 3, 1.5, 1,
+                     0.5, 1, 100, 1, 1, 'k', 1),
+                        ('u2', 'rg', 0, 'source', 'listenbrainz', 6, NULL, NULL, NULL, NULL,
+                     NULL, NULL, NULL, NULL, 0, 0, NULL, 0);",
+        )
+        .unwrap();
+    let path_columns = "rowid, user_id, release_group_mbid_lower, path_no, kind, source, \
+        fetched_at, artist_mbid, artist_name, artist_plays, artist_weight, artist_albums_owned, \
+        link_strength, link_rank, link_of, named_by_labs, named_by_lastfm, known_credit_mbid, \
+        link_closest_new";
+    let fetches = table_rows(&connection, "catalog_fact_fetches", "rowid, *");
+    let paths = table_rows(
+        &connection,
+        "catalog_discover_candidate_paths",
+        path_columns,
+    );
+    let rebuilt = ["catalog_fact_fetches", "catalog_discover_candidate_paths"];
+    let mut before_schema = schema_rows(&connection);
+    before_schema.retain(|(_, _, table, _)| !rebuilt.contains(&table.as_str()));
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 181);
+    assert_eq!(
+        table_rows(&connection, "catalog_fact_fetches", "rowid, *"),
+        fetches,
+        "every fetch row carries across"
+    );
+    assert_eq!(
+        table_rows(
+            &connection,
+            "catalog_discover_candidate_paths",
+            path_columns
+        ),
+        paths,
+        "every path carries across"
+    );
+    assert_eq!(
+        scalar(
+            &connection,
+            "SELECT COUNT(*) FROM catalog_discover_candidate_paths \
+             WHERE fact_role IS NOT NULL OR via_mbid IS NOT NULL OR via_name IS NOT NULL \
+             OR fact_artist_name IS NOT NULL"
+        ),
+        0,
+        "no path was a band link"
+    );
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT name FROM sqlite_master WHERE type = 'index' \
+             AND tbl_name = 'catalog_fact_fetches' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            []
+        ),
+        ["catalog_fact_fetches_due", "catalog_fact_fetches_read"]
+    );
+    assert_eq!(
+        scalar(&connection, "SELECT COUNT(*) FROM catalog_band_links"),
+        0
+    );
+    let added = "catalog_band_links";
+    let mut after_schema = schema_rows(&connection);
+    for (_, name, table, sql) in &after_schema {
+        if (rebuilt.contains(&table.as_str()) || table == added) && name == table {
+            assert!(
+                sql.as_deref().is_some_and(|sql| sql.ends_with("STRICT")),
+                "{name}: {sql:?}"
+            );
+        }
+    }
+    after_schema.retain(|(_, _, table, _)| !rebuilt.contains(&table.as_str()) && table != added);
+    assert_eq!(after_schema, before_schema, "nothing else changes");
+
+    connection
+        .execute_batch(
+            "PRAGMA foreign_keys = ON;
+             INSERT INTO catalog_fact_fetches (artist_mbid, kind, source, outcome, fetched_at,
+                 due_at, read_at) VALUES ('a', 'band_links', 'musicbrainz', 'found', 8, 9, 8);
+             INSERT INTO catalog_band_links (artist_mbid, position, kind, direction,
+                 linked_mbid, linked_name, ended)
+                 VALUES ('a', 0, 'member_of_band', 'backward', 'm', 'M', 0),
+                        ('a', 1, 'subgroup', 'forward', 'g', 'G', 1);
+             INSERT INTO catalog_discover_candidate_paths (user_id, release_group_mbid_lower,
+                 path_no, kind, source, fetched_at, artist_mbid, artist_name, artist_plays,
+                 artist_weight, artist_albums_owned, named_by_labs, named_by_lastfm,
+                 fact_role, via_mbid, via_name, fact_artist_name)
+                 VALUES ('u1', 'rg', 1, 'fact', 'musicbrainz', 8, 's', 'S', 3, 1.5, 1, 0, 0,
+                     'shared_member', 'm', 'M', 'A'),
+                        ('u2', 'rg', 1, 'fact', 'musicbrainz', 8, 's', 'S', 3, 1.5, 1, 0, 0,
+                     'member', NULL, NULL, 'A');",
+        )
+        .expect("band links and their paths are stored");
+    for refused in [
+        "INSERT INTO catalog_fact_fetches (artist_mbid, kind, source, due_at, read_at) \
+         VALUES ('a', 'labels', 'musicbrainz', 1, 1)",
+        "INSERT INTO catalog_band_links (artist_mbid, position, kind, direction, linked_mbid, \
+         linked_name, ended) VALUES ('a', 2, 'married', 'forward', 'x', 'X', 0)",
+        "INSERT INTO catalog_band_links (artist_mbid, position, kind, direction, linked_mbid, \
+         linked_name, ended) VALUES ('a', 2, 'founder', 'up', 'x', 'X', 0)",
+        "INSERT INTO catalog_band_links (artist_mbid, position, kind, direction, linked_mbid, \
+         linked_name, ended) VALUES ('a', 2, 'founder', 'forward', 'x', 'X', 2)",
+        "INSERT INTO catalog_discover_candidate_paths (user_id, release_group_mbid_lower, \
+         path_no, kind, source, named_by_labs, named_by_lastfm, fact_role) \
+         VALUES ('u1', 'rg', 2, 'fact', 'musicbrainz', 0, 0, 'friend')",
+        "INSERT INTO catalog_discover_candidate_paths (user_id, release_group_mbid_lower, \
+         path_no, kind, source, named_by_labs, named_by_lastfm) \
+         VALUES ('u1', 'rg', 2, 'fact', 'data_file', 0, 0)",
+        "INSERT INTO catalog_discover_candidate_paths (user_id, release_group_mbid_lower, \
+         path_no, kind, source, named_by_labs, named_by_lastfm, fact_role, via_mbid) \
+         VALUES ('u1', 'rg', 2, 'fact', 'musicbrainz', 0, 0, 'shared_member', 'm')",
+        "INSERT INTO catalog_discover_candidate_paths (user_id, release_group_mbid_lower, \
+         path_no, kind, source, named_by_labs, named_by_lastfm) \
+         VALUES ('u1', 'none', 0, 'fact', 'musicbrainz', 0, 0)",
+    ] {
+        assert!(connection.execute_batch(refused).is_err(), "{refused}");
+    }
+    connection
+        .execute("DELETE FROM auth_users WHERE id = 'u1'", [])
+        .unwrap();
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT user_id || ' ' || kind FROM catalog_discover_candidate_paths ORDER BY kind",
+            []
+        ),
+        ["u2 fact", "u2 source"],
+        "an account's paths go with it, and only its own"
+    );
+}
+
+/// 0182 adds a person's Discover depth and the depth a pool was ordered and
+/// a set dealt at. Everyone kept reads as next door and every pool build and
+/// set kept has none; a value outside the three is refused, and nothing
+/// else changes.
+#[test]
+fn discover_depth_upgrade_reads_everyone_as_next_door() {
+    let dir = ScratchDir::new("discover-depth-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 182)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at)
+                 VALUES ('u1', 'One', 1), ('u2', 'Two', 1);
+             INSERT INTO catalog_discover_prefs (user_id, set_day, updated_at)
+                 VALUES ('u1', 'monday', 5);
+             INSERT INTO catalog_weekly_sets (user_id, week_start_at, built_at, short_reason,
+                 plays_counted, seeds, shelf_artists, shelf_albums, linked, tastes)
+                 VALUES ('u1', 1, 2, NULL, 3, 1, 0, 0, 0, '{}'),
+                        ('u2', 1, 2, 'rest_known', 3, 1, 0, 0, 0, '{}');
+             INSERT INTO catalog_discover_pool_builds (user_id, built_at, incomplete,
+                 waiting_for, seeds_used, neighbours_found, known_left_out, hubs_left_out,
+                 artists_ranked, artists_without_album, new_artist_candidates,
+                 source_pick_candidates, gap_candidates, shelf_candidates, fresh_candidates,
+                 thread_candidates)
+                 VALUES ('u1', 7, 0, '[]', 1, 1, 0, NULL, 1, 0, 1, 0, 0, 0, 0, 0);",
+        )
+        .unwrap();
+    let prefs = table_rows(&connection, "catalog_discover_prefs", "rowid, *");
+    let sets = table_rows(&connection, "catalog_weekly_sets", "rowid, *");
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 182);
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT user_id || ' ' || set_day || ' ' || depth FROM catalog_discover_prefs",
+            []
+        ),
+        ["u1 monday next_door"],
+        "a kept person reads as next door"
+    );
+    assert_eq!(
+        scalar(
+            &connection,
+            "SELECT COUNT(*) FROM catalog_weekly_sets WHERE depth IS NULL"
+        ),
+        2,
+        "a kept set has no depth"
+    );
+    assert_eq!(
+        scalar(
+            &connection,
+            "SELECT COUNT(*) FROM catalog_discover_pool_builds WHERE depth IS NULL"
+        ),
+        1,
+        "a kept pool build has no depth"
+    );
+    let columns = "rowid, user_id, set_day, updated_at, history_wait_from_at";
+    assert_eq!(
+        table_rows(&connection, "catalog_discover_prefs", columns),
+        prefs,
+        "the prefs carry across"
+    );
+    let columns = "rowid, user_id, week_start_at, built_at, short_reason, plays_counted, \
+         history_from_at, history_to_at, seeds, neighbours_found, known_left_out, hubs_left_out, \
+         shelf_artists, shelf_albums, linked, tastes";
+    assert_eq!(
+        table_rows(&connection, "catalog_weekly_sets", columns),
+        sets,
+        "the sets carry across"
+    );
+    connection
+        .execute_batch(
+            "INSERT INTO catalog_discover_prefs (user_id, updated_at) VALUES ('u2', 1);
+             UPDATE catalog_discover_prefs SET depth = 'far_out' WHERE user_id = 'u1';
+             UPDATE catalog_weekly_sets SET depth = 'home_ground' WHERE user_id = 'u2';",
+        )
+        .expect("the three depths are stored");
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT depth FROM catalog_discover_prefs ORDER BY user_id",
+            []
+        ),
+        ["far_out", "next_door"],
+        "no depth chosen is next door"
+    );
+    for refused in [
+        "UPDATE catalog_discover_prefs SET depth = 'deeper'",
+        "UPDATE catalog_discover_prefs SET depth = NULL",
+        "UPDATE catalog_weekly_sets SET depth = 'deeper'",
+        "UPDATE catalog_discover_pool_builds SET depth = 'deeper'",
+    ] {
+        assert!(connection.execute_batch(refused).is_err(), "{refused}");
+    }
+}
+
+/// 0183 adds `library_sound_analyses`, empty on a database that already
+/// holds tracks, and changes nothing else. A row goes with its track; an
+/// analysed row needs its 800-byte vector and 50 tag bytes, any other
+/// outcome has neither, and one track holds a row per analysis version.
+#[test]
+fn sound_analyses_upgrade_adds_one_empty_table() {
+    let dir = ScratchDir::new("sound-analyses-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 183)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded,
+                 album_artist_id, grouping_source, created_at, updated_at)
+             VALUES ('a', 'r', 'k', 'A', 'a', '00000000-0000-4000-8000-000000000002',
+                 'automatic', 1, 1);
+             INSERT INTO local_tracks (id, local_album_id, root_id, file_path,
+                 relative_path, path_hash, file_size_bytes, file_mtime_ns,
+                 stat_revision, title, title_folded, album_title, album_title_folded,
+                 file_format, ingest_source, imported_at, membership_source)
+             VALUES ('t', 'a', 'r', '/m/t', 't', 't', 1, 1, '1:1', 'T', 't', 'A', 'a',
+                 'flac', 'scan', 1, 'automatic');",
+        )
+        .unwrap();
+    let tracks = table_rows(&connection, "local_tracks", "rowid, *");
+    let before = schema_rows(&connection);
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 183);
+    let mut after = schema_rows(&connection);
+    assert!(
+        before.iter().all(|row| after.contains(row)),
+        "nothing else changes"
+    );
+    after.retain(|row| !before.contains(row));
+    assert_eq!(
+        after
+            .iter()
+            .map(|(kind, name, table, _)| (kind.as_str(), name.as_str(), table.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "index",
+                "sqlite_autoindex_library_sound_analyses_1",
+                "library_sound_analyses"
+            ),
+            ("table", "library_sound_analyses", "library_sound_analyses"),
+        ]
+    );
+    assert!(
+        after[1]
+            .3
+            .as_deref()
+            .is_some_and(|sql| sql.ends_with("STRICT")),
+        "{:?}",
+        after[1].3
+    );
+    assert_eq!(table_rows(&connection, "local_tracks", "rowid, *"), tracks);
+    assert_eq!(
+        scalar(&connection, "SELECT COUNT(*) FROM library_sound_analyses"),
+        0,
+        "the table starts empty"
+    );
+
+    let columns = "(local_track_id, analysis_version, stat_revision, model, outcome, \
+                   vector, tags, analysed_seconds, analysed_at)";
+    connection
+        .execute_batch(&format!(
+            "PRAGMA foreign_keys = ON;
+             INSERT INTO library_sound_analyses {columns}
+             VALUES ('t', 1, '1:1', 'MSD_musicnn', 'analysed', zeroblob(800), zeroblob(50),
+                 240.0, 1);
+             INSERT INTO library_sound_analyses {columns}
+             VALUES ('t', 2, '1:1', 'MSD_musicnn', 'undecodable', NULL, NULL, 0.0, 1);"
+        ))
+        .unwrap();
+    for refused in [
+        "('t', 3, '1:1', 'MSD_musicnn', 'analysed', NULL, zeroblob(50), 1.0, 1)",
+        "('t', 3, '1:1', 'MSD_musicnn', 'analysed', zeroblob(800), NULL, 1.0, 1)",
+        "('t', 3, '1:1', 'MSD_musicnn', 'analysed', zeroblob(799), zeroblob(50), 1.0, 1)",
+        "('t', 3, '1:1', 'MSD_musicnn', 'too_short', zeroblob(800), zeroblob(50), 1.0, 1)",
+        "('t', 3, '1:1', 'MSD_musicnn', 'unreadable', NULL, NULL, 1.0, 1)",
+        "('t', 1, '1:1', 'MSD_musicnn', 'over_time', NULL, NULL, 1.0, 1)",
+    ] {
+        assert!(
+            connection
+                .execute(
+                    &format!("INSERT INTO library_sound_analyses {columns} VALUES {refused}"),
+                    []
+                )
+                .is_err(),
+            "{refused}"
+        );
+    }
+    connection
+        .execute("DELETE FROM local_tracks WHERE id = 't'", [])
+        .unwrap();
+    assert_eq!(
+        scalar(&connection, "SELECT COUNT(*) FROM library_sound_analyses"),
+        0,
+        "deleting the track deletes its rows"
+    );
+}
+
+/// 0184 adds the Daily Mixes' two tables, empty, and rebuilds the page
+/// cache without its mixes memo: Home's rows and a Discover page that does
+/// not name the mixes are copied with their rowids; the memo and a Discover
+/// page holding the mixes in their old shape go. A person's mixes go with
+/// their account, a mix's tracks with their mix, and a track is a library
+/// track or a new one with its reason and album, never both.
+#[test]
+fn daily_mixes_upgrade_adds_two_tables_and_drops_the_memo() {
+    let dir = ScratchDir::new("daily-mixes-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 184)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    let page = |sections: &str| {
+        format!(
+            r#"{{"page": {{"sections": [{sections}], "section_states": [],
+                "weekly_set_enabled": true, "service_prompts": [], "genre_artwork": {{}},
+                "genre_artwork_schema_version": "v2", "refreshing": false}},
+                "skipped": []}}"#
+        )
+    };
+    let radio = r#"{"key": "radio_sections", "zone": "made_for_you",
+        "content": {"shape": "shelves", "shelves": []}}"#;
+    let mixes = r#"{"key": "daily_mixes", "zone": "made_for_you",
+        "content": {"shape": "shelves", "shelves": []}}"#;
+    connection
+        .execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at) VALUES ('u1', 'One', 1),
+                 ('u2', 'Two', 1);",
+        )
+        .unwrap();
+    for (user, kind, payload) in [
+        ("u1", "discover", page(radio)),
+        ("u2", "discover", page(&format!("{radio}, {mixes}"))),
+        (
+            "u1",
+            "home",
+            r#"{"sections": [], "skipped": []}"#.to_owned(),
+        ),
+        ("u1", "daily_mixes", "[]".to_owned()),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO catalog_cached_pages (user_id, page, source, listenbrainz,
+                     lastfm, payload, built_at) VALUES (?1, ?2, 'source', 1, 0,
+                     CAST(?3 AS BLOB), 5)",
+                rusqlite::params![user, kind, payload],
+            )
+            .unwrap();
+    }
+    let columns = "rowid, user_id, page, source, listenbrainz, lastfm, \
+        CAST(payload AS TEXT), built_at";
+    // In insert order: u1's Discover page and Home.
+    let kept: Vec<String> = table_rows(&connection, "catalog_cached_pages", columns)
+        .into_iter()
+        .enumerate()
+        .filter(|(at, _)| [0, 2].contains(at))
+        .map(|(_, row)| row)
+        .collect();
+    let before = schema_rows(&connection);
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .execute_batch("PRAGMA foreign_keys = ON")
+        .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 184);
+    assert_eq!(
+        table_rows(&connection, "catalog_cached_pages", columns),
+        kept
+    );
+    let others = |rows: &[(String, String, String, Option<String>)]| {
+        rows.iter()
+            .filter(|(_, _, table, _)| {
+                ![
+                    "catalog_cached_pages",
+                    "catalog_mixes",
+                    "catalog_mix_tracks",
+                ]
+                .contains(&table.as_str())
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let after = schema_rows(&connection);
+    assert_eq!(others(&after), others(&before), "nothing else changes");
+    for table in [
+        "catalog_cached_pages",
+        "catalog_mixes",
+        "catalog_mix_tracks",
+    ] {
+        let sql = after
+            .iter()
+            .find(|(kind, name, _, _)| kind == "table" && name == table)
+            .and_then(|(_, _, _, sql)| sql.clone())
+            .unwrap();
+        assert!(sql.ends_with("STRICT"), "{sql}");
+    }
+    assert!(
+        after
+            .iter()
+            .any(|(_, name, _, sql)| name == "catalog_cached_pages"
+                && sql
+                    .as_deref()
+                    .is_some_and(|sql| sql.contains("CHECK (page IN ('discover', 'home'))"))),
+        "the memo's kind is gone from the CHECK"
+    );
+    for table in ["catalog_mixes", "catalog_mix_tracks"] {
+        assert_eq!(
+            scalar(&connection, &format!("SELECT COUNT(*) FROM {table}")),
+            0,
+            "{table} starts empty"
+        );
+    }
+
+    let mix = |id: &str, user: &str| {
+        format!(
+            "INSERT INTO catalog_mixes (id, user_id, mix_no, day, built_at, name,
+                 group_anchor_mbid, named_artists, yours_count, new_count)
+             VALUES ('{id}', '{user}', 0, '2026-11-28', 1, 'A and more', 'a', '[]', 1, 1)"
+        )
+    };
+    let track = |mix: &str, position: i64, values: &str| {
+        format!(
+            "INSERT INTO catalog_mix_tracks (mix_id, position, kind, local_track_id,
+                 recording_mbid, release_group_mbid, title, artist_name, artist_mbid,
+                 album_title, reason)
+             VALUES ('{mix}', {position}, {values})"
+        )
+    };
+    connection
+        .execute_batch(&format!(
+            "{}; {}; {}; {};",
+            mix("m1", "u1"),
+            mix("m2", "u2"),
+            track(
+                "m1",
+                0,
+                "'artist', 't1', NULL, NULL, 'T', 'A', NULL, NULL, NULL"
+            ),
+            track(
+                "m1",
+                1,
+                "'new', NULL, 'r', 'g', 'N', 'B', 'b', 'Album', '{}'"
+            ),
+        ))
+        .unwrap();
+    for refused in [
+        mix("m3", "nobody"),
+        track(
+            "m2",
+            0,
+            "'new', 't1', 'r', 'g', 'N', 'B', 'b', 'Album', '{}'",
+        ),
+        track(
+            "m2",
+            0,
+            "'new', NULL, 'r', 'g', 'N', 'B', 'b', 'Album', NULL",
+        ),
+        track(
+            "m2",
+            0,
+            "'new', NULL, 'r', NULL, 'N', 'B', 'b', 'Album', '{}'",
+        ),
+        track(
+            "m2",
+            0,
+            "'sound', NULL, NULL, NULL, 'T', 'A', NULL, NULL, NULL",
+        ),
+        track(
+            "m2",
+            0,
+            "'sound', 't1', NULL, NULL, 'T', 'A', NULL, NULL, '{}'",
+        ),
+        track(
+            "m2",
+            0,
+            "'played', 't1', NULL, NULL, 'T', 'A', NULL, NULL, NULL",
+        ),
+        track(
+            "gone",
+            0,
+            "'artist', 't1', NULL, NULL, 'T', 'A', NULL, NULL, NULL",
+        ),
+    ] {
+        assert!(connection.execute_batch(&refused).is_err(), "{refused}");
+    }
+    connection
+        .execute("DELETE FROM auth_users WHERE id = 'u1'", [])
+        .unwrap();
+    assert_eq!(
+        texts(&connection, "SELECT user_id FROM catalog_mixes", []),
+        ["u2"],
+        "an account's mixes go with it"
+    );
+    assert_eq!(
+        scalar(&connection, "SELECT COUNT(*) FROM catalog_mix_tracks"),
+        0,
+        "a mix's tracks go with it"
+    );
+}
+
+/// 0185 adds whether Discover keeps playlists for a person's apps. Everyone
+/// kept reads as on, a new row is on unless it says otherwise, a value but
+/// 0 or 1 is refused, and the prefs carry across.
+#[test]
+fn discover_app_playlists_upgrade_reads_everyone_as_on() {
+    let dir = ScratchDir::new("discover-app-playlists-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 185)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at)
+                 VALUES ('u1', 'One', 1), ('u2', 'Two', 1);
+             INSERT INTO catalog_discover_prefs (user_id, set_day, depth, updated_at)
+                 VALUES ('u1', 'monday', 'far_out', 5);",
+        )
+        .unwrap();
+    let prefs = table_rows(&connection, "catalog_discover_prefs", "rowid, *");
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 185);
+    let columns = "rowid, user_id, set_day, updated_at, history_wait_from_at, depth";
+    assert_eq!(
+        table_rows(&connection, "catalog_discover_prefs", columns),
+        prefs,
+        "the prefs carry across"
+    );
+    connection
+        .execute_batch(
+            "INSERT INTO catalog_discover_prefs (user_id, updated_at, app_playlists)
+                 VALUES ('u2', 1, 0);",
+        )
+        .expect("a switch turned off is stored");
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT user_id || ' ' || app_playlists FROM catalog_discover_prefs ORDER BY user_id",
+            []
+        ),
+        ["u1 1", "u2 0"],
+        "a kept person reads as on"
+    );
+    for refused in [
+        "UPDATE catalog_discover_prefs SET app_playlists = 2",
+        "UPDATE catalog_discover_prefs SET app_playlists = NULL",
+    ] {
+        assert!(connection.execute_batch(refused).is_err(), "{refused}");
+    }
+}
+
 /// Every foreign key and what deleting its parent does. A rebuild that
 /// drops or changes a key's action, or adds a key, fails here: the list
 /// changes in the same commit, on purpose.
@@ -1892,6 +5647,8 @@ const FOREIGN_KEYS: &[(&str, &str, &str, &str)] = &[
     ("acquire_held_entries", "drop_item_id", "drop_import_items", "CASCADE"),
     ("acquire_held_entries", "user_id", "auth_users", "CASCADE"),
     ("acquire_held_files", "entry_id", "acquire_held_entries", "CASCADE"),
+    ("acquire_playlist_syncs", "grant_reviewed_by_id", "auth_users", "SET NULL"),
+    ("acquire_playlist_syncs", "playlist_id", "catalog_playlists", "CASCADE"),
     ("app_custom_css_saves", "user_id", "auth_users", "CASCADE"),
     ("app_section_prefs", "user_id", "auth_users", "CASCADE"),
     ("app_user_appearances", "user_id", "auth_users", "CASCADE"),
@@ -1903,20 +5660,48 @@ const FOREIGN_KEYS: &[(&str, &str, &str, &str)] = &[
     ("auto_download_approvals", "user_id", "auth_users", "CASCADE"),
     ("catalog_cached_pages", "user_id", "auth_users", "CASCADE"),
     ("catalog_discover_activity", "user_id", "auth_users", "CASCADE"),
+    ("catalog_discover_candidate_paths", "user_id", "auth_users", "CASCADE"),
+    (
+        "catalog_discover_candidate_paths",
+        "user_id, release_group_mbid_lower",
+        "catalog_discover_candidates",
+        "CASCADE",
+    ),
+    ("catalog_discover_candidates", "user_id", "auth_users", "CASCADE"),
+    ("catalog_discover_feedback", "user_id", "auth_users", "CASCADE"),
+    ("catalog_discover_picks", "user_id", "auth_users", "CASCADE"),
+    ("catalog_discover_pool_builds", "user_id", "auth_users", "CASCADE"),
+    ("catalog_discover_prefs", "user_id", "auth_users", "CASCADE"),
+    ("catalog_discover_tunings", "user_id", "auth_users", "CASCADE"),
     ("catalog_event_cities", "user_id", "auth_users", "CASCADE"),
     ("catalog_event_seen_marks", "user_id", "auth_users", "CASCADE"),
-    ("catalog_ignored_releases", "user_id", "auth_users", "CASCADE"),
+    ("catalog_known_release_groups", "user_id", "auth_users", "CASCADE"),
+    ("catalog_later_albums", "user_id", "auth_users", "CASCADE"),
+    ("catalog_mix_tracks", "mix_id", "catalog_mixes", "CASCADE"),
+    ("catalog_mixes", "user_id", "auth_users", "CASCADE"),
     ("catalog_new_release_seen_marks", "user_id", "auth_users", "CASCADE"),
     ("catalog_playlist_covers", "playlist_id", "catalog_playlists", "CASCADE"),
     ("catalog_playlist_members", "playlist_id", "catalog_playlists", "CASCADE"),
     ("catalog_playlist_members", "user_id", "auth_users", "CASCADE"),
+    ("catalog_playlist_source_songs", "entry_id", "catalog_playlist_tracks", "SET NULL"),
+    ("catalog_playlist_source_songs", "playlist_id", "catalog_playlists", "CASCADE"),
     ("catalog_playlist_tracks", "playlist_id", "catalog_playlists", "CASCADE"),
     ("catalog_playlists", "user_id", "auth_users", "CASCADE"),
+    ("catalog_rotation_lists", "playlist_id", "catalog_playlists", "SET NULL"),
+    ("catalog_rotation_lists", "user_id", "auth_users", "CASCADE"),
+    ("catalog_rotation_prefs", "user_id", "auth_users", "CASCADE"),
+    ("catalog_stated_artists", "user_id", "auth_users", "CASCADE"),
+    ("catalog_taste_artists", "user_id", "auth_users", "CASCADE"),
+    ("catalog_taste_builds", "user_id", "auth_users", "CASCADE"),
+    ("catalog_taste_groups", "user_id", "auth_users", "CASCADE"),
     ("catalog_user_favorite_names", "user_id, item_kind, item_id", "catalog_user_favorites", "CASCADE"),
     ("catalog_user_favorites", "user_id", "auth_users", "CASCADE"),
     ("catalog_user_play_marks", "local_track_id", "local_tracks", "CASCADE"),
     ("catalog_user_play_marks", "user_id", "auth_users", "CASCADE"),
     ("catalog_user_ratings", "user_id", "auth_users", "CASCADE"),
+    ("catalog_weekly_set_picks", "user_id", "auth_users", "CASCADE"),
+    ("catalog_weekly_set_picks", "user_id, week_start_at", "catalog_weekly_sets", "CASCADE"),
+    ("catalog_weekly_sets", "user_id", "auth_users", "CASCADE"),
     ("compat_bookmarks", "user_id", "auth_users", "CASCADE"),
     ("compat_play_queue_items", "user_id", "compat_play_queues", "CASCADE"),
     ("compat_play_queues", "user_id", "auth_users", "CASCADE"),
@@ -1974,6 +5759,7 @@ const FOREIGN_KEYS: &[(&str, &str, &str, &str)] = &[
     ("library_identify_reviews", "resolved_by_user_id", "auth_users", "SET NULL"),
     ("library_identity_repair_findings", "job_id", "library_operation_jobs", "CASCADE"),
     ("library_identity_repair_findings", "local_album_id", "local_albums", "RESTRICT"),
+    ("library_loudness_measurements", "local_track_id", "local_tracks", "CASCADE"),
     ("library_management_automatic_queue", "local_album_id", "local_albums", "CASCADE"),
     ("library_management_baseline_purges", "actor_user_id", "auth_users", "SET NULL"),
     ("library_management_baselines", "local_track_id", "local_tracks", "RESTRICT"),
@@ -1996,6 +5782,7 @@ const FOREIGN_KEYS: &[(&str, &str, &str, &str)] = &[
     ("library_play_history", "local_album_id", "local_albums", "RESTRICT"),
     ("library_play_history", "local_artist_id", "local_artists", "RESTRICT"),
     ("library_play_history", "local_track_id", "local_tracks", "RESTRICT"),
+    ("library_play_history", "user_id", "auth_users", "CASCADE"),
     ("library_publish_created_folders", "bundle_id", "library_publish_operations", "CASCADE"),
     ("library_publish_operations", "applied_by_user_id", "auth_users", "SET NULL"),
     ("library_publish_outputs", "bundle_id", "library_publish_operations", "CASCADE"),
@@ -2012,12 +5799,15 @@ const FOREIGN_KEYS: &[(&str, &str, &str, &str)] = &[
     ("library_review_exclusions", "local_track_id", "local_tracks", "CASCADE"),
     ("library_review_exclusions", "review_id", "library_identify_reviews", "CASCADE"),
     ("library_scan_album_moves", "run_id", "library_scan_runs", "CASCADE"),
+    ("library_scan_confirmed_scopes", "confirmed_by_user_id", "auth_users", "SET NULL"),
+    ("library_scan_confirmed_scopes", "run_id", "library_scan_runs", "CASCADE"),
     ("library_scan_failures", "run_id", "library_scan_runs", "CASCADE"),
     ("library_scan_inventory", "local_track_id", "local_tracks", "RESTRICT"),
     ("library_scan_inventory", "run_id", "library_scan_runs", "CASCADE"),
     ("library_scan_run_scopes", "run_id", "library_scan_runs", "CASCADE"),
     ("library_scan_runs", "requested_by_user_id", "auth_users", "SET NULL"),
     ("library_scan_unjudged_tracks", "local_track_id", "local_tracks", "CASCADE"),
+    ("library_sound_analyses", "local_track_id", "local_tracks", "CASCADE"),
     ("library_track_hand_matches", "local_track_id", "local_tracks", "CASCADE"),
     ("library_track_hand_matches", "matched_by_user_id", "auth_users", "SET NULL"),
     ("library_track_management_identity", "local_track_id", "local_tracks", "CASCADE"),
@@ -2058,7 +5848,10 @@ const FOREIGN_KEYS: &[(&str, &str, &str, &str)] = &[
     ("local_track_genres", "local_track_id", "local_tracks", "CASCADE"),
     ("local_track_lyrics", "local_track_id", "local_tracks", "CASCADE"),
     ("local_tracks", "local_album_id", "local_albums", "RESTRICT"),
+    ("media_history_imports", "user_id", "auth_users", "CASCADE"),
+    ("media_imported_listens", "user_id", "auth_users", "CASCADE"),
     ("media_navidrome_folder_preferences", "user_id", "auth_users", "CASCADE"),
+    ("media_playback_events", "user_id", "auth_users", "CASCADE"),
     ("personal_mix_approvals", "reviewed_by_id", "auth_users", "SET NULL"),
     ("personal_mix_approvals", "user_id", "auth_users", "CASCADE"),
     ("request_history", "reviewed_by_id", "auth_users", "SET NULL"),
@@ -2285,6 +6078,64 @@ fn every_table_has_one_owner() {
     assert!(stale.is_empty(), "listed but not in the schema: {stale:?}");
 }
 
+/// Every table with a column whose name ends in `user_id` is named once in
+/// `server/forget-coverage.txt` as forgotten, kept with its reason, or
+/// not personal, and the list names no other table: a new table about a
+/// person fails here until it says what "Forget my history" does to it.
+#[test]
+fn every_personal_table_says_what_forget_does() {
+    let mut listed = BTreeMap::new();
+    for line in include_str!("../../forget-coverage.txt")
+        .lines()
+        .map(str::trim)
+    {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (name, rest) = line.split_once(' ').unwrap_or((line, ""));
+        let (class, reason) = rest.split_once(':').unwrap_or((rest, ""));
+        let class = class.trim();
+        assert!(
+            ["forgotten", "kept", "not_personal"].contains(&class),
+            "{name}: `{class}` is not forgotten, kept or not_personal"
+        );
+        assert_eq!(
+            class == "kept",
+            !reason.trim().is_empty(),
+            "{name}: a kept table gives its reason, and only a kept one"
+        );
+        assert!(
+            listed.insert(name, class).is_none(),
+            "{name} is listed twice"
+        );
+    }
+    let connection = migrated();
+    let personal: Vec<String> = table_names(&connection)
+        .into_iter()
+        .filter(|table| {
+            column_names(&connection, table)
+                .iter()
+                .any(|column| column.ends_with("user_id"))
+        })
+        .collect();
+    let unlisted: Vec<&String> = personal
+        .iter()
+        .filter(|table| !listed.contains_key(table.as_str()))
+        .collect();
+    assert!(
+        unlisted.is_empty(),
+        "not in forget-coverage.txt: {unlisted:?}"
+    );
+    let stray: Vec<&&str> = listed
+        .keys()
+        .filter(|name| !personal.iter().any(|table| table == *name))
+        .collect();
+    assert!(
+        stray.is_empty(),
+        "listed but no such table with a user_id column: {stray:?}"
+    );
+}
+
 /// Every foreign key has an index whose leading columns are the key's
 /// columns: without one, deleting or rekeying a parent row scans the
 /// child table once per row. A primary key or unique index counts; a
@@ -2409,22 +6260,32 @@ fn state_columns() -> Vec<StateColumn> {
     use droppedneedle_acquire::drop_import::store::{DropItemStatus, DropJobSource, DropJobStatus};
     use droppedneedle_acquire::held::store::{EntryOrigin, EntryState, FileState, HeldRoot};
     use droppedneedle_acquire::reason::Reason;
-    use droppedneedle_acquire::requests::batches::models::BatchOutcome;
+    use droppedneedle_acquire::requests::batches::models::{BatchOutcome, BatchSource};
     use droppedneedle_acquire::requests::ledger::{ApprovalState, RequestStatus, WatchKind, WatchState};
     use droppedneedle_acquire::requests::models::RequestKind;
     use droppedneedle_acquire::search_jobs::store::JobStatus;
     use droppedneedle_auth::federated::password_import::HashScheme;
     use droppedneedle_auth::session::store::SessionKind;
     use droppedneedle_auth::users::roles::Role;
+    use droppedneedle_catalog::collections::models::{AlbumPick, FiledKind, SourceAlbumKind};
+    use droppedneedle_catalog::collections::rotation::RotationIdea;
     use droppedneedle_catalog::collections::store::favorites::FavoriteKind;
     use droppedneedle_catalog::collections::store::ratings::RatedKind;
     use droppedneedle_catalog::concerts::matching::{Confidence, TmBasis};
     use droppedneedle_catalog::concerts::models::{ConcertStatus, EventSource};
     use droppedneedle_catalog::concerts::store::CheckOutcome;
     use droppedneedle_catalog::discover::cache::PageKind;
+    use droppedneedle_catalog::discover::engine::candidate::{BandLinkRole, CandidateKind, PathKind, PathSource};
+    use droppedneedle_catalog::discover::listening::band_links::{BandLinkKind, LinkDirection};
+    use droppedneedle_catalog::discover::engine::taste::Trend;
+    use droppedneedle_catalog::discover::feedback::{FeedbackKind, FeedbackTarget};
+    use droppedneedle_catalog::discover::facts::{FactKind, FactSource, ListSource, MeteredSource, Outcome};
+    use droppedneedle_catalog::discover::models::MixTrackKind;
+    use droppedneedle_catalog::discover::record::MadeFrom;
+    use droppedneedle_catalog::discover::tunings::TuningKind;
+    use droppedneedle_catalog::discover::engine::weekly::{Depth, SetDay, ShortReason};
     use droppedneedle_catalog::discover::scheduler::Feature;
     use droppedneedle_compat::jellyfin::ids::IdKind;
-    use droppedneedle_kernel::db::durable::JobState as LoopState;
     use droppedneedle_kernel::jobs::queue::State as QueueState;
     use droppedneedle_kernel::runtime_config::ingest::IngestOutcome;
     use droppedneedle_kernel::runtime_config::sections::ListenSource;
@@ -2444,6 +6305,8 @@ fn state_columns() -> Vec<StateColumn> {
     use droppedneedle_library::identity::DecisionSource;
     use droppedneedle_library::identity::remap::RemapOrigin;
     use droppedneedle_library::jobs::models::Control;
+    use droppedneedle_library::loudness::LoudnessOutcome;
+    use droppedneedle_library::sound::SoundOutcome;
     use droppedneedle_library::jobs::{
         ControlRequest, ManagementPhase, OperationKind, OperationState, WorkState,
     };
@@ -2462,6 +6325,8 @@ fn state_columns() -> Vec<StateColumn> {
     };
     use droppedneedle_library::scan::sqlite_store::retag_pairs::{RetagPairReason, RetagPairState};
     use droppedneedle_library::tags::lyrics::LyricsSource;
+    use droppedneedle_media::history::{HistoryImportSource, HistoryImportState};
+    use droppedneedle_media::playback::events::{PlayClient, PlayEnd, PlayOrigin, PlaySource};
     use droppedneedle_media::playback::ports::Visibility;
     use droppedneedle_media::remotes::folders::FolderMode;
     use droppedneedle_tool::export::sections::{LinkMode, RefKind};
@@ -2482,6 +6347,8 @@ fn state_columns() -> Vec<StateColumn> {
             droppedneedle_acquire::bulk_requests::RunState::as_str,
         ),
         state("acquire_discovery_batch_items", "outcome", &BatchOutcome::ALL, BatchOutcome::as_str),
+        state("acquire_discovery_batches", "made_from", &MadeFrom::ALL, MadeFrom::as_str),
+        state("acquire_discovery_batches", "source", &BatchSource::ALL, BatchSource::as_str),
         state("acquire_held_entries", "origin", &EntryOrigin::ALL, EntryOrigin::as_str),
         state(
             "acquire_want_identities",
@@ -2507,27 +6374,62 @@ fn state_columns() -> Vec<StateColumn> {
         state("request_history", "origin", &DispatchOrigin::ALL, DispatchOrigin::as_str),
         state("request_history", "request_kind", &RequestKind::ALL, RequestKind::as_str),
         state("request_history", "status", &RequestStatus::ALL, RequestStatus::as_str),
+        state("request_history_requesters", "made_from", &MadeFrom::ALL, MadeFrom::as_str),
         state("search_jobs", "status", &JobStatus::ALL, JobStatus::as_str),
         state("wanted_watches", "kind", &WatchKind::ALL, WatchKind::as_str),
         state("wanted_watches", "state", &WatchState::ALL, WatchState::as_str),
         // catalog
         state("catalog_artist_event_checks", "last_status", &CheckOutcome::ALL, CheckOutcome::as_str),
+        state("catalog_artist_neighbours", "source", &ListSource::ALL, ListSource::as_str),
+        state("catalog_background_read_days", "source", &MeteredSource::ALL, MeteredSource::as_str),
+        state("catalog_band_links", "direction", &LinkDirection::ALL, LinkDirection::as_str),
+        state("catalog_band_links", "kind", &BandLinkKind::ALL, BandLinkKind::as_str),
         state("catalog_artist_tm_attractions", "match_basis", &TmBasis::ALL, TmBasis::as_str),
         state("catalog_cached_pages", "page", &PageKind::ALL, PageKind::as_str),
+        state("catalog_mix_tracks", "kind", &MixTrackKind::ALL, MixTrackKind::as_str),
         state("catalog_discover_activity", "feature", &Feature::ALL, Feature::as_str),
+        state("catalog_discover_candidate_paths", "fact_role", &BandLinkRole::ALL, BandLinkRole::as_str),
+        state("catalog_discover_candidate_paths", "kind", &PathKind::ALL, PathKind::as_str),
+        state("catalog_discover_candidate_paths", "source", &PathSource::ALL, PathSource::as_str),
+        state("catalog_discover_candidates", "kind", &CandidateKind::ALL, CandidateKind::as_str),
+        state("catalog_discover_feedback", "kind", &FeedbackKind::ALL, FeedbackKind::as_str),
+        state("catalog_discover_feedback", "made_from", &MadeFrom::ALL, MadeFrom::as_str),
+        state("catalog_discover_feedback", "target", &FeedbackTarget::ALL, FeedbackTarget::as_str),
+        state("catalog_discover_picks", "feedback_kind", &FeedbackKind::ALL, FeedbackKind::as_str),
+        state("catalog_discover_picks", "first_surface", &MadeFrom::ALL, MadeFrom::as_str),
+        state("catalog_discover_picks", "requested_from", &MadeFrom::ALL, MadeFrom::as_str),
+        state("catalog_discover_pool_builds", "depth", &Depth::ALL, Depth::as_str),
+        state("catalog_discover_prefs", "depth", &Depth::ALL, Depth::as_str),
+        state("catalog_discover_prefs", "set_day", &SetDay::ALL, SetDay::as_str),
+        state("catalog_discover_tunings", "kind", &TuningKind::ALL, TuningKind::as_str),
+        state("catalog_fact_fetches", "kind", &FactKind::ALL, FactKind::as_str),
+        state("catalog_fact_fetches", "outcome", &Outcome::ALL, Outcome::as_str),
+        state("catalog_fact_fetches", "source", &FactSource::ALL, FactSource::as_str),
         state("catalog_live_event_feed", "match_confidence", &Confidence::ALL, Confidence::as_str),
         state("catalog_live_event_feed", "source", &EventSource::ALL, EventSource::as_str),
         state("catalog_live_event_feed", "status", &ConcertStatus::ALL, ConcertStatus::as_str),
+        state("catalog_playlist_source_songs", "album_kind", &SourceAlbumKind::ALL, SourceAlbumKind::as_str),
+        state("catalog_playlist_source_songs", "album_pick", &AlbumPick::ALL, AlbumPick::as_str),
+        state("catalog_playlist_source_songs", "filed_kind", &FiledKind::ALL, FiledKind::as_str),
+        state("catalog_rotation_lists", "idea", &RotationIdea::ALL, RotationIdea::as_str),
+        state("catalog_taste_groups", "trend", &Trend::ALL, Trend::as_str),
         state("catalog_user_favorites", "item_kind", &FavoriteKind::ALL, FavoriteKind::as_str),
         state("catalog_user_ratings", "item_kind", &RatedKind::ALL, RatedKind::as_str),
+        state("catalog_weekly_sets", "depth", &Depth::ALL, Depth::as_str),
+        state("catalog_weekly_sets", "short_reason", &ShortReason::ALL, ShortReason::as_str),
         // compat
         state("compat_jellyfin_ids", "kind", &IdKind::ALL, IdKind::as_str),
         // kernel
         state("config_ingests", "outcome", &IngestOutcome::ALL, IngestOutcome::as_str),
         state("durable_jobs", "state", &QueueState::ALL, QueueState::as_str),
-        state("durable_loops", "state", &LoopState::ALL, LoopState::as_str),
         // media
+        state("media_history_imports", "source", &HistoryImportSource::ALL, HistoryImportSource::as_str),
+        state("media_history_imports", "state", &HistoryImportState::ALL, HistoryImportState::as_str),
         state("media_navidrome_folder_preferences", "mode", &FolderMode::ALL, FolderMode::as_str),
+        state("media_playback_events", "came_from", &PlayOrigin::ALL, PlayOrigin::as_str),
+        state("media_playback_events", "client", &PlayClient::ALL, PlayClient::as_str),
+        state("media_playback_events", "ended_by", &PlayEnd::ALL, PlayEnd::as_str),
+        state("media_playback_events", "source", &PlaySource::ALL, PlaySource::as_str),
         state("user_listening_prefs", "now_playing_visibility", &Visibility::ALL, Visibility::as_str),
         state("user_listening_prefs", "primary_music_source", &ListenSource::ALL, ListenSource::as_str),
         // tool
@@ -2599,6 +6501,8 @@ fn state_columns() -> Vec<StateColumn> {
         state("library_identify_jobs", "state", &JobState::ALL, JobState::as_str),
         state("library_identify_reviews", "state", &ReviewState::ALL, ReviewState::as_str),
         state("library_identity_repair_findings", "state", &FindingState::ALL, FindingState::as_str),
+        state("library_loudness_measurements", "outcome", &LoudnessOutcome::ALL, LoudnessOutcome::as_str),
+        state("library_sound_analyses", "outcome", &SoundOutcome::ALL, SoundOutcome::as_str),
         state("library_management_job_snapshots", "mode", &JobMode::ALL, JobMode::as_str),
         state("library_management_job_snapshots", "origin", &Origin::ALL, Origin::as_str),
         state("library_management_job_snapshots", "phase", &ManagementPhase::ALL, ManagementPhase::as_str),
@@ -2661,6 +6565,21 @@ const DOWNLOAD_SOURCE: &str = "a download source; a plugin's is plugin:<name>";
 /// something else, or a set with no end.
 #[rustfmt::skip]
 const NOT_STATE: &[(&str, &str, &str)] = &[
+    (
+        "acquire_playlist_syncs",
+        "failure",
+        "fork: upstream's playlist sync table, which the fork never writes (its own sync is acquire_spotify_playlist_syncs)",
+    ),
+    (
+        "acquire_playlist_syncs",
+        "grant_state",
+        "fork: upstream's playlist sync table, which the fork never writes (its own sync is acquire_spotify_playlist_syncs)",
+    ),
+    (
+        "acquire_playlist_syncs",
+        "hold",
+        "fork: upstream's playlist sync table, which the fork never writes (its own sync is acquire_spotify_playlist_syncs)",
+    ),
     ("acquire_held_files", "source", DOWNLOAD_SOURCE),
     ("auth_oidc_states", "state", "a random sign-in token"),
     ("auto_download_approvals", "source", "a label for what filed the ask, carried from v2 as written"),
@@ -2861,10 +6780,6 @@ fn module_of(path: &str) -> (&str, String) {
     };
     let module = rest.trim_end_matches(".rs").replace('/', "::");
     (folder, format!("{}::{module}", crate_of(folder)))
-}
-
-fn is_sql_file(path: &str) -> bool {
-    path.ends_with("/sql.rs") || path == "src/sql.rs"
 }
 
 /// Declarations written in a `sql.rs`: every `NAME = ...` line, inside the
@@ -3093,7 +7008,9 @@ fn every_registered_statement_prepares() {
 }
 
 /// The registered statements that read every indexed track on purpose:
-/// the library-wide track list and its total, the newest and oldest
+/// the library-wide track list, its total, the key of the track at a
+/// position in it and how many tracks each letter files (each over the
+/// whole filtered list, in its sort order), the newest and oldest
 /// imports, a random pick, the genres and one genre's tracks and total,
 /// the playable totals across every folder, and the player apps' track
 /// lists, totals and unplayed halves over the whole library (one album's
@@ -3107,14 +7024,25 @@ fn every_registered_statement_prepares() {
 /// tracks (the album and recording quality checks and "the library holds
 /// it") walk only because no index covers lowered release-group or
 /// recording ids; the expression indexes that cover them take them off
-/// this list. The library's three: the scan's pass over every indexed track
+/// this list. The library's four: the scan's pass over every indexed track
 /// of a live album, the continuation sweep's walk of every missing track
-/// when no album is named, and the remap sweep over every identified album's
-/// tracks.
-/// Discover's four: radio's two track reads, which filter on ids worked out
-/// per track over the whole library, the check for any local file, which
-/// stops at the first row, and the owned groups with their album artist
-/// links, which read every tagged track for albums owned through their tags.
+/// when no album is named, the remap sweep over every identified album's
+/// tracks, and the loudness loop's look for the tracks it has not measured,
+/// newest first, a background read about every 20 files.
+/// Sound analysis's seven: its look for the tracks it has not analysed, as
+/// loudness's, about every 10 files; at a pass's end, the check for tracks
+/// left under a folder that is not there and the drop of an old version's
+/// rows once the new one covers every track; the read of every track's
+/// sound for the features built on it, and the search's load of every
+/// track's sound with its title, artist and recording, each when the
+/// analysis changed; and the counts and last file not read on its settings
+/// card, which an admin has open.
+/// Discover's five: radio's two track reads and the Daily Mixes' tracks by
+/// a taste's artists (once a day for each active person, in the
+/// background), which filter on ids worked out per track over the whole
+/// library, the check for any local file, which stops at the first row, and
+/// the owned groups with their album artist links, which read every tagged
+/// track for albums owned through their tags.
 /// The library policy settings' three: the save preview's totals, which count
 /// every track under the scopes asked about, the list of folders the catalog
 /// holds tracks for, and the check for any track, which stops at the first
@@ -3123,20 +7051,44 @@ fn every_registered_statement_prepares() {
 /// library: it reads every tagged file to find the groups' owners.
 /// The playlist import's one read: every live track once, to build the index
 /// it matches the file's entries against, on a request a person started.
+/// The lists on rotation's reads by a fact of every track (the newest, the
+/// unplayed, the lossless, the long, one decade's and the decades' counts),
+/// once a day for each active person, in the background.
+/// The support bundle's counts, which count every track once when an admin
+/// downloads it.
 const TRACK_WALKS: &[&str] = &[
     // The link loop reads every indexed path once per pass, off the request path.
     "droppedneedle_acquire::playlist_import::sql::INDEXED_TRACK_PATHS",
+    "droppedneedle_catalog::collections::rotation::sql::ADDED_RECENTLY",
+    "droppedneedle_catalog::collections::rotation::sql::NEVER_PLAYED",
+    "droppedneedle_catalog::collections::rotation::sql::LOSSLESS",
+    "droppedneedle_catalog::collections::rotation::sql::LONG_ONES",
+    "droppedneedle_catalog::collections::rotation::sql::DECADE",
+    "droppedneedle_catalog::collections::rotation::sql::DECADE_SONGS",
     "droppedneedle_library::scan::sql::ALBUM_TRACKS",
     "droppedneedle_library::corrections::sql::CANDIDATE_ALBUMS",
     "droppedneedle_library::corrections::sql::CANDIDATES",
     "droppedneedle_library::duplicates::sql::DUPLICATE_ALBUMS",
+    "droppedneedle_library::loudness::sql::DUE",
+    "droppedneedle_library::sound::sql::DUE",
+    "droppedneedle_library::sound::sql::ANY_DUE",
+    "droppedneedle_library::sound::sql::DROP_OLD_VERSIONS",
+    "droppedneedle_library::sound::sql::VECTORS",
+    "droppedneedle_library::sound::sql::SEARCH_TRACKS",
+    "droppedneedle_library::sound::sql::COVERAGE",
+    "droppedneedle_library::sound::sql::LAST_NOT_ANALYSED",
     "droppedneedle_catalog::local::sql::TRACK_PAGE_LIKE",
     "droppedneedle_catalog::local::sql::TRACK_PAGE_WORDS",
+    "droppedneedle_catalog::local::sql::TRACK_KEY_AT_LIKE",
+    "droppedneedle_catalog::local::sql::TRACK_KEY_AT_WORDS",
+    "droppedneedle_catalog::local::sql::TRACK_LETTERS_LIKE",
+    "droppedneedle_catalog::local::sql::TRACK_LETTERS_WORDS",
     "droppedneedle_catalog::local::sql::TRACK_COUNT_LIKE",
     "droppedneedle_catalog::local::sql::TRACK_COUNT_WORDS",
     "droppedneedle_catalog::local::sql::NEWEST_TRACKS",
     "droppedneedle_catalog::local::sql::OLDEST_TRACKS",
     "droppedneedle_catalog::local::sql::RANDOM_TRACK_IDS",
+    "droppedneedle_catalog::local::sql::RANDOM_TRACK_IDS_DECADE",
     "droppedneedle_catalog::local::sql::GENRES",
     "droppedneedle_catalog::local::sql::GENRE_TRACKS",
     "droppedneedle_catalog::local::sql::GENRE_TRACK_COUNT",
@@ -3155,10 +7107,12 @@ const TRACK_WALKS: &[&str] = &[
     "droppedneedle_catalog::discover::sql::RADIO_TRACKS_BY_ARTISTS",
     "droppedneedle_catalog::discover::sql::RADIO_TRACKS_OF_ALBUMS",
     "droppedneedle_catalog::discover::sql::HAS_LOCAL_FILES",
+    "droppedneedle_catalog::discover::sql::MIX_ARTIST_TRACKS",
     "droppedneedle_catalog::discover::sql::LIBRARY_ALBUMS",
     "droppedneedle::settings::sql::SCOPE_TOTALS",
     "droppedneedle::settings::sql::CATALOG_ROOTS",
     "droppedneedle::settings::sql::ANY_TRACK",
+    "droppedneedle::admin::sql::BUNDLE_COUNTS",
 ];
 
 /// Before the first ANALYZE (a fresh install) the planner has no
@@ -3299,281 +7253,6 @@ fn scan_lookups_reach_albums_and_moves_by_key() {
         "scan lookups that walk:\n{}",
         wrong.join("\n")
     );
-}
-
-/// The code of a file with every string literal emptied, and each literal's
-/// line and value. Comments are skipped, and `\` line continuations are
-/// joined as the compiler joins them. It reads text and does not parse
-/// Rust.
-fn split_literals(text: &str) -> (String, Vec<(usize, String)>) {
-    let chars: Vec<char> = text.chars().collect();
-    let ident = |c: char| c.is_alphanumeric() || c == '_';
-    let (mut code, mut literals) = (String::new(), Vec::new());
-    let (mut at, mut line) = (0, 1);
-    while at < chars.len() {
-        let c = chars[at];
-        if c == '/' && chars.get(at + 1) == Some(&'/') {
-            while at < chars.len() && chars[at] != '\n' {
-                at += 1;
-            }
-            continue;
-        }
-        if c == '/' && chars.get(at + 1) == Some(&'*') {
-            at += 2;
-            while at + 1 < chars.len() && !(chars[at] == '*' && chars[at + 1] == '/') {
-                if chars[at] == '\n' {
-                    line += 1;
-                    code.push('\n');
-                }
-                at += 1;
-            }
-            at += 2;
-            continue;
-        }
-        if c == '\'' {
-            if chars.get(at + 1) == Some(&'\\') {
-                at += 2;
-                while at < chars.len() && chars[at] != '\'' {
-                    at += 1;
-                }
-                at += 1;
-                code.push_str("' '");
-                continue;
-            }
-            if chars.get(at + 2) == Some(&'\'') {
-                at += 3;
-                code.push_str("' '");
-                continue;
-            }
-        }
-        let raw = (c == 'r' || (c == 'b' && chars.get(at + 1) == Some(&'r')))
-            && (at == 0 || !ident(chars[at - 1]));
-        if raw {
-            let mut quote = at + if c == 'b' { 2 } else { 1 };
-            let mut hashes = 0;
-            while chars.get(quote) == Some(&'#') {
-                hashes += 1;
-                quote += 1;
-            }
-            if chars.get(quote) == Some(&'"') {
-                let start = quote + 1;
-                let mut end = start;
-                while end < chars.len()
-                    && !(chars[end] == '"'
-                        && (1..=hashes).all(|k| chars.get(end + k) == Some(&'#')))
-                {
-                    end += 1;
-                }
-                let value: String = chars[start..end.min(chars.len())].iter().collect();
-                let newlines = value.matches('\n').count();
-                literals.push((line, value));
-                line += newlines;
-                code.push_str("\"\"");
-                code.push_str(&"\n".repeat(newlines));
-                at = end + 1 + hashes;
-                continue;
-            }
-        }
-        if c == '"' {
-            let (start_line, mut value) = (line, String::new());
-            at += 1;
-            while at < chars.len() && chars[at] != '"' {
-                if chars[at] == '\\' {
-                    match chars.get(at + 1) {
-                        Some('\n') => {
-                            at += 1;
-                            while at < chars.len() && chars[at].is_whitespace() {
-                                if chars[at] == '\n' {
-                                    line += 1;
-                                    code.push('\n');
-                                }
-                                at += 1;
-                            }
-                            continue;
-                        }
-                        Some('n') => value.push('\n'),
-                        Some('t') => value.push('\t'),
-                        Some(other) => value.push(*other),
-                        None => {}
-                    }
-                    at += 2;
-                    continue;
-                }
-                if chars[at] == '\n' {
-                    line += 1;
-                    code.push('\n');
-                }
-                value.push(chars[at]);
-                at += 1;
-            }
-            literals.push((start_line, value));
-            code.push_str("\"\"");
-            at += 1;
-            continue;
-        }
-        if c == '\n' {
-            line += 1;
-        }
-        code.push(c);
-        at += 1;
-    }
-    (code, literals)
-}
-
-/// A literal allowed outside `sql.rs` for good, and why.
-struct AllowedLiteral {
-    path: &'static str,
-    starts_with: &'static str,
-    /// The literal is `starts_with` and nothing more, as an HTTP method's
-    /// name is, so a statement in the same file that starts with that word
-    /// is still refused.
-    whole: bool,
-    why: &'static str,
-}
-
-const ALLOWED_LITERALS: &[AllowedLiteral] = &[
-    AllowedLiteral {
-        path: "kernel/src/db/analyze.rs",
-        starts_with: "CREATE TABLE db_planner_stats_reload (x); DROP TABLE",
-        whole: false,
-        why: "bumps the schema cookie so readers reload the planner statistics; the marker \
-              table is never in the schema, so there is nothing to prepare it against",
-    },
-    AllowedLiteral {
-        path: "compat/src/jellyfin/router.rs",
-        starts_with: "DELETE",
-        whole: true,
-        why: "the HTTP method's name in the Jellyfin route table, not a statement",
-    },
-    AllowedLiteral {
-        path: "compat/src/shared/ratelimit.rs",
-        starts_with: "DELETE",
-        whole: true,
-        why: "the HTTP method's name when classing a request as a mutation, not a statement",
-    },
-    AllowedLiteral {
-        path: "plugins/src/manifest.rs",
-        starts_with: "DELETE",
-        whole: true,
-        why: "the HTTP method's name in a plugin's route list, not a statement",
-    },
-    AllowedLiteral {
-        path: "plugins/src/capabilities/routes.rs",
-        starts_with: "DELETE",
-        whole: true,
-        why: "an HTTP method a plugin route may declare, not a statement",
-    },
-    AllowedLiteral {
-        path: "src/bootstrap/data_dirs.rs",
-        starts_with: "PRAGMA ",
-        whole: false,
-        why: "the stamp probe reads a file's version before the runtime opens it, and its \
-              tests put a probed file in WAL mode; a pragma prepares only in kernel/src/db/",
-    },
-    AllowedLiteral {
-        path: "src/bootstrap/data_dirs.rs",
-        starts_with: "CREATE TABLE ",
-        whole: false,
-        why: "the stamp probe's tests build a small file of each kind it tells apart",
-    },
-    AllowedLiteral {
-        path: "src/admin/backups.rs",
-        starts_with: "PRAGMA ",
-        whole: false,
-        why: "the backup checks read a backup file's integrity and version, a file the \
-              server never opens as its database",
-    },
-    AllowedLiteral {
-        path: "tool/src/export/sql.rs",
-        starts_with: "PRAGMA wal_checkpoint(TRUNCATE)",
-        whole: true,
-        why: "checkpoints the upgrade's private recovered copy of a v2 database, a file no \
-              server opens; v2's own files are never written",
-    },
-];
-
-/// The export's bundle builder. Each statement is made at run time from the
-/// columns the v2 database being exported has (an install of any age), into
-/// bundle tables made the same way, so there is no fixed text to prepare;
-/// its fixed reads are in `tool/src/export/sql.rs`.
-const EXPORT_BUNDLE: &[&str] = &[
-    "tool/src/export/artist_keys.rs",
-    "tool/src/export/bundle.rs",
-    "tool/src/export/library_keys.rs",
-    "tool/src/export/sections/",
-];
-
-/// Source that may hold raw SQL for good: unit test files and test folders
-/// (a unit test that needs raw SQL lives in one), the builder of the v2
-/// fixture database, which writes the v2 schema, and [`EXPORT_BUNDLE`].
-/// `server/tests/`, `server/testkit/` and `server/migrations/` are never
-/// walked.
-fn exempt(path: &str) -> bool {
-    path.ends_with("/tests.rs")
-        || path.ends_with("_tests.rs")
-        || path.contains("/tests/")
-        || path == "tool/src/test_support/fixture.rs"
-        || EXPORT_BUNDLE.iter().any(|place| path.starts_with(place))
-}
-
-/// Raw SQL lives only in `sql.rs` files. A string literal that starts with
-/// a statement verb, or holds ` FROM `, ` JOIN `, ` WHERE `, ` VALUES ` or
-/// ` ORDER BY ` in capitals, fails anywhere else. One that starts with
-/// `PRAGMA`, `ANALYZE`, `VACUUM` or transaction control fails outside
-/// `kernel/src/db/`, which owns connection set-up and transactions. A table
-/// name read from the database is quoted by
-/// `db::statement::quoted_identifier`.
-#[test]
-fn raw_sql_stays_in_sql_files() {
-    let verb = Regex::new(r"^\s*(?:SELECT|INSERT|UPDATE|DELETE|REPLACE|WITH|CREATE|DROP|ALTER)\b")
-        .unwrap();
-    let fragment = Regex::new(r"(?:^|\s)(?:FROM|JOIN|WHERE|VALUES|ORDER\s+BY)(?:\s|$)").unwrap();
-    let control =
-        Regex::new(r"^\s*(?:PRAGMA|ANALYZE|VACUUM|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b")
-            .unwrap();
-    let sources = workspace_sources();
-    let mut allowed_used = vec![false; ALLOWED_LITERALS.len()];
-    let mut wrong = Vec::new();
-    for source in &sources {
-        if exempt(&source.path) {
-            continue;
-        }
-        for (line, value) in split_literals(&source.text).1 {
-            let raw = if control.is_match(&value) {
-                !source.path.starts_with("kernel/src/db/")
-            } else {
-                !is_sql_file(&source.path) && (verb.is_match(&value) || fragment.is_match(&value))
-            };
-            if !raw {
-                continue;
-            }
-            if let Some(at) = ALLOWED_LITERALS.iter().position(|allowed| {
-                allowed.path == source.path
-                    && if allowed.whole {
-                        value == allowed.starts_with
-                    } else {
-                        value.starts_with(allowed.starts_with)
-                    }
-            }) {
-                allowed_used[at] = true;
-                continue;
-            }
-            let first: String = value.trim().chars().take(60).collect();
-            wrong.push(format!(
-                "{}:{line}: raw SQL outside sql.rs: {first}",
-                source.path
-            ));
-        }
-    }
-    for (allowed, used) in ALLOWED_LITERALS.iter().zip(allowed_used) {
-        if !used {
-            wrong.push(format!(
-                "{}: allowed literal no longer there; remove the entry ({})",
-                allowed.path, allowed.why
-            ));
-        }
-    }
-    assert!(wrong.is_empty(), "raw SQL:\n{}", wrong.join("\n"));
 }
 
 /// The runner's `-- no-transaction` path and the table-rebuild recipe in the
@@ -4375,5 +8054,67 @@ mod extension_chains {
                 );
             }
         }
+    }
+}
+
+/// 0186 adds the 10 targeted lookup/partial indexes and drops the 9 strictly
+/// redundant indexes cleanly when upgrading from 0185.
+#[test]
+fn efficiency_indexes_upgrade_adds_targeted_and_drops_redundant() {
+    let dir = ScratchDir::new("efficiency-indexes-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 186)
+        .unwrap();
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 185);
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 186);
+
+    let indexes = texts(
+        &connection,
+        "SELECT name FROM sqlite_master WHERE type = 'index'",
+        [],
+    );
+    for added in [
+        "idx_catalog_playlist_tracks_album_id",
+        "idx_library_publish_journal_open",
+        "idx_management_plan_bundle",
+        "idx_durable_jobs_prune",
+        "idx_durable_jobs_active",
+        "idx_download_tasks_search_job_id",
+        "idx_download_attempts_warnings",
+        "idx_local_artists_converged_mbid",
+        "idx_library_operation_jobs_recent",
+        "idx_auth_tokens_revoked",
+    ] {
+        assert!(
+            indexes.iter().any(|name| name == added),
+            "expected index {added} to exist after 0186"
+        );
+    }
+    for dropped in [
+        "idx_local_albums_search",
+        "idx_management_plan_cursor",
+        "idx_management_baseline_track",
+        "idx_management_metadata_lookup",
+        "idx_download_tasks_user",
+        "idx_quarantine_lookup",
+        "idx_acquire_followed_artists_user",
+        "idx_scan_failures_run",
+        "idx_plugin_tick_state_plugin",
+    ] {
+        assert!(
+            !indexes.iter().any(|name| name == dropped),
+            "expected redundant index {dropped} to be dropped by 0186"
+        );
     }
 }

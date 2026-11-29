@@ -20,12 +20,16 @@ use droppedneedle_library::tags::format_for_extension;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use crate::deemix::client::Bitrate;
+use crate::deemix::models::Tracklist;
+use crate::deemix::pick::{Misfit, Score};
+use crate::downloads::plan::ExpectedTrack;
 use crate::downloads::quarantine::RejectedCopies;
 use crate::downloads::source_tag::SourceTag;
 use crate::plugin_source::{Band, ScoredRelease, release_identity};
 use crate::reason::Reason;
-use crate::slskd::SearchResult;
-use crate::slskd::folders::FolderPick;
+use crate::slskd::folders::{FolderPick, RankRequest, rank_listing};
+use crate::slskd::{DownloadPolicy, SearchResult};
 use crate::target::SearchTarget;
 use crate::target::releases::release_fit;
 use crate::usenet::newznab::{IndexerResult, usenet_identity};
@@ -326,6 +330,18 @@ pub struct Candidate {
     pub view: SearchCandidateView,
     /// What the worker fetches.
     pub pin: Pin,
+    /// A Soulseek folder's search hits and the rules they were ranked by,
+    /// while the search that found it is running: the search review judges
+    /// the folder against another edition with them. Never stored.
+    #[serde(skip)]
+    listed: Option<ListedFolder>,
+}
+
+/// What a Soulseek folder was ranked from.
+#[derive(Debug, Clone, PartialEq)]
+struct ListedFolder {
+    hits: Vec<SearchResult>,
+    policy: DownloadPolicy,
 }
 
 /// Mark each candidate a landing turned down for this album before: still
@@ -404,6 +420,78 @@ impl Candidate {
         }
     }
 
+    /// [`Self::from_folder`] for a folder a search ranked under `policy`,
+    /// keeping its hits while the search runs so the search review can
+    /// judge it against another edition ([`Self::fit_edition`]).
+    pub fn from_listed_folder(pick: FolderPick, policy: &DownloadPolicy) -> Self {
+        let listed = ListedFolder {
+            hits: pick.files.clone(),
+            policy: policy.clone(),
+        };
+        Self {
+            listed: Some(listed),
+            ..Self::from_folder(pick)
+        }
+    }
+
+    /// A Soulseek folder that is possible only because of how it fits the
+    /// edition it was ranked against: it misses tracks, a length is off,
+    /// or the tracklist could not be read. One possible for its quality, or
+    /// refused, never is. A copy turned down before is only marked when the
+    /// search is stored, and the enqueue skips it then.
+    pub fn unfit_for_its_edition(&self) -> bool {
+        self.listed.is_some()
+            && self.view.tier == CandidateTier::Possible
+            && matches!(
+                self.view.note.code,
+                CandidateNoteCode::Incomplete
+                    | CandidateNoteCode::Lengths
+                    | CandidateNoteCode::NoTracklist
+            )
+    }
+
+    /// The audio files of a Soulseek folder whose hits are kept.
+    pub fn listed_audio(&self) -> usize {
+        self.listed.as_ref().map_or(0, |listed| {
+            listed
+                .hits
+                .iter()
+                .filter(|hit| format_for_extension(&hit.extension.to_ascii_lowercase()).is_some())
+                .count()
+        })
+    }
+
+    /// Judge a Soulseek folder against another edition's `tracklist` the
+    /// way the ranking judges one: when, ranked against it, the folder is
+    /// one folder that would be recommended, it is recommended now, its
+    /// counts and note those of that edition, and true is answered. Any
+    /// other candidate is left as it is.
+    pub fn fit_edition(&mut self, tracklist: &[ExpectedTrack]) -> bool {
+        let Some(listed) = &self.listed else {
+            return false;
+        };
+        let request = RankRequest {
+            tracklist,
+            wanted: &[],
+            single_track: false,
+            release_preferred: true,
+        };
+        let picks = rank_listing(&listed.hits, request, &listed.policy);
+        let [pick] = picks.as_slice() else {
+            return false;
+        };
+        let (tier, note) = folder_note(pick);
+        if pick.out_of_band || tier != CandidateTier::Recommended {
+            return false;
+        }
+        self.view.tier = tier;
+        self.view.note = note;
+        self.view.tracks_matched = Some(pick.coverage);
+        self.view.length_misses = Some(pick.duration_misses);
+        self.view.tracks_total = Some(pick.total);
+        true
+    }
+
     /// A ranked Soulseek folder; one whose known quality is outside the
     /// band or the recipe is refused.
     pub fn from_folder(pick: FolderPick) -> Self {
@@ -478,6 +566,7 @@ impl Candidate {
                 other_edition: None,
             },
             pin,
+            listed: None,
         }
         .refused(refusal)
     }
@@ -545,6 +634,109 @@ impl Candidate {
             pin: Pin::Release {
                 identity: usenet_identity(&release.title, release.size_bytes),
             },
+            listed: None,
+        }
+        .refused(refusal)
+    }
+
+    /// A Deezer album, judged by how its tracklist fits the edition
+    /// (`fit`, with `held` of the edition's tracks found on it). It would
+    /// be fetched at `bitrate`, which is outside the download settings when
+    /// `refused`.
+    pub fn from_deezer(
+        album: &Tracklist,
+        fit: Result<Score, Misfit>,
+        held: usize,
+        target: &SearchTarget,
+        bitrate: Bitrate,
+        refused: bool,
+    ) -> Self {
+        let total = target.tracklist.len();
+        let note = |code: CandidateNoteCode, text: &str| {
+            (
+                CandidateTier::Possible,
+                CandidateNote::new(code, text.to_owned()),
+            )
+        };
+        let (tier, note) = match fit {
+            Ok(_) if target.track.is_some() => (
+                CandidateTier::Recommended,
+                CandidateNote::new(CandidateNoteCode::Complete, "Has this song.".to_owned()),
+            ),
+            Ok(_) => (
+                CandidateTier::Recommended,
+                CandidateNote::new(
+                    CandidateNoteCode::Complete,
+                    format!("Holds all {total} tracks of this edition."),
+                ),
+            ),
+            Err(Misfit::TargetTrackUnpaired | Misfit::WantedUnpaired | Misfit::NoTargetTracks) => (
+                CandidateTier::Possible,
+                CandidateNote::new(
+                    CandidateNoteCode::Incomplete,
+                    format!("Holds {held} of the {total} tracks on this edition."),
+                ),
+            ),
+            Err(Misfit::Unreadable) => note(
+                CandidateNoteCode::Incomplete,
+                "Deezer can't serve some of its tracks where Deemix runs.",
+            ),
+            Err(Misfit::ExtraTracks) => note(
+                CandidateNoteCode::Weak,
+                "It has tracks this edition doesn't.",
+            ),
+            Err(Misfit::DiscCount) => note(
+                CandidateNoteCode::Weak,
+                "Its discs don't match this edition's.",
+            ),
+            Err(Misfit::IsrcMismatch) => note(
+                CandidateNoteCode::Weak,
+                "Its recordings differ from this edition's.",
+            ),
+            Err(Misfit::NothingToGoOn) => note(
+                CandidateNoteCode::Weak,
+                "Its track lengths can't be compared with this edition's.",
+            ),
+        };
+        let format = match bitrate {
+            Bitrate::Flac => "FLAC 16-bit",
+            Bitrate::Mp3At320 => "MP3 320",
+            Bitrate::Mp3At128 => "MP3 128",
+        };
+        let refusal = if refused {
+            vec![CandidateRefusal::QualityOutsideRange]
+        } else {
+            Vec::new()
+        };
+        Self {
+            view: SearchCandidateView {
+                candidate_index: 0,
+                source: SourceTag::Deezer.to_string(),
+                title: format!("{} - {}", album.artist.name, album.title),
+                tier,
+                note,
+                refusal: Vec::new(),
+                username: None,
+                files: Vec::new(),
+                file_count: album.tracks.len(),
+                size_bytes: 0,
+                tracks_matched: Some(held),
+                length_misses: None,
+                tracks_total: (total > 0).then_some(total),
+                format: Some(format.to_owned()),
+                has_free_slot: None,
+                queue_length: None,
+                upload_speed: None,
+                indexer: None,
+                posted_at: None,
+                grabs: None,
+                score: None,
+                other_edition: None,
+            },
+            pin: Pin::Release {
+                identity: format!("deezer:album:{}", album.id),
+            },
+            listed: None,
         }
         .refused(refusal)
     }
@@ -619,6 +811,7 @@ impl Candidate {
                 score: Some(score),
                 other_edition: None,
             },
+            listed: None,
         }
         .refused(refusal)
     }

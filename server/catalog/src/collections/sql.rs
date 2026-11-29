@@ -8,8 +8,42 @@
 use droppedneedle_kernel::db::statement::ListLen;
 use droppedneedle_kernel::db::time::Millis;
 
+use super::models::{AlbumPick, FiledKind, SourceAlbumKind};
+
 use droppedneedle_auth::listed_user;
-use droppedneedle_library::{copy_of_group, owns_group};
+use droppedneedle_library::{copy_of_group, holds_recording, owns_group};
+
+/// The playlist over an alias is not one only the app writes: a list on
+/// rotation (`super::rotation`) or a list Discover keeps for its owner's
+/// apps (`super::discover_lists`, marked by its source).
+macro_rules! not_app_kept {
+    ($playlist:literal) => {
+        concat!(
+            "(NOT EXISTS (SELECT 1 FROM catalog_rotation_lists rl WHERE rl.playlist_id = ",
+            $playlist,
+            ".id) AND substr(COALESCE(",
+            $playlist,
+            ".source_ref, ''), 1, 14) <> 'discover-list:')"
+        )
+    };
+}
+
+/// The playlist over an alias is one the app made for its owner: the Weekly
+/// Mix, a list on rotation or a list Discover keeps for their apps. Their
+/// songs are not the person's own choice.
+macro_rules! made_by_app {
+    ($playlist:literal) => {
+        concat!(
+            "(substr(COALESCE(",
+            $playlist,
+            ".source_ref, ''), 1, 13) = 'personal-mix:' OR NOT ",
+            $crate::collections::sql::not_app_kept!($playlist),
+            ")"
+        )
+    };
+}
+
+pub(crate) use {made_by_app, not_app_kept};
 
 droppedneedle_kernel::sql! {
     /// The caller may read the playlist: it is theirs, it is public, or it
@@ -20,11 +54,14 @@ droppedneedle_kernel::sql! {
     /// The playlist is the caller's.
     fragment OWNED = "p.user_id = ?1";
     /// The caller may change the playlist's songs: it is theirs, or it is
-    /// shared with them to edit.
-    fragment EDITABLE = "(COALESCE(p.user_id = ?1, 0) OR EXISTS (SELECT 1 \
+    /// shared with them to edit. A list only the app writes is nobody's to
+    /// change.
+    fragment EDITABLE = "((COALESCE(p.user_id = ?1, 0) OR EXISTS (SELECT 1 \
          FROM catalog_playlist_members m WHERE m.playlist_id = p.id AND m.user_id = ?1 \
-         AND m.can_edit = 1))";
+         AND m.can_edit = 1)) AND " + (not_app_kept!("p")) + ")";
     /// One playlist with its aggregates, in `PlaylistRow`'s mapper order.
+    /// The owner's name comes twice: as it reads to the owner, then only
+    /// when they chose it, which is all anyone else may see.
     fragment PLAYLIST_COLUMNS = "SELECT p.id, p.name, p.user_id, \
          COALESCE(u.display_name, u.username), p.is_public, p.source_ref, \
          p.created_at / 1000, p.updated_at / 1000, \
@@ -38,11 +75,15 @@ droppedneedle_kernel::sql! {
           WHERE t.playlist_id = p.id AND t.library_file_id IS NOT NULL), \
          (SELECT m.can_edit FROM catalog_playlist_members m \
           WHERE m.playlist_id = p.id AND m.user_id = ?1), \
-         EXISTS (SELECT 1 FROM catalog_playlist_members m WHERE m.playlist_id = p.id)";
-    /// The tables a playlist row is read from.
+         EXISTS (SELECT 1 FROM catalog_playlist_members m WHERE m.playlist_id = p.id), \
+         CASE WHEN " + (listed_user!("u")) + " THEN u.display_name END, \
+         r.idea, r.decade, r.pinned";
+    /// The tables a playlist row is read from. A list on rotation has its
+    /// row in `catalog_rotation_lists`.
     fragment PLAYLIST_FROM = " FROM catalog_playlists p \
          LEFT JOIN auth_users u ON u.id = p.user_id \
-         LEFT JOIN catalog_playlist_covers c ON c.playlist_id = p.id";
+         LEFT JOIN catalog_playlist_covers c ON c.playlist_id = p.id \
+         LEFT JOIN catalog_rotation_lists r ON r.playlist_id = p.id";
     /// The list order.
     fragment BY_NAME = " ORDER BY p.name COLLATE NOCASE, p.id";
     /// One entry, in `PlaylistTrack`'s mapper order.
@@ -57,16 +98,20 @@ droppedneedle_kernel::sql! {
 
     /// Every playlist, then whether the caller may read it. A private
     /// playlist with no owner is left out unless `?2`, an admin asking.
+    /// Another person's list only the app writes is left out for everyone,
+    /// even as a private stub.
     pub(super) LIST_ALL = PLAYLIST_COLUMNS + ", " + READABLE + PLAYLIST_FROM
-        + " WHERE (p.user_id IS NOT NULL OR p.is_public != 0 OR ?2)" + BY_NAME;
+        + " WHERE (p.user_id IS NOT NULL OR p.is_public != 0 OR ?2) \
+         AND (" + (not_app_kept!("p")) + " OR p.user_id = ?1)" + BY_NAME;
     /// The playlists the caller may read.
     pub(super) LIST_READABLE = PLAYLIST_COLUMNS + PLAYLIST_FROM + " WHERE " + READABLE + BY_NAME;
     /// The first `?2` entry covers of each playlist the caller may read.
-    pub(super) LIST_COVERS = "SELECT r.playlist_id, r.cover_url FROM (SELECT playlist_id, \
-         cover_url, ROW_NUMBER() OVER (PARTITION BY playlist_id ORDER BY position) AS rank \
-         FROM catalog_playlist_tracks WHERE cover_url IS NOT NULL AND cover_url != '') r \
-         JOIN catalog_playlists p ON p.id = r.playlist_id \
-         WHERE r.rank <= ?2 AND " + READABLE + " ORDER BY r.playlist_id, r.rank";
+    pub(super) LIST_COVERS = "SELECT r.playlist_id, r.cover_url FROM (SELECT t.playlist_id, \
+         t.cover_url, ROW_NUMBER() OVER (PARTITION BY t.playlist_id ORDER BY t.position) AS rank \
+         FROM catalog_playlist_tracks t \
+         WHERE t.playlist_id IN (SELECT p.id FROM catalog_playlists p WHERE " + READABLE + ") \
+         AND t.cover_url IS NOT NULL AND t.cover_url != '') r \
+         WHERE r.rank <= ?2 ORDER BY r.playlist_id, r.rank";
     /// One playlist `?2` the caller may read.
     pub(super) GET_READABLE = PLAYLIST_COLUMNS + PLAYLIST_FROM
         + " WHERE p.id = ?2 AND " + READABLE;
@@ -101,37 +146,72 @@ droppedneedle_kernel::sql! {
     pub(super) FIND_BY_SOURCE = "SELECT id FROM catalog_playlists WHERE user_id = ?1 AND source_ref = ?2";
     /// For each `[track, artist, album]` in the JSON array `?2`, by its
     /// index, the playlists the caller may read holding an entry with
-    /// exactly those names.
-    pub(super) MEMBERSHIP = "WITH q(idx, track_name, artist_name, album_name) AS \
+    /// exactly those names, but the lists Discover keeps for apps, which the
+    /// web UI does not show.
+    pub(super) MEMBERSHIP = "WITH readable(id) AS MATERIALIZED \
+         (SELECT p.id FROM catalog_playlists p WHERE " + READABLE
+        + " AND substr(COALESCE(p.source_ref, ''), 1, 14) <> 'discover-list:'), \
+         q(idx, track_name, artist_name, album_name) AS \
          (SELECT key, json_extract(value, '$[0]'), json_extract(value, '$[1]'), \
          json_extract(value, '$[2]') FROM json_each(?2)) \
-         SELECT DISTINCT q.idx, t.playlist_id FROM q \
-         JOIN catalog_playlist_tracks t ON t.track_name = q.track_name \
-         AND t.artist_name = q.artist_name AND t.album_name = q.album_name \
-         JOIN catalog_playlists p ON p.id = t.playlist_id WHERE " + READABLE
-        + " ORDER BY q.idx, t.playlist_id";
+         SELECT DISTINCT q.idx, t.playlist_id FROM readable r \
+         CROSS JOIN catalog_playlist_tracks t ON t.playlist_id = r.id \
+         JOIN q ON q.track_name = t.track_name \
+         AND q.artist_name = t.artist_name AND q.album_name = t.album_name \
+         ORDER BY q.idx, t.playlist_id";
 
-    /// Whether playlist `?1` is user `?2`'s.
-    pub(super) OWNED_GUARD = "SELECT 1 FROM catalog_playlists WHERE id = ?1 AND user_id = ?2";
+    /// Whether playlist `?1` is user `?2`'s to change: theirs and not a
+    /// list only the app writes.
+    pub(super) OWNED_GUARD = "SELECT 1 FROM catalog_playlists p WHERE p.id = ?1 \
+         AND p.user_id = ?2 AND " + (not_app_kept!("p"));
     /// Whether user `?1` may change the songs of playlist `?2`.
     pub(super) EDIT_GUARD = "SELECT 1 FROM catalog_playlists p WHERE p.id = ?2 AND " + EDITABLE;
     /// Stamp playlist `?2` as changed at `?1`, milliseconds.
     pub(super) STAMP = "UPDATE catalog_playlists SET updated_at = ?1 WHERE id = ?2";
-    /// Stamp user `?3`'s playlist `?2` as changed at `?1`, milliseconds.
+    /// Stamp user `?3`'s playlist `?2` as changed at `?1`, milliseconds,
+    /// unless it is a list only the app writes.
     pub(super) TOUCH = "UPDATE catalog_playlists SET updated_at = ?1 \
-         WHERE id = ?2 AND user_id = ?3";
+         WHERE id = ?2 AND user_id = ?3 AND " + (not_app_kept!("catalog_playlists"));
     /// One empty private playlist made at `?3`, milliseconds.
     pub(super) INSERT_PLAYLIST = "INSERT INTO catalog_playlists (id, name, created_at, \
          updated_at, source_ref, user_id, is_public) VALUES (?1, ?2, ?3, ?3, ?4, ?5, 0)";
-    /// Rename user `?3`'s playlist `?2`.
-    pub(super) RENAME = "UPDATE catalog_playlists SET name = ?1 WHERE id = ?2 AND user_id = ?3";
-    /// Set the public flag of user `?3`'s playlist `?2`.
-    pub(super) SET_PUBLIC = "UPDATE catalog_playlists SET is_public = ?1 WHERE id = ?2 AND user_id = ?3";
+    /// Rename user `?3`'s playlist `?2`, unless it is a list only the app
+    /// writes.
+    pub(super) RENAME = "UPDATE catalog_playlists SET name = ?1 WHERE id = ?2 AND user_id = ?3 \
+         AND " + (not_app_kept!("catalog_playlists"));
+    /// Set the public flag of user `?3`'s playlist `?2`, unless it is a
+    /// list only the app writes.
+    pub(super) SET_PUBLIC = "UPDATE catalog_playlists SET is_public = ?1 \
+         WHERE id = ?2 AND user_id = ?3 AND " + (not_app_kept!("catalog_playlists"));
     /// Delete user `?2`'s playlist `?1`; its entries and cover go with it.
     pub(super) DELETE_PLAYLIST = "DELETE FROM catalog_playlists WHERE id = ?1 AND user_id = ?2";
     /// Delete playlist `?1` if it has no owner; its entries and cover go
     /// with it.
     pub(super) DELETE_STRAY = "DELETE FROM catalog_playlists WHERE id = ?1 AND user_id IS NULL";
+    /// The library tracks of user `?1`'s list from source `?2`, in order.
+    pub(super) SOURCE_LIST_FILES = "SELECT t.library_file_id FROM catalog_playlist_tracks t \
+         JOIN catalog_playlists p ON p.id = t.playlist_id \
+         WHERE p.user_id = ?1 AND p.source_ref = ?2 ORDER BY t.position";
+    /// Whether account `?1` is there.
+    pub(super) ACCOUNT_THERE = "SELECT EXISTS (SELECT 1 FROM auth_users WHERE id = ?1)";
+    /// Every list Discover keeps for user `?1`'s apps: its id, source and
+    /// name.
+    pub(super) DISCOVER_LISTS_OF = "SELECT id, source_ref, name FROM catalog_playlists \
+         WHERE user_id = ?1 AND substr(source_ref, 1, 14) = 'discover-list:' ORDER BY id";
+    pub(super) row DiscoverListRow for [DISCOVER_LISTS_OF] {
+        id: String,
+        source_ref: String,
+        name: String,
+    }
+    /// Name user `?3`'s list Discover keeps `?2` `?1`.
+    pub(super) DISCOVER_LIST_RENAME = "UPDATE catalog_playlists SET name = ?1 \
+         WHERE id = ?2 AND user_id = ?3 AND substr(source_ref, 1, 14) = 'discover-list:'";
+    /// Delete user `?2`'s list Discover keeps `?1`; its entries go with it.
+    pub(super) DISCOVER_LIST_DELETE = "DELETE FROM catalog_playlists \
+         WHERE id = ?1 AND user_id = ?2 AND substr(source_ref, 1, 14) = 'discover-list:'";
+    /// Delete every list Discover keeps for user `?1`'s apps.
+    pub(super) DISCOVER_LISTS_DELETE = "DELETE FROM catalog_playlists WHERE user_id = ?1 \
+         AND substr(source_ref, 1, 14) = 'discover-list:'";
     /// One playlist as a write left it: name, flag and made time in epoch
     /// seconds.
     pub(super) SAVED = "SELECT name, is_public, created_at / 1000 \
@@ -139,14 +219,28 @@ droppedneedle_kernel::sql! {
     /// Entry ids in position order.
     pub(super) ENTRY_ORDER = "SELECT id FROM catalog_playlist_tracks WHERE playlist_id = ?1 \
          ORDER BY position";
+    /// The entries of playlist `?1` in position order, with their library
+    /// file and whether a source song row names them: what a rewrite
+    /// matches the new list against.
+    pub(super) ENTRY_FILES = "SELECT t.id AS id, t.library_file_id AS library_file_id, \
+         EXISTS (SELECT 1 FROM catalog_playlist_source_songs s WHERE s.entry_id = t.id) \
+         AS has_source FROM catalog_playlist_tracks t WHERE t.playlist_id = ?1 \
+         ORDER BY t.position";
+    /// One entry as a rewrite reads it.
+    pub(super) row EntryFile for [ENTRY_FILES] {
+        id: String,
+        library_file_id: Option<String>,
+        has_source: bool,
+    }
     /// Place one entry.
     pub(super) SET_POSITION = "UPDATE catalog_playlist_tracks SET position = ?1 WHERE id = ?2";
     /// One entry with its length `?16` and made time `?17`, milliseconds.
     pub(super) INSERT_ENTRY = "INSERT INTO catalog_playlist_tracks (id, playlist_id, position, \
          track_name, artist_name, album_name, album_id, artist_id, track_source_id, \
          cover_url, source_type, available_sources, format, track_number, disc_number, \
-         duration_ms, created_at, plex_rating_key, library_file_id, recording_mbid) VALUES \
-         (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)";
+         duration_ms, created_at, plex_rating_key, library_file_id, recording_mbid, isrc) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
+         ?18, ?19, ?20, ?21)";
     /// Every entry of one playlist.
     pub(super) CLEAR_ENTRIES = "DELETE FROM catalog_playlist_tracks WHERE playlist_id = ?1";
     /// One entry of one playlist.
@@ -288,10 +382,25 @@ droppedneedle_kernel::sql! {
          WHERE id = ?2 AND playlist_id = ?3";
     /// The albums that own entry `e`'s release group.
     fragment ENTRY_OWNERS = (owns_group!("= lower(e.album_id)"));
-    /// The caller's playlist `?2`'s entries with no source yet, each with
-    /// the indexed library tracks on the albums that own its release group,
-    /// entry by entry in playlist order. An entry's tracks come first from
-    /// the copy a lookup by its group opens, then album by album.
+    /// Entry `e` names a source but lists none it plays from, as a song
+    /// saved from YouTube is. A local entry that names its file (as v2
+    /// left some) plays by that id and is not one.
+    fragment SOURCE_UNLISTED = "e.source_type <> '' \
+         AND COALESCE(e.available_sources, '[]') IN ('[]', '') \
+         AND NOT (e.source_type = 'local' AND COALESCE(e.track_source_id, '') <> '')";
+    /// Entry `e` has no library file, and no source or one it does not list:
+    /// an entry the library's copy may be linked to.
+    fragment UNLINKED = "e.library_file_id IS NULL AND (e.source_type = '' OR "
+        + SOURCE_UNLISTED + ")";
+    /// Entry `e` keeps its source when linked: one other than the library,
+    /// with an id to play it by.
+    fragment KEEPS_SOURCE = "e.source_type NOT IN ('', 'local') \
+         AND COALESCE(e.track_source_id, '') <> ''";
+    /// The caller's playlist `?2`'s entries with no library file and no
+    /// source they list, each with the indexed library tracks on the albums
+    /// that own its release group, entry by entry in playlist order. An
+    /// entry's tracks come first from the copy a lookup by its group opens,
+    /// then album by album.
     pub(super) LIBRARY_COPY_CANDIDATES = "SELECT e.id AS entry_id, e.track_name AS entry_title, \
          COALESCE(e.disc_number, 1) AS entry_disc, e.track_number AS entry_track, \
          t.id AS track_id, t.title AS track_title, t.disc_number AS track_disc, \
@@ -300,8 +409,7 @@ droppedneedle_kernel::sql! {
          ON t.local_album_id IN (SELECT album_id FROM (" + ENTRY_OWNERS + ")) \
          AND +t.availability = 'indexed' \
          WHERE e.playlist_id = (SELECT p.id FROM catalog_playlists p WHERE p.id = ?2 AND "
-        + OWNED + ") AND e.source_type = '' AND e.library_file_id IS NULL \
-         AND e.album_id IS NOT NULL \
+        + OWNED + ") AND " + UNLINKED + " AND e.album_id IS NOT NULL \
          ORDER BY e.position, t.local_album_id IS NOT ("
         + (copy_of_group!("= lower(e.album_id)"))
         + "), t.local_album_id, t.disc_number, t.track_number, t.id";
@@ -316,27 +424,283 @@ droppedneedle_kernel::sql! {
         track_disc: i64,
         track_number: i64,
     }
+    /// The caller's playlist `?2`'s unlinked entries that name a recording,
+    /// each with the one indexed library track holding that recording (see
+    /// `holds_recording!`): the copy of the entry's own release group first,
+    /// then by album age, then by track id. An entry whose recording
+    /// nothing holds on proof answers no track.
+    pub(super) LIBRARY_COPY_BY_RECORDING = "SELECT r.entry_id, r.track_id FROM ( \
+         SELECT e.id AS entry_id, e.position AS position, \
+         (SELECT h.track_id FROM (" + (holds_recording!("= lower(e.recording_mbid)", "'musicbrainz'")) + ") h \
+         ORDER BY h.album_id IS NOT ("
+        + (copy_of_group!("= lower(e.album_id)"))
+        + "), h.album_created_at, h.track_id LIMIT 1) AS track_id \
+         FROM catalog_playlist_tracks e \
+         WHERE e.playlist_id = (SELECT p.id FROM catalog_playlists p WHERE p.id = ?2 AND "
+        + OWNED + ") AND " + UNLINKED + " \
+         AND trim(COALESCE(e.recording_mbid, '')) <> '') r \
+         ORDER BY r.position, r.track_id";
+    /// An unlinked entry pointed at the library track holding its recording,
+    /// when one holds it on proof.
+    pub(super) row LibraryCopyByRecording for [LIBRARY_COPY_BY_RECORDING] {
+        entry_id: String,
+        track_id: Option<String>,
+    }
     /// Point entry `?3` of the caller's playlist `?2`, still without a
-    /// source, at library track `?4` while that track is indexed.
-    pub(super) LINK_LIBRARY_COPY = "UPDATE catalog_playlist_tracks SET track_source_id = ?4, \
-         library_file_id = ?4, source_type = 'local', available_sources = '[\"local\"]' \
-         WHERE id = ?3 AND playlist_id = (SELECT p.id FROM catalog_playlists p \
-         WHERE p.id = ?2 AND " + OWNED + ") AND source_type = '' AND library_file_id IS NULL \
+    /// library file or a source it lists, at library track `?4` while that
+    /// track is indexed. The library becomes its source, unless it keeps
+    /// its own (`KEEPS_SOURCE`): that stays its source and id, listed after
+    /// the library, so the library's copy plays first and the old source
+    /// can still be picked. A recording belongs to the source that gave it,
+    /// so one from a source given up goes with it.
+    pub(super) LINK_LIBRARY_COPY = "UPDATE catalog_playlist_tracks AS e SET library_file_id = ?4, \
+         track_source_id = CASE WHEN " + KEEPS_SOURCE + " THEN e.track_source_id ELSE ?4 END, \
+         available_sources = CASE WHEN " + KEEPS_SOURCE
+        + " THEN json_array('local', e.source_type) ELSE '[\"local\"]' END, \
+         recording_mbid = CASE WHEN e.source_type IN ('', 'local') OR " + KEEPS_SOURCE
+        + " THEN e.recording_mbid END, \
+         source_type = CASE WHEN " + KEEPS_SOURCE + " THEN e.source_type ELSE 'local' END \
+         WHERE e.id = ?3 AND e.playlist_id = (SELECT p.id FROM catalog_playlists p \
+         WHERE p.id = ?2 AND " + OWNED + ") AND " + UNLINKED + " \
          AND EXISTS (SELECT 1 FROM local_tracks t WHERE t.id = ?4 AND +t.availability = 'indexed')";
-    /// Every playlist, with its owner, holding an entry with no source yet
-    /// whose release group an album with an indexed track owns: the ones a
-    /// link pass opens.
-    pub(super) PLAYLISTS_TO_LINK = "SELECT DISTINCT p.user_id AS user_id, p.id AS playlist_id \
+    /// Every playlist, with its owner, holding an entry with no library
+    /// file and no source it lists whose release group an album with an
+    /// indexed track owns, or whose recording the library holds on proof:
+    /// the ones a link pass opens. Entries with no source are read through
+    /// their own index; the few with an unlisted source are found by a pass
+    /// over the rest.
+    pub(super) PLAYLISTS_TO_LINK = "SELECT p.user_id AS user_id, p.id AS playlist_id \
          FROM catalog_playlist_tracks e JOIN catalog_playlists p ON p.id = e.playlist_id \
          WHERE e.source_type = '' AND e.library_file_id IS NULL AND e.album_id IS NOT NULL \
          AND p.user_id IS NOT NULL AND EXISTS (SELECT 1 FROM local_tracks t \
          WHERE t.local_album_id IN (SELECT album_id FROM (" + ENTRY_OWNERS + ")) \
-         AND +t.availability = 'indexed') ORDER BY p.user_id, p.id";
+         AND +t.availability = 'indexed') \
+         UNION SELECT p.user_id, p.id \
+         FROM catalog_playlist_tracks e JOIN catalog_playlists p ON p.id = e.playlist_id \
+         WHERE " + SOURCE_UNLISTED + " AND e.library_file_id IS NULL AND e.album_id IS NOT NULL \
+         AND p.user_id IS NOT NULL AND EXISTS (SELECT 1 FROM local_tracks t \
+         WHERE t.local_album_id IN (SELECT album_id FROM (" + ENTRY_OWNERS + ")) \
+         AND +t.availability = 'indexed') \
+         UNION SELECT p.user_id, p.id \
+         FROM catalog_playlist_tracks e JOIN catalog_playlists p ON p.id = e.playlist_id \
+         WHERE " + UNLINKED + " AND p.user_id IS NOT NULL \
+         AND trim(COALESCE(e.recording_mbid, '')) <> '' \
+         AND EXISTS (SELECT 1 FROM (" + (holds_recording!("= lower(e.recording_mbid)", "'musicbrainz'")) + ") h) \
+         ORDER BY user_id, playlist_id";
     /// A playlist a link pass opens, and its owner.
     pub(super) row PlaylistToLink for [PLAYLISTS_TO_LINK] {
         user_id: String,
         playlist_id: String,
     }
+    /// The entries of playlist `?1` with no source, no file and no album
+    /// that name a title, an artist and an album, in playlist order: the
+    /// songs an identify job proves albums for.
+    pub(super) ENTRIES_TO_IDENTIFY = "SELECT id AS entry_id, track_name, artist_name, \
+         album_name, isrc FROM catalog_playlist_tracks WHERE playlist_id = ?1 \
+         AND source_type = '' AND library_file_id IS NULL AND album_id IS NULL \
+         AND trim(track_name) <> '' AND trim(artist_name) <> '' AND trim(album_name) <> '' \
+         ORDER BY position";
+    /// A song an identify job proves the album of.
+    pub(super) row EntryToIdentify for [ENTRIES_TO_IDENTIFY] {
+        entry_id: String,
+        track_name: String,
+        artist_name: String,
+        album_name: String,
+        isrc: Option<String>,
+    }
+    /// Give entry `?2` of playlist `?1` release group `?3`, cover `?4` and,
+    /// when `?5` is set, recording `?5`, while it still has no source, no
+    /// file and no album.
+    pub(super) SET_ENTRY_ALBUM = "UPDATE catalog_playlist_tracks SET album_id = ?3, \
+         cover_url = ?4, recording_mbid = COALESCE(?5, recording_mbid) \
+         WHERE id = ?2 AND playlist_id = ?1 AND album_id IS NULL AND source_type = '' \
+         AND library_file_id IS NULL";
+    /// Every source song playlist `?1` took.
+    pub(super) CLEAR_SOURCE_SONGS = "DELETE FROM catalog_playlist_source_songs \
+         WHERE playlist_id = ?1";
+    /// Playlist `?1` took source song `?2` as entry `?3` at `?4`, with what
+    /// the source said about its album: id `?5`, title `?6`, artist `?7`,
+    /// kind `?8` and track count `?9`. A song the playlist lists twice is
+    /// kept once, with its first entry.
+    pub(super) INSERT_SOURCE_SONG = "INSERT INTO catalog_playlist_source_songs \
+         (playlist_id, source_song_id, entry_id, seen_at, album_source_id, album_title, \
+         album_artist, album_kind, album_tracks) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+         ON CONFLICT (playlist_id, source_song_id) DO NOTHING";
+    /// Whether playlist `?1` took source song `?2` before.
+    pub(super) SOURCE_SONG_SEEN = "SELECT 1 FROM catalog_playlist_source_songs \
+         WHERE playlist_id = ?1 AND source_song_id = ?2";
+    /// Whether playlist `?1` took any source song.
+    pub(super) HAS_SOURCE_SONGS = "SELECT EXISTS (SELECT 1 FROM catalog_playlist_source_songs \
+         WHERE playlist_id = ?1)";
+    /// The source songs playlist `?1` took.
+    pub(super) SOURCE_SONG_IDS = "SELECT source_song_id FROM catalog_playlist_source_songs \
+         WHERE playlist_id = ?1";
+    /// The entries of playlist `?1` in playlist order, with the names an
+    /// import wrote: what a playlist imported before its songs were kept is
+    /// told apart by.
+    pub(super) ENTRY_NAMES = "SELECT id AS entry_id, track_name, artist_name \
+         FROM catalog_playlist_tracks WHERE playlist_id = ?1 ORDER BY position";
+    /// One entry and the names it carries.
+    pub(super) row EntryNamed for [ENTRY_NAMES] {
+        entry_id: String,
+        track_name: String,
+        artist_name: String,
+    }
+    /// Playlist `?1`'s owner and where it came from, when it has an owner.
+    pub(super) PLAYLIST_SOURCE = "SELECT user_id, source_ref FROM catalog_playlists \
+         WHERE id = ?1 AND user_id IS NOT NULL";
+    /// A playlist's owner and where it came from.
+    pub(super) row PlaylistSource for [PLAYLIST_SOURCE] {
+        user_id: String,
+        source_ref: Option<String>,
+    }
+    /// The songs playlist `?1` took from its source that a sync has not
+    /// followed up: entries still there that do not play yet, with no look
+    /// put off past `?2`.
+    pub(super) OPEN_SOURCE_SONG_COUNT = "SELECT COUNT(*) FROM catalog_playlist_source_songs s \
+         JOIN catalog_playlist_tracks e ON e.id = s.entry_id \
+         WHERE s.playlist_id = ?1 AND s.followed_up_at IS NULL \
+         AND e.library_file_id IS NULL AND e.source_type = '' \
+         AND (s.look_again_at IS NULL OR s.look_again_at <= ?2)";
+    /// The songs playlist `?1` took from its source that a sync has not
+    /// followed up and whose next look for an album is due by `?2`, with
+    /// their entries, in playlist order; only those with no album yet when
+    /// `?3`.
+    pub(super) OPEN_SOURCE_SONGS = "SELECT s.source_song_id AS song_id, e.id AS entry_id, \
+         e.track_name AS track_name, e.artist_name AS artist_name, e.album_name AS album_name, \
+         e.album_id AS album_id, e.recording_mbid AS recording_mbid, e.isrc AS isrc, \
+         e.duration_ms AS duration_ms, \
+         (e.library_file_id IS NOT NULL OR e.source_type <> '' \
+          OR COALESCE(e.available_sources, '[]') NOT IN ('[]', '')) AS playable, \
+         s.album_source_id AS album_source_id, s.album_title AS album_title, \
+         s.album_artist AS album_artist, s.album_kind AS album_kind, \
+         s.album_tracks AS album_tracks, s.album_pick AS album_pick, s.looks AS looks \
+         FROM catalog_playlist_source_songs s JOIN catalog_playlist_tracks e ON e.id = s.entry_id \
+         WHERE s.playlist_id = ?1 AND s.followed_up_at IS NULL \
+         AND (s.look_again_at IS NULL OR s.look_again_at <= ?2) \
+         AND (?3 = 0 OR e.album_id IS NULL) ORDER BY e.position";
+    /// One song a sync still has to follow up.
+    pub(super) row OpenSourceSongColumns for [OPEN_SOURCE_SONGS] {
+        song_id: String,
+        entry_id: String,
+        track_name: String,
+        artist_name: String,
+        album_name: String,
+        album_id: Option<String>,
+        recording_mbid: Option<String>,
+        isrc: Option<String>,
+        duration_ms: Option<i64>,
+        playable: bool,
+        album_source_id: Option<String>,
+        album_title: String,
+        album_artist: String,
+        album_kind: Option<SourceAlbumKind>,
+        album_tracks: Option<u32>,
+        album_pick: Option<AlbumPick>,
+        looks: i64,
+    }
+    /// The release groups playlist `?1`'s entries were given, by the
+    /// source album their songs are on: none moved to an artist's own album.
+    pub(super) PLACED_ALBUMS = "SELECT s.album_source_id AS album_source_id, \
+         lower(e.album_id) AS album_id \
+         FROM catalog_playlist_source_songs s JOIN catalog_playlist_tracks e ON e.id = s.entry_id \
+         WHERE s.playlist_id = ?1 AND s.album_source_id IS NOT NULL AND e.album_id IS NOT NULL \
+         AND s.album_pick IS NOT 'own_album' ORDER BY e.position";
+    /// A source album and the release group one of its songs was given.
+    pub(super) row PlacedAlbum for [PLACED_ALBUMS] {
+        album_source_id: String,
+        album_id: String,
+    }
+    /// The titles and ISRCs of playlist `?1`'s songs on source album `?2`.
+    pub(super) SOURCE_ALBUM_SONGS = "SELECT e.track_name AS track_name, e.isrc AS isrc \
+         FROM catalog_playlist_source_songs s JOIN catalog_playlist_tracks e ON e.id = s.entry_id \
+         WHERE s.playlist_id = ?1 AND s.album_source_id = ?2 ORDER BY e.position";
+    /// One song of a source album.
+    pub(super) row SourceAlbumSong for [SOURCE_ALBUM_SONGS] {
+        track_name: String,
+        isrc: Option<String>,
+    }
+    /// The entries of playlist `?1` a sync asks for at its next pass: not
+    /// followed up, with no look put off past `?2` (one put off is a song
+    /// the sync tried and could not ask for).
+    pub(super) OPEN_SOURCE_ENTRIES = "SELECT entry_id FROM catalog_playlist_source_songs \
+         WHERE playlist_id = ?1 AND followed_up_at IS NULL AND entry_id IS NOT NULL \
+         AND (look_again_at IS NULL OR look_again_at <= ?2)";
+    /// Give entry `?2` of playlist `?1`, still on release group `?3` with
+    /// no file and no source, the artist's own album `?4`: its cover `?5`,
+    /// its title `?6` and, when known, the recording `?7` on it.
+    pub(super) MOVE_TO_OWN_ALBUM = "UPDATE catalog_playlist_tracks SET album_id = ?4, \
+         cover_url = ?5, album_name = ?6, recording_mbid = ?7 \
+         WHERE id = ?2 AND playlist_id = ?1 AND lower(album_id) = ?3 AND source_type = '' \
+         AND library_file_id IS NULL";
+    /// Playlist `?1`'s source song `?2` was moved off the source's filing.
+    pub(super) PICK_OWN_ALBUM = "UPDATE catalog_playlist_source_songs \
+         SET album_pick = 'own_album' WHERE playlist_id = ?1 AND source_song_id = ?2";
+    /// The song a sync moved from its source's filing that playlist `?1`'s
+    /// entry `?2` is, with the entry's album and recording now, the request
+    /// the sync filed for it, and whether that request covers another of
+    /// the playlist's songs too.
+    pub(super) MOVED_SONG = "SELECT s.source_song_id AS song_id, \
+         s.album_source_id AS album_source_id, s.album_title AS album_title, \
+         s.album_artist AS album_artist, s.album_kind AS album_kind, \
+         s.album_tracks AS album_tracks, lower(e.album_id) AS album_id, \
+         e.recording_mbid AS recording_mbid, s.filed_kind AS filed_kind, \
+         s.filed_key AS filed_key, EXISTS (SELECT 1 FROM catalog_playlist_source_songs o \
+         WHERE o.playlist_id = s.playlist_id AND o.filed_kind = s.filed_kind \
+         AND o.filed_key = s.filed_key AND o.source_song_id <> s.source_song_id) AS filed_shared \
+         FROM catalog_playlist_source_songs s JOIN catalog_playlist_tracks e ON e.id = s.entry_id \
+         WHERE s.playlist_id = ?1 AND s.entry_id = ?2 AND s.album_pick = 'own_album'";
+    /// A song a sync moved, and where it is now.
+    pub(super) row MovedSongColumns for [MOVED_SONG] {
+        song_id: String,
+        album_source_id: Option<String>,
+        album_title: String,
+        album_artist: String,
+        album_kind: Option<SourceAlbumKind>,
+        album_tracks: Option<u32>,
+        album_id: Option<String>,
+        recording_mbid: Option<String>,
+        filed_kind: Option<FiledKind>,
+        filed_key: Option<String>,
+        filed_shared: bool,
+    }
+    /// Put playlist `?1`'s entry `?2`, still on the artist's own album `?3`
+    /// with no file and no source, back on its source's album: release
+    /// group `?4` (none when nothing proves one), cover `?5`, title `?6`.
+    pub(super) KEEP_SOURCE_ALBUM = "UPDATE catalog_playlist_tracks SET album_id = ?4, \
+         cover_url = ?5, album_name = ?6, recording_mbid = NULL \
+         WHERE id = ?2 AND playlist_id = ?1 AND lower(album_id) = ?3 AND source_type = '' \
+         AND library_file_id IS NULL";
+    /// A person kept playlist `?1`'s source song `?2` on its source's
+    /// album: a sync asks for it there, from its first look.
+    pub(super) PICK_SOURCE_ALBUM = "UPDATE catalog_playlist_source_songs \
+         SET album_pick = 'kept_spotify', followed_up_at = NULL, filed_kind = NULL, \
+         filed_key = NULL, looks = 0, look_again_at = NULL \
+         WHERE playlist_id = ?1 AND source_song_id = ?2";
+    /// The source's album of each of playlist `?1`'s entries a sync moved
+    /// to the artist's own album.
+    pub(super) LISTED_ON = "SELECT entry_id, album_title FROM catalog_playlist_source_songs \
+         WHERE playlist_id = ?1 AND album_pick = 'own_album' AND entry_id IS NOT NULL";
+    /// An entry and the album its source lists it on.
+    pub(super) row ListedOn for [LISTED_ON] {
+        entry_id: String,
+        album_title: String,
+    }
+    /// A sync followed up playlist `?1`'s source song `?2` at `?3`.
+    pub(super) FOLLOW_UP_SOURCE_SONG = "UPDATE catalog_playlist_source_songs \
+         SET followed_up_at = ?3 WHERE playlist_id = ?1 AND source_song_id = ?2 \
+         AND followed_up_at IS NULL";
+    /// A sync filed a request of kind `?4` for MusicBrainz id `?5` that
+    /// covers playlist `?1`'s source song `?2`, at `?3`.
+    pub(super) FILE_SOURCE_SONG = "UPDATE catalog_playlist_source_songs \
+         SET followed_up_at = ?3, filed_kind = ?4, filed_key = ?5 \
+         WHERE playlist_id = ?1 AND source_song_id = ?2 AND followed_up_at IS NULL";
+    /// Nothing proved playlist `?1`'s source song `?2`'s album: look again
+    /// at `?3`.
+    pub(super) LOOK_AGAIN_SOURCE_SONG = "UPDATE catalog_playlist_source_songs \
+         SET looks = looks + 1, look_again_at = ?3 WHERE playlist_id = ?1 \
+         AND source_song_id = ?2 AND followed_up_at IS NULL";
     /// What a link pass follows: the library's catalog revision, which
     /// every change to its albums and tracks moves, and the latest change
     /// to any playlist, which adding entries moves.
@@ -607,4 +971,65 @@ pub(super) fn mark_play(tracks: MarkTracks, played: bool) -> String {
          SELECT ?1, id, {values} FROM ({tracks}) WHERE true \
          ON CONFLICT (user_id, local_track_id) DO UPDATE SET {update}"
     )
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+
+    fn explain(conn: &rusqlite::Connection, sql: &str, params: &[&dyn rusqlite::ToSql]) -> String {
+        let plan_sql = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut stmt = conn.prepare(&plan_sql).unwrap();
+        stmt.query_map(params, |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn list_covers_and_membership_do_not_scan_all_playlist_tracks() {
+        let dir =
+            std::env::temp_dir().join(format!("dn-collections-plan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("collections-plan.db");
+        droppedneedle_kernel::db::migrate::migrate_file(
+            &path,
+            &droppedneedle_kernel::schema::CHAIN,
+        )
+        .unwrap();
+        let runtime = droppedneedle_kernel::db::factory::open_runtime(
+            &droppedneedle_kernel::db::factory::DbConfig::new(
+                &path,
+                std::sync::Arc::new(droppedneedle_kernel::clock::SystemClock),
+            ),
+        )
+        .await
+        .unwrap();
+        let (covers_plan, membership_plan) = runtime
+            .db()
+            .read("test.plan.collections", |conn| {
+                let covers = explain(conn, LIST_COVERS.text(), &[&"u1", &4_i64]);
+                let membership = explain(
+                    conn,
+                    MEMBERSHIP.text(),
+                    &[&"u1", &r#"[["Song","Artist","Album"]]"#],
+                );
+                Ok::<_, droppedneedle_kernel::db::DbError>((covers, membership))
+            })
+            .await
+            .unwrap();
+        assert!(
+            !covers_plan.contains("SCAN t")
+                && !covers_plan.contains("SCAN catalog_playlist_tracks"),
+            "LIST_COVERS must drive catalog_playlist_tracks by readable playlist_id:\n{covers_plan}"
+        );
+        assert!(
+            !membership_plan.contains("SCAN t")
+                && !membership_plan.contains("SCAN catalog_playlist_tracks"),
+            "MEMBERSHIP must drive catalog_playlist_tracks by readable playlist_id:\n{membership_plan}"
+        );
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

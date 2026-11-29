@@ -9,17 +9,17 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::library::{CompatError, CompatLibrary, ImageBytes, cover_version, whole};
+use crate::library::{CompatError, CompatLibrary, ImageBytes, SoundSeed, cover_version, whole};
 use crate::playback::{CompatPlayback, Reporter};
 use crate::queues::CompatQueues;
 use crate::settings::LiveSettings;
+use crate::sound::CompatSound;
 use crate::subsonic::advanced;
 use crate::subsonic::ids::{IdKind, without_cover_version};
 use crate::subsonic::picture::PictureSigner;
 use crate::subsonic::records::{
-    AlbumSort, BookmarkRecord, ClientInfo, LastScan, LyricLine, LyricsData, NowPlayingRow,
-    PlaylistDetail, PlaylistEntry, PlaylistRecord, PlaylistSummary, QueueState, ScanStatusData,
-    TranscodeDecisionData,
+    AlbumSort, BookmarkRecord, ClientInfo, LastScan, NowPlayingRow, PlaylistDetail, PlaylistEntry,
+    PlaylistRecord, PlaylistSummary, QueueState, ScanStatusData, TranscodeDecisionData,
 };
 use crate::subsonic::views::{ViewAlbum, ViewArtist, ViewGenre, ViewRating, ViewTrack};
 use droppedneedle_auth::users::UsersDeps;
@@ -34,6 +34,7 @@ use droppedneedle_library::scan::Counter;
 use droppedneedle_library::scan::models::{ScanKind, ScanRequest, ScanTrigger};
 use droppedneedle_library::scan::store::ScanStoreError;
 use droppedneedle_library::scans::Scans;
+use droppedneedle_library::tags::lyrics::Lyrics;
 use droppedneedle_providers::musicbrainz::is_valid_mbid;
 
 /// Unix seconds to the `YYYY-MM-DDTHH:MM:SSZ` form Subsonic shows.
@@ -541,12 +542,75 @@ impl SubsonicStore {
         &self,
         file_ids: &[String],
     ) -> Result<HashMap<String, ViewTrack>, CompatError> {
-        let tracks = self.library.tracks_by_ids(file_ids).await?;
-        Ok(self
-            .tracks_for_caller(tracks)
-            .await?
-            .into_iter()
-            .map(|view| (view.file_id.clone(), view))
+        let mut unique = file_ids.to_vec();
+        unique.sort();
+        unique.dedup();
+        if unique.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut out = HashMap::with_capacity(unique.len());
+        for chunk in unique.chunks(500) {
+            let tracks = self.library.tracks_by_ids(chunk).await?;
+            for view in self.tracks_for_caller(tracks).await? {
+                out.insert(view.file_id.clone(), view);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Artists by id in the order asked, skipping missing ids, without loading
+    /// their albums.
+    pub async fn get_artists_by_ids(
+        &self,
+        artist_ids: &[String],
+    ) -> Result<Vec<ViewArtist>, CompatError> {
+        let mut unique = artist_ids.to_vec();
+        unique.sort();
+        unique.dedup();
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut by_id = HashMap::with_capacity(unique.len());
+        for chunk in unique.chunks(500) {
+            let artists = self.library.artists_by_ids(chunk).await?;
+            for view in self.artists_for_caller(artists).await? {
+                by_id.insert(view.artist_mbid.clone(), view);
+            }
+        }
+        Ok(artist_ids
+            .iter()
+            .filter_map(|id| by_id.get(id).cloned())
+            .collect())
+    }
+
+    /// Albums with at least one streamable track, by id in the order asked,
+    /// without loading their tracks.
+    pub async fn get_albums_by_ids(
+        &self,
+        album_ids: &[String],
+    ) -> Result<Vec<ViewAlbum>, CompatError> {
+        let mut unique = album_ids.to_vec();
+        unique.sort();
+        unique.dedup();
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut by_id = HashMap::with_capacity(unique.len());
+        for chunk in unique.chunks(500) {
+            let albums: Vec<PlayerAlbum> = self
+                .library
+                .albums_in_order(chunk)
+                .await?
+                .into_iter()
+                .filter(|album| album.record.track_count > 0)
+                .collect();
+            for view in self.albums_for_caller(albums).await? {
+                by_id.insert(view.rg_mbid.clone(), view);
+            }
+        }
+        Ok(album_ids
+            .iter()
+            .filter_map(|id| by_id.get(id).cloned())
             .collect())
     }
 
@@ -572,6 +636,18 @@ impl SubsonicStore {
             .track_page(&query, order, limit as u64, offset as u64)
             .await?;
         self.tracks_for_caller(tracks).await
+    }
+
+    /// The caller's view of the library's copies of the songs a song link
+    /// names, `None` when `query` is no song link.
+    pub async fn song_link_tracks(
+        &self,
+        query: &str,
+    ) -> Result<Option<Vec<ViewTrack>>, CompatError> {
+        match self.library.song_link_tracks(query).await? {
+            Some(tracks) => Ok(Some(self.tracks_for_caller(tracks).await?)),
+            None => Ok(None),
+        }
     }
 
     /// Albums page with sort, year bounds, genre, and match query.
@@ -837,6 +913,40 @@ impl SubsonicStore {
         self.tracks_for_caller(ranked).await
     }
 
+    /// The sound engine apps read.
+    pub fn sound(&self) -> &CompatSound {
+        &self.library.sound
+    }
+
+    /// Up to `count` tracks that sound like `seed` for `user_id`, in a
+    /// station's walking order; empty while the engine does not answer.
+    pub async fn sound_similar(
+        &self,
+        user_id: &str,
+        seed: SoundSeed<'_>,
+        count: usize,
+    ) -> Result<Vec<ViewTrack>, CompatError> {
+        let ids = self.library.sound_similar(user_id, seed, count).await?;
+        self.get_tracks_in_order(&ids).await
+    }
+
+    /// Tracks by file id, in the order asked; missing ids drop out.
+    pub async fn get_tracks_in_order(&self, ids: &[String]) -> Result<Vec<ViewTrack>, CompatError> {
+        let tracks = self.library.tracks_in_order(ids).await?;
+        self.tracks_for_caller(tracks).await
+    }
+
+    /// Up to `count` library artists like the artist with MusicBrainz id
+    /// `artist_mbid`, from kept rows only.
+    pub async fn similar_artists(
+        &self,
+        artist_mbid: &str,
+        count: usize,
+    ) -> Result<Vec<ViewArtist>, CompatError> {
+        let artists = self.library.similar_artists(artist_mbid, count).await?;
+        self.artists_for_caller(artists).await
+    }
+
     /// Similar songs for an artist mbid.
     pub async fn get_similar_songs(
         &self,
@@ -856,6 +966,8 @@ impl SubsonicStore {
     }
 
     /// The playlists the user may read, with streamable counts (#181).
+    /// `owner_name` is the owner's chosen name, the only one another user
+    /// may see; the owner's own reads use their username.
     pub async fn get_all_playlists(
         &self,
         user_id: &str,
@@ -868,16 +980,17 @@ impl SubsonicStore {
             .map(|visible| PlaylistSummary {
                 record: record(visible),
                 is_owner: visible.is_owner,
-                can_edit: visible.is_owner || visible.row.shared_to_edit,
-                owner_name: visible.row.owner_name.clone().unwrap_or_default(),
+                can_edit: visible.can_edit(),
+                owner_name: visible.row.owner_listed_name.clone().unwrap_or_default(),
                 song_count: visible.row.streamable_count as i64,
                 duration: visible.row.streamable_duration.round() as i64,
             })
             .collect())
     }
 
-    /// The display name of a playlist's owner when it is someone else's
-    /// the user may read; None when it is theirs or they may not read it.
+    /// The chosen name of the owner of a playlist that is someone else's
+    /// and the user may read, empty when they chose none; None when it is
+    /// the user's own or they may not read it.
     pub async fn other_owner_name(
         &self,
         playlist_id: &str,
@@ -888,10 +1001,10 @@ impl SubsonicStore {
             .playlist(user_id, playlist_id)
             .await?
             .filter(|visible| !visible.is_owner)
-            .map(|visible| visible.row.owner_name.unwrap_or_default()))
+            .map(|visible| visible.row.owner_listed_name.unwrap_or_default()))
     }
 
-    /// Playlist detail, or None.
+    /// Playlist detail, or None. `owner_name` is as in `get_all_playlists`.
     pub async fn get_playlist_with_tracks(
         &self,
         playlist_id: &str,
@@ -911,8 +1024,8 @@ impl SubsonicStore {
             record: record(&visible),
             tracks,
             is_owner: visible.is_owner,
-            can_edit: visible.is_owner || visible.row.shared_to_edit,
-            owner_name: visible.row.owner_name.clone().unwrap_or_default(),
+            can_edit: visible.can_edit(),
+            owner_name: visible.row.owner_listed_name.clone().unwrap_or_default(),
         }))
     }
 
@@ -945,18 +1058,20 @@ impl SubsonicStore {
         Ok(saved_record(saved))
     }
 
-    /// Replace a playlist's entries with the library files `file_ids` and,
-    /// when `name` is given, rename it, as one write. Nothing is read back.
+    /// Rewrite a playlist's `served` entries (those the app was shown) as
+    /// the library files `file_ids` and, when `name` is given, rename it,
+    /// as one write. Nothing is read back.
     pub async fn replace_playlist(
         &self,
         playlist_id: &str,
         user_id: &str,
         name: Option<&str>,
+        served: Vec<String>,
         file_ids: &[String],
     ) -> Result<PlaylistRecord, CompatError> {
         let saved = self
             .library
-            .replace_playlist(user_id, playlist_id, name, file_ids)
+            .replace_playlist(user_id, playlist_id, name, served, file_ids)
             .await?;
         Ok(saved_record(saved))
     }
@@ -1181,17 +1296,13 @@ impl SubsonicStore {
         Ok(self.queues.delete_bookmark(user_id, file_id).await?)
     }
 
-    /// Lyrics for a track, or None.
-    pub async fn get_lyrics(&self, file_id: &str) -> Result<Option<LyricsData>, CompatError> {
-        Ok(self.library.lyrics(file_id).await?.map(|doc| LyricsData {
-            language: "und".to_owned(),
-            synced: doc.synced,
-            lines: doc
-                .lines
-                .into_iter()
-                .map(|(value, start_ms)| LyricLine { value, start_ms })
-                .collect(),
-        }))
+    /// Lyrics for a track, or None. The caller's online lookups are
+    /// capped, as every player app's are.
+    pub async fn get_lyrics(&self, file_id: &str) -> Result<Option<Lyrics>, CompatError> {
+        match &self.caller {
+            Some(user_id) => self.library.app_lyrics(file_id, user_id).await,
+            None => self.library.lyrics(file_id).await,
+        }
     }
 
     /// Avatar bytes + content type, or None.

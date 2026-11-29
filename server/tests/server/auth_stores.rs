@@ -24,7 +24,7 @@ use droppedneedle_auth::users::models::{
     AppPasswordRecord, LocalCredential, PasswordReset, UserRecord,
 };
 use droppedneedle_auth::users::roles::{Role, SessionKind as UserSessionKind};
-use droppedneedle_auth::users::services::{self, verify_app_password};
+use droppedneedle_auth::users::services;
 use droppedneedle_auth::users::stores::{BoxFuture, RoleChange, UserDeletion};
 use droppedneedle_kernel::clock::SystemClock;
 use droppedneedle_kernel::db::{DbError, Lane};
@@ -557,16 +557,32 @@ async fn users_named_by_library_history_are_not_deleted() {
     );
     assert!(fx.auth.users.get_by_id("user-2").await.unwrap().is_some());
 
-    // Once nothing names the account, it goes, and its discover rows and
-    // discovery batches with it.
+    // Once nothing names the account, it goes, and its plays, marks, their
+    // album summary, its discover rows and discovery batches with it.
+    // Another account's play and summary stay.
     let side = rusqlite::Connection::open(fx.runtime().path()).unwrap();
     side.busy_timeout(std::time::Duration::from_secs(5))
         .unwrap();
     side.execute_batch(
         "DELETE FROM library_artist_reconciliation_dismissals; \
-         INSERT INTO catalog_ignored_releases (user_id, release_group_mbid_lower, \
-         release_group_mbid, artist_mbid, release_name, artist_name, ignored_at) \
-         VALUES ('user-2', 'rg', 'RG', 'a', 'R', 'A', 1); \
+         INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, \
+         updated_at) VALUES ('artist-1', 'A', 'a', 'group', 1, 1); \
+         INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, \
+         album_artist_id, grouping_source, created_at, updated_at) \
+         VALUES ('album-1', 'root-1', 'g', 'T', 't', 'artist-1', 'automatic', 1, 1); \
+         INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, \
+         path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, \
+         album_title, album_title_folded, file_format, availability, ingest_source, \
+         imported_at, membership_source) VALUES ('track-1', 'album-1', 'root-1', '/m/1', \
+         '1', 'h1', 1, 1, 's', 'S', 's', 'T', 't', 'flac', 'indexed', 'scan', 1, 'automatic'); \
+         INSERT INTO library_play_history (id, user_id, local_album_id, track_name, \
+         artist_name, played_at) VALUES ('play-2', 'user-2', 'album-1', 'S', 'A', 1000), \
+         ('play-1', 'admin-1', 'album-1', 'S', 'A', 1000); \
+         INSERT INTO catalog_user_play_marks (user_id, local_track_id, marked_played_at) \
+         VALUES ('user-2', 'track-1', 2000); \
+         INSERT INTO catalog_discover_feedback (user_id, target, target_mbid_lower, kind, \
+         created_at) VALUES ('user-2', 'album', 'rg', 'no', 1), \
+         ('user-2', 'artist', 'a', 'not_artist', 1); \
          INSERT INTO catalog_cached_pages (user_id, page, source, listenbrainz, lastfm, \
          payload, built_at) VALUES ('user-2', 'home', 's', 0, 0, x'7b7d', 1); \
          INSERT INTO catalog_discover_activity (user_id, feature, source, used_at) \
@@ -585,13 +601,24 @@ async fn users_named_by_library_history_are_not_deleted() {
     assert_eq!(
         count(
             &fx,
-            "SELECT (SELECT COUNT(*) FROM catalog_ignored_releases) \
+            "SELECT (SELECT COUNT(*) FROM catalog_discover_feedback) \
              + (SELECT COUNT(*) FROM catalog_cached_pages) \
              + (SELECT COUNT(*) FROM catalog_discover_activity) \
              + (SELECT COUNT(*) FROM acquire_discovery_batches) \
-             + (SELECT COUNT(*) FROM acquire_discovery_batch_items)"
+             + (SELECT COUNT(*) FROM acquire_discovery_batch_items) \
+             + (SELECT COUNT(*) FROM library_play_history WHERE user_id = 'user-2') \
+             + (SELECT COUNT(*) FROM catalog_user_play_marks WHERE user_id = 'user-2') \
+             + (SELECT COUNT(*) FROM library_user_album_plays WHERE user_id = 'user-2')"
         ),
         0
+    );
+    assert_eq!(
+        count(
+            &fx,
+            "SELECT (SELECT COUNT(*) FROM library_play_history WHERE user_id = 'admin-1') \
+             + (SELECT COUNT(*) FROM library_user_album_plays WHERE user_id = 'admin-1')"
+        ),
+        2
     );
 }
 
@@ -625,32 +652,6 @@ async fn app_password_cap_holds_under_parallel_creates() {
         }
     }
     assert_eq!(inserted, services::MAX_ACTIVE_APP_PASSWORDS);
-}
-
-#[tokio::test]
-async fn app_password_verify_is_decrypt_free_and_stamps_use() {
-    let fx = fixture("ap-verify").await;
-    let deps = fx.deps.clone();
-    deps.users
-        .insert(user_row("user-1", "ada", Role::User))
-        .await
-        .unwrap();
-    let secret = tokens::mint_token().unwrap();
-    let mut row = app_password("ap-1", "user-1", &secret, &fx.deps.crypto);
-    // Verification must never decrypt: a ciphertext from another key still
-    // verifies, which is what keeps key rotation safe.
-    row.secret_encrypted = "v3:not-decryptable".to_owned();
-    deps.app_passwords.insert_capped(row, 25).await.unwrap();
-
-    let authed = verify_app_password(&deps, &secret, Some("Symfonium"))
-        .await
-        .unwrap();
-    assert_eq!(authed.user_id, "user-1");
-    let row = deps.app_passwords.get_by_id("ap-1").await.unwrap().unwrap();
-    assert_eq!(row.last_used_at, Some(TEST_NOW));
-    assert_eq!(row.last_client.as_deref(), Some("Symfonium"));
-    assert!(deps.app_passwords.revoke("ap-1").await.unwrap());
-    assert!(verify_app_password(&deps, &secret, None).await.is_none());
 }
 
 #[tokio::test]

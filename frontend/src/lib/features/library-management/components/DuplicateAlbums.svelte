@@ -161,8 +161,10 @@
 											loading={working === group.id}
 											disabled={working !== null}
 											aria-label={`Tidy up ${group.title}`}
-											onclick={() => void askTidy(group)}>Tidy up</Button
+											onclick={() => void askTidy(group)}
 										>
+											Tidy up
+										</Button>
 									{/if}
 								</div>
 							</div>
@@ -220,8 +222,10 @@
 				<Button
 					variant="ghost"
 					loading={duplicates.isFetchingNextPage}
-					onclick={() => duplicates.fetchNextPage()}>Show more</Button
+					onclick={() => duplicates.fetchNextPage()}
 				>
+					Show more
+				</Button>
 			</div>
 		{/if}
 	</QueryBoundary>

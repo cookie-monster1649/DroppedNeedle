@@ -1,13 +1,18 @@
 <!--
 	A row of counts: each a big Anton number over a mono caps label, split by
-	thin rules. Real counts only; a caller leaves out a count it does not
+	thin rules, one of them in the title colour where it is the count the row
+	is about. Real counts only; a caller leaves out a count it does not
 	have rather than show a zero it guessed. On a narrow screen the row keeps
-	its columns and the numbers step down.
+	its columns and the numbers step down; with `phoneRows` a row of more
+	than three counts goes into rows of three on a phone instead, so every
+	label reads whole.
 -->
 <script lang="ts" module>
 	export interface Stat {
 		label: string;
 		value: number | string;
+		/** The number in the title colour: the one count the row is about. */
+		accent?: boolean;
 	}
 </script>
 
@@ -16,19 +21,21 @@
 		stats: Stat[];
 		/** What the counts are of, for screen readers. */
 		label: string;
+		/** On a phone, rows of three counts rather than one row. */
+		phoneRows?: boolean;
 		/** Layout only: margin, alignment. */
 		class?: string;
 	}
 
-	let { stats, label, class: className = '' }: Props = $props();
+	let { stats, label, phoneRows = false, class: className = '' }: Props = $props();
 </script>
 
 {#if stats.length > 0}
-	<dl class="dn-stats {className}" aria-label={label}>
+	<dl class="dn-stats {className}" data-phone-rows={phoneRows ? '' : undefined} aria-label={label}>
 		{#each stats as stat (stat.label)}
 			<div class="dn-stats__item">
 				<dt class="dn-stats__label">{stat.label}</dt>
-				<dd class="dn-stats__value">{stat.value}</dd>
+				<dd class="dn-stats__value" data-accent={stat.accent ? '' : undefined}>{stat.value}</dd>
 			</div>
 		{/each}
 	</dl>
@@ -65,6 +72,10 @@
 		font-synthesis: none;
 	}
 
+	.dn-stats__value[data-accent] {
+		color: var(--color-title);
+	}
+
 	.dn-stats__label {
 		font-family: var(--font-mono);
 		font-size: 0.6875rem;
@@ -73,6 +84,18 @@
 		text-transform: uppercase;
 		white-space: nowrap;
 		color: var(--color-base-content);
+	}
+
+	@media (max-width: 639px) {
+		.dn-stats[data-phone-rows] {
+			grid-auto-flow: row;
+			grid-template-columns: repeat(3, minmax(0, 1fr));
+			row-gap: 1rem;
+		}
+		.dn-stats[data-phone-rows] .dn-stats__item:nth-child(3n + 1) {
+			border-left: 0;
+			padding-left: 0;
+		}
 	}
 
 	@media (min-width: 1024px) {

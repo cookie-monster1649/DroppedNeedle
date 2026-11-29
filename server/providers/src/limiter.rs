@@ -30,7 +30,7 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::calls::{CallCount, CallOutcome, CallTally};
-use crate::rates::{RATES, Rate, RateRow};
+use crate::rates::{RATES, Rate, RateRow, SHARED_RESTS, shared_rest};
 
 /// Floating-point slack for token comparisons.
 const EPSILON: f64 = 1e-9;
@@ -309,6 +309,32 @@ impl Drop for InFlight<'_> {
     }
 }
 
+/// The end of the latest rest any row of one shared rest asked for.
+#[derive(Debug, Default)]
+pub struct RestGroup {
+    until: Mutex<Option<Instant>>,
+}
+
+impl RestGroup {
+    /// Keep the later of the two: a rest already running never shortens.
+    fn rest_until(&self, until: Instant) {
+        let mut end = self
+            .until
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if end.is_none_or(|current| current < until) {
+            *end = Some(until);
+        }
+    }
+
+    fn until(&self) -> Option<Instant> {
+        *self
+            .until
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
 /// A token-bucket limiter with priority-ordered waiters.
 ///
 /// Cheap to share (`&self` methods only). The mutex is a plain std mutex
@@ -317,6 +343,9 @@ impl Drop for InFlight<'_> {
 pub struct RateLimiter {
     state: Mutex<BucketState>,
     calls: Arc<CallTally>,
+    /// The rest this row shares with the other rows of its `SHARED_RESTS`
+    /// entry, if any.
+    rest_group: Option<Arc<RestGroup>>,
 }
 
 impl RateLimiter {
@@ -361,7 +390,16 @@ impl RateLimiter {
                 sequence: 0,
             }),
             calls: Arc::new(CallTally::new()),
+            rest_group: None,
         }
+    }
+
+    /// This row, sharing `group`'s rest with its siblings: a wait any of
+    /// them asks for pauses this row too.
+    #[must_use]
+    pub fn resting_with(mut self, group: Arc<RestGroup>) -> Self {
+        self.rest_group = Some(group);
+        self
     }
 
     /// The shape this limiter enforces now.
@@ -371,9 +409,22 @@ impl RateLimiter {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BucketState> {
-        self.state
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(|poison| poison.into_inner());
+        // A sibling's rest applies here too, before any path reads the
+        // row: the state lock is held first, the group lock only briefly.
+        if let Some(group) = &self.rest_group
+            && let Some(until) = group.until()
+            && Instant::now() < until
+            && state.paused_until.is_none_or(|current| current < until)
+        {
+            state.refresh();
+            state.paused_until = Some(until);
+            state.tokens = 0.0;
+        }
+        state
     }
 
     /// Wait for one token and one in-flight slot at `priority`. The slot is
@@ -564,6 +615,15 @@ impl RateLimiter {
         state.tokens = 0.0;
     }
 
+    /// A wait the provider's own host asked for: rows of one shared rest
+    /// all wait it out.
+    pub fn cool_down_shared(&self, delay: Duration) {
+        self.cool_down(delay);
+        if let Some(group) = &self.rest_group {
+            group.rest_until(Instant::now() + delay);
+        }
+    }
+
     /// How much of a cooldown is left; zero when none runs.
     #[must_use]
     pub fn cooling_for(&self) -> Duration {
@@ -634,13 +694,32 @@ pub struct LimiterSet {
 }
 
 impl LimiterSet {
-    /// One limiter per row of [`RATES`].
+    /// One limiter per row of [`RATES`]; the members of a shared rest
+    /// ([`SHARED_RESTS`]) also wait out one another's rests.
     #[must_use]
     pub fn new() -> Self {
+        let groups: Vec<(&'static str, Arc<RestGroup>)> = SHARED_RESTS
+            .iter()
+            .map(|rest| (rest.name, Arc::new(RestGroup::default())))
+            .collect();
+        let group_of = |source: &str| {
+            let name = shared_rest(source)?.name;
+            groups
+                .iter()
+                .find(|(group, _)| *group == name)
+                .map(|(_, group)| Arc::clone(group))
+        };
         Self {
             limiters: RATES
                 .iter()
-                .map(|row| (row.source, Arc::new(RateLimiter::from_row(row))))
+                .map(|row| {
+                    let limiter = RateLimiter::from_row(row);
+                    let limiter = match group_of(row.source) {
+                        Some(group) => limiter.resting_with(group),
+                        None => limiter,
+                    };
+                    (row.source, Arc::new(limiter))
+                })
                 .collect(),
         }
     }
@@ -755,6 +834,59 @@ mod tests {
         background.await.expect("background joins");
         user.await.expect("user joins");
         assert_eq!(*order.lock().await, ["user", "background"]);
+    }
+
+    /// MusicBrainz, the Cover Art Archive and ListenBrainz share one rest: a
+    /// wait one of them asks for rests all three; a row outside the shared
+    /// rest keeps its own pace.
+    #[tokio::test(start_paused = true)]
+    async fn metabrainz_rows_share_a_rest() {
+        let set = LimiterSet::new();
+        set.limiter("musicbrainz")
+            .expect("musicbrainz has a row")
+            .cool_down_shared(Duration::from_secs(30));
+        for source in ["coverartarchive", "listenbrainz"] {
+            let rest = set.limiter(source).expect("row").cooling_for();
+            assert!(
+                rest > Duration::from_secs(29),
+                "{source} waits out MusicBrainz's rest: {rest:?}"
+            );
+        }
+        for source in ["lastfm", "brainzmash"] {
+            assert_eq!(
+                set.limiter(source).expect("row").cooling_for(),
+                Duration::ZERO,
+                "{source} sits outside the MetaBrainz rest"
+            );
+        }
+
+        let plain = LimiterSet::new();
+        plain
+            .limiter("coverartarchive")
+            .expect("coverartarchive has a row")
+            .cool_down(Duration::from_secs(30));
+        assert_eq!(
+            plain
+                .limiter("musicbrainz")
+                .expect("musicbrainz has a row")
+                .cooling_for(),
+            Duration::ZERO,
+            "a plain cooldown rests only its own row"
+        );
+
+        tokio::time::advance(Duration::from_secs(31)).await;
+        for source in ["musicbrainz", "coverartarchive", "listenbrainz"] {
+            assert_eq!(
+                set.limiter(source).expect("row").cooling_for(),
+                Duration::ZERO,
+                "{source} is free once the rest ends"
+            );
+        }
+        assert_eq!(
+            plain.limiter("coverartarchive").expect("row").cooling_for(),
+            Duration::ZERO,
+            "the plain cooldown ends with the rest"
+        );
     }
 
     #[tokio::test(start_paused = true)]

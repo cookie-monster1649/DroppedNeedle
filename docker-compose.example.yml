@@ -1,9 +1,10 @@
 # DroppedNeedle example compose.
 #
-# DroppedNeedle downloads through your OWN slskd (Soulseek) or SABnzbd with Newznab
-# indexers (Usenet), or a plugin download source; it doesn't run slskd or SABnzbd for
-# you. Start them yourself, then connect them under Settings > Download Client. A
-# commented-out slskd sidecar is at the bottom.
+# DroppedNeedle downloads through your OWN slskd (Soulseek), SABnzbd with Newznab
+# indexers (Usenet) or Deemix (Deezer), or a plugin download source; it doesn't run
+# them for you. Start them yourself, then connect them under Settings > Download
+# Client (Deemix: docs/download-clients.md). A commented-out slskd sidecar is at the
+# bottom.
 # Full walkthrough: the Quick start section of the README.
 
 services:
@@ -28,8 +29,8 @@ services:
       - ./cache:/app/cache         # database, backups, cover art and metadata cache
       - ./plugins:/app/plugins     # installed plugins; omit and they vanish on recreate
       # One mount holding both the library and the download clients' completed folders keeps
-      # the paths simple. Imports copy each file out of the downloads folder. Configure the
-      # library root as /data/music.
+      # the paths simple. An import renames each file out of the downloads folder when both
+      # are on one filesystem, and copies it otherwise. Configure the library root as /data/music.
       # Avoid nested binds beneath /data: they create new mount boundaries even on one disk.
       - /path/to/media:/data:rw
       # OPTIONAL drop-import staging. Put its host path beneath /path/to/media and
@@ -38,6 +39,11 @@ services:
       # OPTIONAL (Usenet): point the SABnzbd Downloads mount setting at
       # /data/sabnzbd/complete so it also uses this common media mount.
     restart: unless-stopped
+    logging:
+      driver: json-file      # three 10 MB files; without this the log grows without limit
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 # Optional: run slskd alongside DroppedNeedle (you manage slskd and its shares).
 #  slskd:

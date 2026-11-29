@@ -5,17 +5,26 @@
 //! addresses. It is a constructor argument only: nothing reads it from the
 //! environment or from settings. Services an admin points somewhere in
 //! Settings (download clients, indexers, media servers, the OIDC issuer, a
-//! MusicBrainz mirror) are not listed.
+//! MusicBrainz mirror) are reached only at the address saved there.
 //!
 //! It also carries the two provider ports the library's identification and
 //! contributions read through. `main` leaves both alone, so the live
 //! clients are built; a test puts scripted ones there. And it carries the
 //! ffmpeg the server transcodes with: [`Outbound::live`] finds it on
 //! `PATH` once, at boot; a test gives a stand-in or none.
+//!
+//! The setup guide's candidates are here too: fixed names and ports where
+//! the services the user may run beside the app usually answer, used only
+//! by the guide's keyless probe and never as a saved address, and the
+//! mount table its folder look reads
+//! ([`Outbound::live`] reads `/proc/self/mountinfo` once; a test gives its
+//! own table or none).
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::setup::SetupCandidates;
+use droppedneedle_acquire::imports::mount::MountRow;
 use droppedneedle_library::{contrib::ContribProviders, identify::providers::IdentifyProviders};
 use droppedneedle_providers::{
     acoustid, audiodb, coverart, discogs, geocoding, github, hibp, images, itunes, lastfm,
@@ -57,6 +66,8 @@ pub struct Outbound {
     /// ListenBrainz API root: charts, wrapped, popularity, the Weekly Mix,
     /// scrobble forwarding and the token check.
     pub listenbrainz: String,
+    /// ListenBrainz labs root: the scored similar-artist lists.
+    pub listenbrainz_labs: String,
     /// Last.fm API endpoint: catalog reads, charts, scrobble forwarding
     /// and account linking.
     pub lastfm: String,
@@ -74,6 +85,8 @@ pub struct Outbound {
     pub deezer: String,
     /// The origin Deezer serves artist pictures from.
     pub deezer_images: String,
+    /// Deezer's short-link origin, which song links follow one hop.
+    pub deezer_links: String,
     /// Cover Art Archive origin.
     pub cover_art_archive: String,
     /// Discogs API origin.
@@ -88,6 +101,8 @@ pub struct Outbound {
     pub github_codeload: String,
     /// YouTube Data API host: search and the key check.
     pub youtube: String,
+    /// YouTube's oEmbed endpoint: a song link's video title.
+    pub youtube_oembed: String,
     /// AcoustID API origin.
     pub acoustid: String,
     /// The Pwned Passwords range API behind the password screen, up to
@@ -120,6 +135,10 @@ pub struct Outbound {
     /// The ffmpeg program transcodes run. `None` turns transcoding off:
     /// every stream is the file as it is.
     pub ffmpeg: Option<PathBuf>,
+    /// The setup guide's candidate services, asked only by its probe.
+    pub setup_candidates: SetupCandidates,
+    /// The mount table the setup guide's folder look starts from.
+    pub setup_mounts: Vec<MountRow>,
 }
 
 impl Outbound {
@@ -127,6 +146,7 @@ impl Outbound {
     pub fn live() -> Self {
         Self {
             listenbrainz: listenbrainz::DEFAULT_BASE_URL.to_owned(),
+            listenbrainz_labs: listenbrainz::LABS_BASE_URL.to_owned(),
             lastfm: lastfm::DEFAULT_BASE_URL.to_owned(),
             audiodb: audiodb::DEFAULT_BASE_URL.to_owned(),
             wikidata: wikidata::WIKIDATA_BASE.to_owned(),
@@ -135,6 +155,7 @@ impl Outbound {
             itunes: itunes::SEARCH_URL.to_owned(),
             deezer: preview::DEEZER_API_BASE.to_owned(),
             deezer_images: images::DEEZER_CDN.to_owned(),
+            deezer_links: preview::DEEZER_LINKS_BASE.to_owned(),
             cover_art_archive: coverart::COVER_ART_ARCHIVE_BASE.to_owned(),
             discogs: discogs::API_BASE.to_owned(),
             lrclib: lrclib::API_BASE.to_owned(),
@@ -142,6 +163,7 @@ impl Outbound {
             github_api: github::API_BASE.to_owned(),
             github_codeload: github::CODELOAD_BASE.to_owned(),
             youtube: youtube::YOUTUBE_API_HOST.to_owned(),
+            youtube_oembed: youtube::OEMBED_URL.to_owned(),
             acoustid: acoustid::DEFAULT_BASE_URL.to_owned(),
             pwned_passwords: hibp::RANGE_BASE.to_owned(),
             plex_tv: PLEX_TV_BASE.to_owned(),
@@ -156,6 +178,8 @@ impl Outbound {
             identify_providers: Port::live(),
             contribution_providers: Port::live(),
             ffmpeg: droppedneedle_media::stream::transcode::ffmpeg_on_path(),
+            setup_candidates: SetupCandidates::live(),
+            setup_mounts: droppedneedle_acquire::imports::mount::read_mounts(),
         }
     }
 
@@ -166,12 +190,14 @@ impl Outbound {
             brainzmash: self.brainzmash.clone(),
             coverart: self.cover_art_archive.clone(),
             listenbrainz: self.listenbrainz.clone(),
+            listenbrainz_labs: self.listenbrainz_labs.clone(),
             lastfm: self.lastfm.clone(),
             audiodb: self.audiodb.clone(),
             acoustid: self.acoustid.clone(),
             discogs: self.discogs.clone(),
             itunes: self.itunes.clone(),
             deezer: self.deezer.clone(),
+            deezer_links: self.deezer_links.clone(),
             lrclib: self.lrclib.clone(),
             wikidata: self.wikidata.clone(),
             wikipedia: self.wikipedia.clone(),
@@ -180,6 +206,7 @@ impl Outbound {
             skiddle: self.skiddle.clone(),
             geocoding: self.geocoding.clone(),
             youtube: self.youtube.clone(),
+            youtube_oembed: self.youtube_oembed.clone(),
             github_releases: self.github_releases.clone(),
             github_api: self.github_api.clone(),
             github_codeload: self.github_codeload.clone(),

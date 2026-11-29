@@ -184,8 +184,9 @@ pub struct TaskView {
     pub search_job_id: Option<String>,
     /// The candidate picked from that search, once one was.
     pub candidate_index: Option<i64>,
-    /// A file of the task waits in the held list. Read only by
-    /// [`DownloadDispatch::task`]; false elsewhere.
+    /// The task waits on a file in the held list, its own or another
+    /// task's for the same ask. Read only by [`DownloadDispatch::task`];
+    /// false elsewhere.
     pub held_for_review: bool,
 }
 
@@ -393,7 +394,7 @@ impl DownloadDispatch {
             .map_err(DispatchError::from)
     }
 
-    /// One task with whether a file of it waits in the held list, or
+    /// One task with whether it waits on a file in the held list, or
     /// `None` for an unknown id. Read on the read pool.
     pub async fn task(&self, task_id: &str) -> Result<Option<TaskView>, DispatchError> {
         let task_id = task_id.to_owned();
@@ -411,6 +412,43 @@ impl DownloadDispatch {
             held_for_review: held,
             ..TaskView::from(row)
         }))
+    }
+
+    /// Tasks with whether each waits on a file in the held list, in one read
+    /// snapshot. Unknown ids are omitted from the map.
+    pub async fn tasks_by_ids(
+        &self,
+        task_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, TaskView>, DispatchError> {
+        let mut unique = task_ids.to_vec();
+        unique.sort();
+        unique.dedup();
+        if unique.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let rows = self
+            .journal
+            .read("downloads.tasks_by_ids", move |store| {
+                let mut found = Vec::with_capacity(unique.len());
+                for task_id in &unique {
+                    if let Some(row) = store.get_task(task_id)? {
+                        let held = store.task_held(task_id)?;
+                        found.push((row, held));
+                    }
+                }
+                Ok(found)
+            })
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(row, held)| {
+                let view = TaskView {
+                    held_for_review: held,
+                    ..TaskView::from(row)
+                };
+                (view.id.clone(), view)
+            })
+            .collect())
     }
 
     /// The newest live task for an album, across users.

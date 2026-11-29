@@ -2,18 +2,31 @@ import type {
 	PlaybackSource,
 	PlaybackState,
 	NowPlaying,
+	PlayEnd,
 	QueueItem,
 	SourceType
 } from '$lib/features/player/playback/types';
+import { untrack } from 'svelte';
 import { createPlaybackSource } from '$lib/features/player/playback/createSource';
-import { api } from '$lib/api/client';
 import {
 	createPlaybackSession,
 	sessionKeyFor
 } from '$lib/features/player/playback/playbackSession';
-import { prefetchPathFor, streamUrlFor } from '$lib/features/player/playback/streamUrl';
-import { browserPlays, transcodeTarget } from '$lib/features/player/playback/transcodeTarget';
-import { STREAM_REFUSED, UNPLAYABLE_ERROR } from '$lib/features/player/playback/NativeAudioSource';
+import { streamUrlFor } from '$lib/features/player/playback/streamUrl';
+import {
+	browserPlays,
+	transcodeTarget,
+	type TranscodeFormat
+} from '$lib/features/player/playback/transcodeTarget';
+import {
+	NativeAudioSource,
+	STREAM_REFUSED,
+	UNPLAYABLE_ERROR
+} from '$lib/features/player/playback/NativeAudioSource';
+import { createTransition, type Preload } from '$lib/features/player/playback/transition';
+import { edgesOf } from '$lib/features/player/playback/fadeWindow';
+import { playEndFrom } from '$lib/features/player/playback/playEnd';
+import { crossfade } from './crossfade.svelte';
 import {
 	REFUSAL_SAYS,
 	askWhyRefused,
@@ -57,7 +70,12 @@ import {
 	warmTrackRatings,
 	type TrackRatings
 } from '$lib/features/library/queries/ratings.svelte';
-import { resumeAudioEngine } from '$lib/features/player/playback/audioElement';
+import { resumeAudioEngine, tryGetAudioEngine } from '$lib/features/player/playback/audioElement';
+import { inAlbumOrder, levelFor } from '$lib/features/player/playback/levelling';
+import {
+	getTrackLoudnessQueryOptions,
+	type TrackLoudness
+} from '$lib/features/player/queries/loudness';
 import { registerUserSessionReset } from '$lib/utils/userSessionCleanup';
 import {
 	persistSession as doPersistSession,
@@ -93,6 +111,20 @@ const REARM_AFTER_PLAYED_S = 30;
 const MAX_PROGRESS_STEP_S = 5;
 // How long a pick waits for the queue's ratings before it plays on without them.
 const RATINGS_WAIT_MS = 5000;
+// The next track loads this long before the current one ends, or this long
+// before a crossfade that starts earlier.
+const PRELOAD_LEAD_S = 30;
+// A song loaded now waits this long for its loudness, a song loaded ahead
+// this long, else it plays unlevelled.
+const LOUDNESS_WAIT_MS = 1000;
+const PRELOAD_LOUDNESS_WAIT_MS = 5000;
+// How fast a switch of "Even out volume" moves the songs heard now.
+const LEVEL_RAMP_S = 0.25;
+
+const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const PRELOAD_BEFORE_FADE_S = 15;
+// Sought back this far past the preload's time, the preload is dropped.
+const PRELOAD_RELEASE_S = 15;
 
 /**
  * How the current item is recovering. A failed item is reloaded once (as a transcode when the
@@ -113,7 +145,9 @@ const RATINGS_WAIT_MS = 5000;
 const ENDED_AT_ONCE_MIN_S = 5;
 
 type RecoveryPhase = 'idle' | 'loading' | 'retrying' | 'fallingBack' | 'failed';
-type LoadKind = 'fresh' | 'retry' | 'fallback';
+// A rejoin loads the same track again after the browser refused it at a join:
+// not a failure, so it spends no recovery step and keeps what recovery knows.
+type LoadKind = 'fresh' | 'retry' | 'fallback' | 'rejoin';
 
 interface Recovery {
 	phase: RecoveryPhase;
@@ -136,7 +170,8 @@ interface Recovery {
 const LOAD_PHASE: Record<LoadKind, RecoveryPhase> = {
 	fresh: 'loading',
 	retry: 'retrying',
-	fallback: 'fallingBack'
+	fallback: 'fallingBack',
+	rejoin: 'loading'
 };
 
 /** Why a track cannot play here: the note the player shows and the queue marks it with. */
@@ -153,6 +188,14 @@ function withinTime<T>(promise: Promise<T>, ms: number): Promise<T> {
 		timer = setTimeout(() => reject(new Error('timed out')), ms);
 	});
 	return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
+/** A track's source as built, before any of it is the player's. */
+interface BuiltSource {
+	source: PlaybackSource;
+	url: string | undefined;
+	format: TranscodeFormat | null;
+	seekable: boolean;
 }
 
 function itemKey(item: QueueItem): string {
@@ -187,6 +230,22 @@ function createPlayerStore() {
 	let floorStopped = $state(false);
 	// A failed ratings read was told once; the next good read clears it.
 	let ratingsReadFailed = false;
+	// Bumped by every new play of a track (a fresh load or a move to the next),
+	// so the same song twice in a row counts twice.
+	let playId = $state(0);
+	// Why the last play ended, set wherever one ends; the scrobble manager
+	// reads it when it sees that play go.
+	let playEnd: PlayEnd = 'stopped';
+	// The load whose next track was asked for, so each play preloads once;
+	// null lets the next position ask again.
+	let preloadFor: number | null = null;
+	// The listener paused this song and has not played it since: a reload
+	// after a failure waits for them to press play.
+	let listenerPaused = false;
+	// Each deck's level with "Even out volume" on, as set when its song loaded,
+	// and the level of the song playing, by its play, which a reload keeps.
+	const deckLevels: number[] = [];
+	let currentLevel: { playId: number; factor: number } | null = null;
 	const recovery: Recovery = {
 		phase: 'idle',
 		generation: 0,
@@ -212,6 +271,7 @@ function createPlayerStore() {
 		recovery.heard = 0;
 		recovery.lastPosition = 0;
 		floorStopped = false;
+		preloadFor = null;
 		return ++recovery.generation;
 	}
 
@@ -231,6 +291,11 @@ function createPlayerStore() {
 		floorTrackIds.length > 0 ? cachedTrackRatings(floorTrackIds) : null
 	);
 	const hasNext = $derived(getNextIndex() !== null);
+	// The track that plays next, by what the cache holds of the ratings.
+	const upcoming = $derived.by(() => {
+		const index = getNextIndex();
+		return index === null ? null : (queue[index] ?? null);
+	});
 	const hasPrevious = $derived(getPreviousIndex() !== null);
 	const upcomingLength = $derived.by(() => {
 		if (cachedRatings === null) {
@@ -263,12 +328,75 @@ function createPlayerStore() {
 		duration: () => duration
 	});
 
+	const transition = createTransition({ handover, refused });
+
 	$effect.root(() => {
 		$effect(() => {
 			// Reads only what no lookup holds, again after the cache lets one go.
 			if (cachedRatings !== null) warmTrackRatings(floorTrackIds);
 		});
+		$effect(() => {
+			// A queue edit, a source switch or the rating floor changed what plays next.
+			const next = upcoming;
+			untrack(() => {
+				if (transition.preload?.item === next) return;
+				transition.drop();
+				preloadFor = null;
+			});
+		});
 	});
+
+	/** The song after the one at `index`, in play order. */
+	function nextAfter(index: number): QueueItem | null {
+		const next = computeAllowedIndex(
+			computeNextIndex,
+			index,
+			queue.length,
+			shuffleEnabled,
+			shuffleOrder,
+			plays(cachedRatings)
+		);
+		return next === null ? null : (queue[next] ?? null);
+	}
+
+	/**
+	 * A library song's loudness; null for any other, or when it cannot be read.
+	 * With no engine nothing is levelled or faded, so nothing is read.
+	 */
+	async function readLoudness(item: QueueItem): Promise<TrackLoudness | null> {
+		if (!tryGetAudioEngine() || item.sourceType !== 'local' || !item.trackSourceId) return null;
+		try {
+			return await queryClient.fetchQuery(getTrackLoudnessQueryOptions(item.trackSourceId));
+		} catch (e) {
+			console.warn('A track plays unlevelled: its loudness could not be read', e);
+			return null;
+		}
+	}
+
+	/**
+	 * The level `item` plays at, between `previous` (played before it) and what
+	 * follows it, from its loudness `read` when that answers before `wait`, with
+	 * that answer (null when none came).
+	 */
+	async function levelOf(
+		item: QueueItem,
+		previous: QueueItem | null,
+		index: number,
+		read: Promise<TrackLoudness | null>,
+		wait?: Promise<void>
+	): Promise<{ factor: number; loudness: TrackLoudness | null }> {
+		const loudness = await (wait ? Promise.race([read, wait.then(() => null)]) : read);
+		const factor = levelFor(item, loudness, inAlbumOrder(previous, item, nextAfter(index)));
+		return { factor, loudness };
+	}
+
+	/** Sets a deck's level before its song plays, or ramps it while it plays. */
+	function levelDeck(source: PlaybackSource, factor: number, rampSeconds = 0): void {
+		if (!(source instanceof NativeAudioSource)) return;
+		const deck = source.lease.deck;
+		deckLevels[deck] = factor;
+		tryGetAudioEngine()?.setLevel(deck, crossfade.evenOutVolume ? factor : 1, rampSeconds);
+	}
 
 	/** Whether the queue item at an index plays under the floor, given these ratings. */
 	function plays(ratings: TrackRatings | null): (index: number) => boolean {
@@ -344,28 +472,26 @@ function createPlayerStore() {
 		});
 	}
 
+	function tidy(): void {
+		const c = performCleanup(queue, currentIndex, shuffleEnabled, shuffleOrder, MAX_HISTORY_LENGTH);
+		queue = c.newQueue;
+		currentIndex = c.newIndex;
+		shuffleOrder = c.newShuffleOrder;
+		persist();
+	}
+
 	function loadAndTidy(index: number): void {
-		void loadQueueItem(index).then(() => {
-			const c = performCleanup(
-				queue,
-				currentIndex,
-				shuffleEnabled,
-				shuffleOrder,
-				MAX_HISTORY_LENGTH
-			);
-			queue = c.newQueue;
-			currentIndex = c.newIndex;
-			shuffleOrder = c.newShuffleOrder;
-			persist();
-		});
+		void loadQueueItem(index).then(tidy);
 	}
 	function persist(): void {
 		doPersistSession(nowPlaying, queue, currentIndex, progress, shuffleEnabled, shuffleOrder);
 	}
 
 	function applyResetState(): void {
+		playEnd = playEndFrom(playbackState, 'stopped');
 		radioSession.end();
-		currentSource?.destroy();
+		transition.reset();
+		preloadFor = null;
 		currentSource = null;
 		nowPlaying = null;
 		playbackState = 'idle';
@@ -383,6 +509,7 @@ function createPlayerStore() {
 		unplayable = {};
 		converting = false;
 		floorStopped = false;
+		listenerPaused = false;
 		session.clear();
 		storeSessionData(null);
 	}
@@ -417,18 +544,16 @@ function createPlayerStore() {
 		return null;
 	}
 
-	function resolveSourceForItem(item: QueueItem): {
-		source: PlaybackSource;
-		loadUrl: string | undefined;
-	} {
-		isSeekable = true;
+	/**
+	 * Builds the source for an item on a free deck, touching none of the
+	 * player's state: the load that plays it applies what it says.
+	 */
+	function buildSource(item: QueueItem, directFailed: boolean): BuiltSource {
 		const format =
-			item.sourceType === 'youtube' ? null : transcodeTarget(item.format, recovery.directFailed);
-		recovery.transcoded = format !== null;
-		converting = format !== null;
+			item.sourceType === 'youtube' ? null : transcodeTarget(item.format, directFailed);
 		const url = streamUrlFor(item, format ? { format } : undefined);
 		if (item.sourceType === 'youtube') {
-			return { source: createPlaybackSource('youtube'), loadUrl: url };
+			return { source: createPlaybackSource('youtube'), url, format: null, seekable: true };
 		}
 		const sourceType = item.sourceType;
 		const source = createPlaybackSource(item.sourceType, {
@@ -451,21 +576,43 @@ function createPlayerStore() {
 					}
 				: undefined
 		});
-		isSeekable = source.isSeekable?.() ?? true;
-		return { source, loadUrl: url };
+		return { source, url, format, seekable: source.isSeekable?.() ?? true };
+	}
+
+	/** What a built source says about the current track becomes the player's. */
+	function applyBuilt(built: { format: TranscodeFormat | null; seekable: boolean }): void {
+		isSeekable = built.seekable;
+		recovery.transcoded = built.format !== null;
+		converting = built.format !== null;
 	}
 
 	async function loadQueueItem(index: number, kind: LoadKind = 'fresh'): Promise<void> {
 		const item = queue[index];
 		if (!item) return;
 		const gen = beginLoad(LOAD_PHASE[kind]);
-		if (kind !== 'retry') recovery.directFailed = false;
+		if (kind === 'fresh' || kind === 'fallback') recovery.directFailed = false;
 		if (kind === 'fresh') recovery.fellBack = false;
 		if (kind === 'fallback') recovery.fellBack = true;
 		const prevProgress = progress,
 			prevItem = currentSource ? (queue[currentIndex] ?? null) : null;
 		// A reload of the same track picks up where the listener was.
 		const resumeAt = kind === 'fresh' ? 0 : prevProgress;
+		if (kind === 'fresh') listenerPaused = false;
+		const stayPaused = (kind === 'retry' || kind === 'fallback') && listenerPaused;
+		transition.reset();
+		currentSource = null;
+		if (kind === 'fresh') {
+			playEnd = playEndFrom(playbackState, 'skipped');
+			playId++;
+		}
+		// A reload of the song playing (a retry, another source) keeps the level it
+		// started at; a new play waits for its loudness beside the stream, for a
+		// moment. Its sound edges are taken whenever the loudness answers.
+		const read = readLoudness(item);
+		const level =
+			kind !== 'fresh' && currentLevel?.playId === playId
+				? Promise.resolve(currentLevel.factor)
+				: levelOf(item, prevItem, index, read, delay(LOUDNESS_WAIT_MS)).then((l) => l.factor);
 		currentIndex = index;
 		playbackState = 'loading';
 		progress = 0;
@@ -480,20 +627,22 @@ function createPlayerStore() {
 			const state = await readConversion();
 			if (!isCurrent(gen)) return;
 			if (state === 'off' || state === 'unavailable') {
-				currentSource?.destroy();
-				currentSource = null;
 				converting = false;
 				nowPlaying = buildNowPlayingMetadata(item);
 				handleTrackError(gen, { code: NOT_CONVERTING, message: state });
 				return;
 			}
 		}
-		currentSource?.destroy();
-		let source: PlaybackSource, resolvedUrl: string | undefined;
+		// Fading songs may hold both decks for a few milliseconds after a skip;
+		// a rejoin waits for the deck that played.
+		const deck = transition.waitForDeck(kind === 'rejoin');
+		if (deck) {
+			await deck;
+			if (!isCurrent(gen)) return;
+		}
+		let built: BuiltSource;
 		try {
-			const r = resolveSourceForItem(item);
-			source = r.source;
-			resolvedUrl = r.loadUrl;
+			built = buildSource(item, recovery.directFailed);
 		} catch (e) {
 			handleTrackError(
 				gen,
@@ -501,20 +650,31 @@ function createPlayerStore() {
 			);
 			return;
 		}
+		const { source } = built;
+		applyBuilt(built);
 		currentSource = source;
 		nowPlaying = buildNowPlayingMetadata(queue[index] ?? item);
 		persist();
+		transition.follow({ source, item: queue[index] ?? item, transcoded: built.format !== null });
+		void read.then((loudness) => transition.timed(source, edgesOf(loudness)));
 		subscribeToSource(source, gen);
 		source.setVolume(volume);
 		try {
 			const activeItem = queue[index] ?? item;
 			const loadPromise = source.load({
 				trackSourceId: activeItem.trackSourceId,
-				url: resolvedUrl,
+				url: built.url,
 				format: activeItem.format
 			});
+			// A failure while the level is awaited is heard below, not as unhandled.
+			loadPromise.catch(() => {});
 			void session.begin(sessionKeyFor(activeItem));
-			if (isCurrent(gen) && activeItem.sourceType !== 'youtube') {
+			// The level is in place before anything is heard, and stays for the song.
+			const factor = await level;
+			if (!isCurrent(gen)) return;
+			currentLevel = { playId, factor };
+			levelDeck(source, factor);
+			if (activeItem.sourceType !== 'youtube' && !stayPaused) {
 				source.play();
 			}
 			await loadPromise;
@@ -522,7 +682,9 @@ function createPlayerStore() {
 				source.seekTo(resumeAt);
 				progress = resumeAt;
 			}
-			if (isCurrent(gen) && activeItem.sourceType === 'youtube') {
+			if (isCurrent(gen) && stayPaused) {
+				playbackState = 'paused';
+			} else if (isCurrent(gen) && activeItem.sourceType === 'youtube') {
 				source.play();
 			}
 		} catch (e) {
@@ -647,14 +809,94 @@ function createPlayerStore() {
 		}
 	}
 
-	function prefetchNext(): void {
-		const nextIdx = getNextIndex();
-		if (nextIdx === null) return;
-		const nextItem = queue[nextIdx];
-		// A track that will not play here is not worth warming.
-		if (!nextItem || unplayableReasonFor(nextItem)) return;
-		const url = prefetchPathFor(nextItem);
-		if (url) void api.head(url).catch(() => {});
+	/**
+	 * Loads the next track on the idle deck, picked now (with the rating
+	 * floor's read) so the moment the current one ends waits on nothing. A
+	 * preload that fails is dropped, and the track loads as usual at its turn.
+	 */
+	function preloadNext(gen: number): void {
+		// A fading song holds the other deck until it ends.
+		if (preloadFor === gen || transition.hasTail()) return;
+		if (!(currentSource instanceof NativeAudioSource)) return;
+		preloadFor = gen;
+		pick('next', ({ index }) => {
+			if (!isCurrent(gen) || preloadFor !== gen || index === null) return;
+			const item = queue[index];
+			if (!item || item.sourceType === 'youtube' || unplayableReasonFor(item)) return;
+			void preload(item, gen);
+		});
+	}
+
+	async function preload(item: QueueItem, gen: number): Promise<void> {
+		if (needsConversion(item)) {
+			const state = await readConversion();
+			if (state === 'off' || state === 'unavailable') return;
+			if (!isCurrent(gen) || preloadFor !== gen || upcoming !== item) return;
+		}
+		const { factor, loudness } = await levelOf(
+			item,
+			queue[currentIndex] ?? null,
+			queue.indexOf(item),
+			readLoudness(item),
+			delay(PRELOAD_LOUDNESS_WAIT_MS)
+		);
+		if (!isCurrent(gen) || preloadFor !== gen || upcoming !== item) return;
+		let built: BuiltSource;
+		try {
+			built = buildSource(item, false);
+		} catch (e) {
+			console.warn('The next track could not be loaded ahead', e);
+			return;
+		}
+		const { source } = built;
+		if (!(source instanceof NativeAudioSource)) {
+			source.destroy();
+			return;
+		}
+		source.setVolume(volume);
+		transition.prepare({
+			item,
+			source,
+			format: built.format,
+			seekable: built.seekable,
+			edges: edgesOf(loudness)
+		});
+		// After prepare, which takes the deck: the level is in place before it plays.
+		levelDeck(source, factor);
+		// A failure reaches the transition, which drops the preload.
+		source
+			.load({ trackSourceId: item.trackSourceId, url: built.url, format: item.format })
+			.catch(() => {});
+	}
+
+	/** The preloaded track takes over, just before it plays: A's session ends, B's begins. */
+	function handover(next: Preload): boolean {
+		const index = getNextIndex();
+		if (index === null || queue[index] !== next.item) return false;
+		void session.end(duration || progress);
+		const gen = beginLoad('loading');
+		recovery.directFailed = false;
+		recovery.fellBack = false;
+		applyBuilt(next);
+		currentSource = next.source;
+		currentIndex = index;
+		nowPlaying = buildNowPlayingMetadata(next.item);
+		playbackState = 'playing';
+		progress = 0;
+		duration = next.source.getDuration();
+		playEnd = 'finished';
+		playId++;
+		currentLevel = { playId, factor: deckLevels[next.source.lease.deck] ?? 1 };
+		subscribeToSource(next.source, gen);
+		session.begin(sessionKeyFor(next.item));
+		tidy();
+		return true;
+	}
+
+	/** The preloaded track did not start at its turn: it loads again, on the deck that played. */
+	function refused(next: Preload): void {
+		if (currentSource !== next.source || recovery.phase === 'failed') return;
+		void loadQueueItem(currentIndex, 'rejoin');
 	}
 
 	function subscribeToSource(source: PlaybackSource, gen: number): void {
@@ -662,12 +904,17 @@ function createPlayerStore() {
 			if (!isCurrent(gen)) return;
 			playbackState = state;
 			if (state === 'playing') {
+				listenerPaused = false;
 				floorStopped = false;
 				recovery.failed = [];
 				session.playing();
-				prefetchNext();
 			}
-			if (state === 'paused') session.paused(progress);
+			if (state === 'paused') {
+				listenerPaused = true;
+				session.paused(progress);
+				transition.interrupt();
+			}
+			if (state === 'buffering') transition.hold();
 			if (state === 'ended') {
 				// Fork: an original that "ends" before a second of it was heard
 				// was never read (a browser can give up on a file this way,
@@ -684,6 +931,7 @@ function createPlayerStore() {
 					handleTrackError(gen, { code: UNPLAYABLE_ERROR, message: 'ended before playing' });
 					return;
 				}
+				if (transition.ended()) return;
 				void session.end(progress);
 				pick('next', (next) => {
 					if (!isCurrent(gen)) return;
@@ -703,6 +951,18 @@ function createPlayerStore() {
 			progress = t;
 			duration = d;
 			noteHeard(t);
+			const lead = Math.max(
+				PRELOAD_LEAD_S,
+				d - transition.earliestStart(d) + PRELOAD_BEFORE_FADE_S
+			);
+			if (d > 0 && d - t <= lead) {
+				preloadNext(gen);
+			} else if (d - t > lead + PRELOAD_RELEASE_S && transition.preload) {
+				// Sought back well before the preload's time: B's stream (or transcode) waits for it.
+				transition.drop();
+				preloadFor = null;
+			}
+			transition.progress(t, d);
 			// preview tier: DJ-style fade over the last 2s so 30s clips blend
 			// instead of stopping dead
 			const item = queue[currentIndex];
@@ -811,6 +1071,14 @@ function createPlayerStore() {
 		get converting() {
 			return converting;
 		},
+		/** Bumped by every new play of a track, the same one again included. */
+		get playId() {
+			return playId;
+		},
+		/** Why the last play ended, read when `playId` moves on or the player stops. */
+		get playEnd() {
+			return playEnd;
+		},
 
 		unplayableReasonFor,
 
@@ -818,10 +1086,13 @@ function createPlayerStore() {
 			radioSession.end();
 			void resumeAudioEngine();
 			void session.end(progress);
-			currentSource?.destroy();
+			transition.reset();
 			const gen = beginLoad('loading');
+			playEnd = playEndFrom(playbackState, 'skipped');
+			playId++;
 			recovery.failed = [];
 			currentSource = source;
+			transition.follow({ source, item: null, transcoded: false });
 			nowPlaying = metadata;
 			playbackState = 'loading';
 			isSeekable = true;
@@ -867,20 +1138,7 @@ function createPlayerStore() {
 		nextAlbum(): void {
 			if (!hasNextAlbum) return;
 			const idx = computeNextAlbumIndex(queue, currentIndex);
-			if (idx !== null)
-				void loadQueueItem(idx).then(() => {
-					const c = performCleanup(
-						queue,
-						currentIndex,
-						shuffleEnabled,
-						shuffleOrder,
-						MAX_HISTORY_LENGTH
-					);
-					queue = c.newQueue;
-					currentIndex = c.newIndex;
-					shuffleOrder = c.newShuffleOrder;
-					persist();
-				});
+			if (idx !== null) loadAndTidy(idx);
 		},
 
 		previousAlbum(): void {
@@ -1098,19 +1356,24 @@ function createPlayerStore() {
 		},
 
 		play(): void {
+			listenerPaused = false;
 			void resumeAudioEngine();
 			currentSource?.play();
 		},
 
 		pause(): void {
+			listenerPaused = true;
 			currentSource?.pause();
+			transition.interrupt();
 			session.paused(progress);
 			persist();
 		},
 
 		togglePlay(): void {
+			listenerPaused = isPlaying;
 			if (isPlaying) {
 				currentSource?.pause();
+				transition.interrupt();
 				session.paused(progress);
 				persist();
 			} else {
@@ -1120,6 +1383,7 @@ function createPlayerStore() {
 		},
 		seekTo(seconds: number): void {
 			if (!isSeekable) return;
+			transition.interrupt();
 			currentSource?.seekTo(seconds);
 			progress = seconds;
 			persist();
@@ -1129,7 +1393,15 @@ function createPlayerStore() {
 			const clamped = Math.max(0, Math.min(100, level));
 			volume = clamped;
 			currentSource?.setVolume(clamped);
+			transition.setVolume(clamped);
 			storeVolume(clamped);
+		},
+
+		/** Turns "Even out volume" on or off; the songs heard now move to it over a moment. */
+		setEvenOutVolume(on: boolean): void {
+			crossfade.setEvenOutVolume(on);
+			const engine = tryGetAudioEngine();
+			deckLevels.forEach((factor, deck) => engine?.setLevel(deck, on ? factor : 1, LEVEL_RAMP_S));
 		},
 
 		stop(): void {
@@ -1154,29 +1426,58 @@ function createPlayerStore() {
 			isPlayerVisible = true;
 			recovery.failed = [];
 			void session.end(progress);
-			currentSource?.destroy();
+			transition.reset();
+			currentSource = null;
 			currentIndex = resume.currentIndex;
 			playbackState = 'loading';
 			isSeekable = true;
 			progress = 0;
 			duration = 0;
 			const gen = beginLoad('loading');
+			playEnd = 'stopped';
+			playId++;
+			// A restored song waits for play, as one the listener paused.
+			listenerPaused = true;
 
 			void (async () => {
 				try {
-					const { source, loadUrl } = resolveSourceForItem(resume.currentItem);
-					if (!isCurrent(gen)) return;
+					const deck = transition.waitForDeck();
+					if (deck) {
+						await deck;
+						if (!isCurrent(gen)) return;
+					}
+					const read = readLoudness(resume.currentItem);
+					const level = levelOf(
+						resume.currentItem,
+						null,
+						resume.currentIndex,
+						read,
+						delay(LOUDNESS_WAIT_MS)
+					);
+					const built = buildSource(resume.currentItem, false);
+					const { source } = built;
+					applyBuilt(built);
 					currentSource = source;
+					transition.follow({
+						source,
+						item: resume.currentItem,
+						transcoded: built.format !== null
+					});
+					void read.then((loudness) => transition.timed(source, edgesOf(loudness)));
 					nowPlaying = resume.nowPlaying;
 					subscribeToSource(source, gen);
 					source.setVolume(volume);
 					void session.begin(sessionKeyFor(resume.currentItem));
 					await source.load({
 						trackSourceId: resume.currentItem.trackSourceId,
-						url: loadUrl,
+						url: built.url,
 						format: resume.currentItem.format
 					});
 					if (!isCurrent(gen)) return;
+					const { factor } = await level;
+					if (!isCurrent(gen)) return;
+					currentLevel = { playId, factor };
+					levelDeck(source, factor);
 					playbackState = 'paused';
 					duration = source.getDuration();
 					if (resume.progress > 0) {

@@ -9,7 +9,10 @@
 		createUpdatePlaylistTrackV3Mutation
 	} from '$lib/features/playlists/queries/PlaylistV3Mutations.svelte';
 	import { toPageTrack } from '$lib/features/playlists/queries/playlistV3Adapter';
-	import { playlistTrackToQueueItem } from '$lib/features/player/playback/queueHelpers';
+	import {
+		playlistRowSource,
+		playlistTrackToQueueItem
+	} from '$lib/features/player/playback/queueHelpers';
 	import { playerStore } from '$lib/features/player/state/player.svelte';
 	import { toastStore } from '$lib/stores/toast';
 	import type { SourceType } from '$lib/features/player/playback/types';
@@ -172,8 +175,20 @@
 		}
 	}
 
-	function addTrackToQueue(track: PlaylistTrack) {
+	/** A playlist row as a queue item that says it came from this playlist. */
+	function rowItem(track: PlaylistTrack) {
 		const item = playlistTrackToQueueItem(track);
+		return item && { ...item, playedFrom: { kind: 'playlist' as const, id: playlist.id } };
+	}
+
+	/** The sources the row's chip offers: only Local while its library file plays. */
+	function chipSources(track: PlaylistTrack): string[] {
+		if (track.library_file_id && playlistRowSource(track) === 'local') return ['local'];
+		return track.available_sources ?? [track.source_type];
+	}
+
+	function addTrackToQueue(track: PlaylistTrack) {
+		const item = rowItem(track);
 		if (!item) {
 			toastStore.show({ message: 'Track is not playable', type: 'error' });
 			return;
@@ -182,7 +197,7 @@
 	}
 
 	function playTrackNext(track: PlaylistTrack) {
-		const item = playlistTrackToQueueItem(track);
+		const item = rowItem(track);
 		if (!item) {
 			toastStore.show({ message: 'Track is not playable', type: 'error' });
 			return;
@@ -499,17 +514,17 @@
 
 					<span class="pl-row__title">
 						{#if albumLinked}
-							<a href={withBasePath(`/album/${track.album_id}`)} class="pl-row__name"
-								>{track.track_name}</a
-							>
+							<a href={withBasePath(`/album/${track.album_id}`)} class="pl-row__name">
+								{track.track_name}
+							</a>
 						{:else}
 							<span class="pl-row__name">{track.track_name}</span>
 						{/if}
 						<span class="pl-row__sub">
 							{#if track.artist_id}
-								<a href={withBasePath(`/artist/${track.artist_id}`)} class="hover:underline"
-									>{track.artist_name}</a
-								>
+								<a href={withBasePath(`/artist/${track.artist_id}`)} class="hover:underline">
+									{track.artist_name}
+								</a>
 							{:else}
 								{track.artist_name}
 							{/if}
@@ -517,9 +532,9 @@
 								<span class="md:hidden">
 									<span aria-hidden="true"> · </span>
 									{#if albumLinked}
-										<a href={withBasePath(`/album/${track.album_id}`)} class="hover:underline"
-											>{track.album_name}</a
-										>
+										<a href={withBasePath(`/album/${track.album_id}`)} class="hover:underline">
+											{track.album_name}
+										</a>
 									{:else}
 										{track.album_name}
 									{/if}
@@ -539,8 +554,8 @@
 					{:else if !readonly}
 						<span class="pl-row__source">
 							<SourcePickerDropdown
-								currentSource={track.source_type}
-								availableSources={track.available_sources ?? [track.source_type]}
+								currentSource={playlistRowSource(track) ?? track.source_type}
+								availableSources={chipSources(track)}
 								onchange={(src) => void handleSourceChange(track, src)}
 							/>
 						</span>
@@ -549,9 +564,9 @@
 					<span class="pl-row__album">
 						{#if track.album_name}
 							{#if albumLinked}
-								<a href={withBasePath(`/album/${track.album_id}`)} class="hover:underline"
-									>{track.album_name}</a
-								>
+								<a href={withBasePath(`/album/${track.album_id}`)} class="hover:underline">
+									{track.album_name}
+								</a>
 							{:else}
 								{track.album_name}
 							{/if}

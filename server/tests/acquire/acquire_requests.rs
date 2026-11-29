@@ -523,6 +523,205 @@ async fn an_album_dispatches_once_however_it_is_asked() {
     assert_eq!(dispatch.take_calls().await.len(), 2, "{case}");
 }
 
+// A song the library already holds is not downloaded again: the ask
+// answers 409 ALREADY_IN_LIBRARY and files no row and no download. A
+// song held only under a guessed match is still asked for: a wrong guess
+// never stands in for it.
+#[tokio::test]
+async fn a_song_the_library_holds_files_nothing() {
+    let (state, db, dispatch) = setup().await;
+    seed_edition_album(&db).await;
+    db.write("test.seed_recording", |tx| {
+        tx.execute(
+            "UPDATE local_tracks SET embedded_recording_mbid = ?1 WHERE id = 't1'",
+            [MBID_B.to_uppercase()],
+        )?;
+        tx.execute_batch(&format!(
+            "INSERT INTO local_album_external_identities (local_album_id, release_group_mbid, \
+               release_mbid, decision_source, selected_at)
+               VALUES ('al1', '{MBID_A}', '{MBID_A}', 'automatic', 0);
+             INSERT INTO library_album_match_state (local_album_id, state, reason_code, \
+               updated_at) VALUES ('al1', 'unconfirmed', 'LOW_CONFIDENCE', 0);
+             INSERT INTO local_track_external_identities (local_track_id, recording_mbid, \
+               decision_source, selected_at) VALUES ('t3', '{MBID_C}', 'automatic', 0);"
+        ))?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let guessed = json!({"recording_mbid": MBID_C, "artist_name": "A", "track_title": "T"});
+    let (status, body) = call(
+        &state,
+        Method::POST,
+        "/api/v3/requests/tracks",
+        Some(TRUSTED),
+        Some(guessed),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "a guess holds nothing: {body}"
+    );
+    assert_eq!(dispatch.take_calls().await.len(), 1);
+
+    let (status, body) = call(
+        &state,
+        Method::POST,
+        "/api/v3/requests/tracks",
+        Some(TRUSTED),
+        Some(json!({"recording_mbid": MBID_B, "artist_name": "A", "track_title": "T"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "ALREADY_IN_LIBRARY");
+    assert_eq!(body["error"]["message"], "Already in your library.");
+    assert!(
+        state
+            .store
+            .get(RequestKind::Track, MBID_B)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(dispatch.take_calls().await.is_empty());
+}
+
+/// A song the library gains after its download failed is not fetched
+/// again: retrying it answers 409 ALREADY_IN_LIBRARY and starts nothing.
+#[tokio::test]
+async fn retrying_a_song_the_library_now_holds_starts_nothing() {
+    let (state, db, dispatch) = setup().await;
+    seed_edition_album(&db).await;
+    let ask = json!({"recording_mbid": MBID_B, "artist_name": "A", "track_title": "T"});
+    let (status, body) = call(
+        &state,
+        Method::POST,
+        "/api/v3/requests/tracks",
+        Some(TRUSTED),
+        Some(ask),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let first = dispatch.task(1);
+    dispatch.fail(&first).await;
+    dispatch.take_calls().await;
+
+    // The song lands on an accepted album after the request failed.
+    let recording = MBID_B.to_owned();
+    db.write("test.seed_held_recording", move |tx| {
+        tx.execute_batch(&format!(
+            "INSERT INTO local_album_external_identities (local_album_id, provider, \
+               release_group_mbid, release_mbid, decision_source, selected_at) \
+               VALUES ('al1', 'musicbrainz', '{MBID_A}', 'rel-1', 'automatic', 0);
+             INSERT INTO local_track_external_identities (local_track_id, provider, \
+               recording_mbid, decision_source, selected_at) \
+               VALUES ('t1', 'musicbrainz', '{recording}', 'automatic', 0);"
+        ))?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let before = dispatch.ids();
+    let (status, body) = call(
+        &state,
+        Method::POST,
+        &format!("/api/v3/requests/retry/{MBID_B}?kind=track"),
+        Some(TRUSTED),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "ALREADY_IN_LIBRARY");
+    assert_eq!(body["error"]["message"], "Already in your library.");
+    assert_eq!(dispatch.ids(), before, "nothing starts");
+    let row = state
+        .store
+        .get(RequestKind::Track, MBID_B)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status.as_str(), "failed");
+}
+
+/// Each asker's row matching `filter`, with where they asked.
+async fn places(db: &AcquireDb, filter: &str) -> Vec<(String, Option<String>)> {
+    let query = format!(
+        "SELECT user_id, made_from FROM request_history_requesters WHERE {filter} \
+         ORDER BY user_id, musicbrainz_id_lower"
+    );
+    db.db()
+        .read("test.places", move |conn| {
+            conn.prepare(&query)?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(droppedneedle_kernel::db::DbError::from)
+        })
+        .await
+        .unwrap()
+}
+
+/// Ask for album `mbid` as `who`, made on `place` when one is given.
+async fn ask_from(state: &RequestsState, who: Who, mbid: &str, place: Option<&str>) -> StatusCode {
+    let mut body = json!({"musicbrainz_id": mbid, "artist": "Artist", "album": "Album"});
+    if let Some(place) = place {
+        body["made_from"] = json!(place);
+    }
+    let path = "/api/v3/requests/albums";
+    call(state, Method::POST, path, Some(who), Some(body))
+        .await
+        .0
+}
+
+// Where an ask was made lands on the asker's own row: a second asker keeps
+// their own, a later ask by the same person keeps the first, an ask that
+// names none stores none and works as any other, and a place off the list
+// is refused.
+#[tokio::test]
+async fn an_ask_keeps_where_its_asker_made_it() {
+    let (state, db, dispatch) = setup().await;
+    assert_eq!(
+        ask_from(&state, TRUSTED, MBID_A, Some("deck")).await,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        ask_from(&state, BOB, MBID_A, Some("search")).await,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        ask_from(&state, BOB, MBID_A, Some("album_page")).await,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        ask_from(&state, TRUSTED, MBID_B, None).await,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        dispatch.take_calls().await.len(),
+        2,
+        "the place changes nothing the ask does"
+    );
+    assert_eq!(
+        places(&db, "1").await,
+        [
+            ("u-bob".to_owned(), Some("search".to_owned())),
+            ("u-tris".to_owned(), Some("deck".to_owned())),
+            ("u-tris".to_owned(), None),
+        ]
+    );
+    let (status, _) = call(
+        &state,
+        Method::POST,
+        "/api/v3/requests/albums",
+        Some(ADA),
+        Some(json!({"musicbrainz_id": MBID_C, "artist": "A", "album": "B", "made_from": "x"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
 const REL_1: &str = "44444444-4444-4444-8444-444444444444";
 const REL_2: &str = "55555555-5555-4555-8555-555555555555";
 const REL_3: &str = "66666666-6666-4666-8666-666666666666";
@@ -1124,8 +1323,9 @@ async fn standing_grants_wait_for_an_admin_and_follow_the_role() {
 
     // The weekly mix journey: the toggle queues an approval, the admin
     // grants it, a build writes the playlist and requests the missing albums
-    // without a per-request approval wait, a reject turns the toggle off, and
-    // the refresh route needs a ListenBrainz link.
+    // without a per-request approval wait, never one the person told
+    // Discover to hide, a reject turns the toggle off, and the refresh route
+    // needs a ListenBrainz link.
     let case = "weekly mix";
     let (state, db, dispatch) = setup().await;
     let prefs = ListeningStore::new(
@@ -1177,11 +1377,27 @@ async fn standing_grants_wait_for_an_admin_and_follow_the_role() {
         "{case}"
     );
 
+    // Ada hid the artist of the second album, Tris will pass on the first.
+    db.write("test.mix_feedback", |tx| {
+        tx.execute_batch(&format!(
+            "INSERT INTO catalog_discover_feedback (user_id, target, target_mbid_lower, kind, \
+             created_at) VALUES ('u-ada', 'artist', '{MIX_ARTIST}', 'not_artist', 1), \
+             ('u-tris', 'album', '{MBID_A}', 'no', 1)"
+        ))?;
+        Ok(())
+    })
+    .await
+    .expect("feedback rows");
     let built = builder.build_for_user("u-ada", false).await.unwrap();
     assert_eq!(
         (built.track_count, built.requested_albums, built.skipped),
-        (2, 2, None),
-        "{case}"
+        (2, 1, None),
+        "{case}: the album by the artist Ada hid is not requested"
+    );
+    assert_eq!(
+        places(&db, "user_id = 'u-ada'").await,
+        [("u-ada".to_owned(), Some("weekly_mix".to_owned()))],
+        "{case}: the mix's ask says where it was made"
     );
     let playlist = built.playlist_id.expect("mix playlist");
     assert_eq!(
@@ -1196,7 +1412,7 @@ async fn standing_grants_wait_for_an_admin_and_follow_the_role() {
     );
     assert_eq!(
         dispatch.take_calls().await.len(),
-        2,
+        1,
         "{case}: granted asks dispatch straight away"
     );
     let again = builder.build_for_user("u-ada", false).await.unwrap();
@@ -1218,8 +1434,8 @@ async fn standing_grants_wait_for_an_admin_and_follow_the_role() {
     );
     let trusted = builder.build_for_user("u-tris", false).await.unwrap();
     assert_eq!(
-        trusted.requested_albums, 2,
-        "{case}: trusted asks need no approval row"
+        trusted.requested_albums, 1,
+        "{case}: trusted asks need no approval row, and skip the album passed on"
     );
 
     db.write("test.demote_tris", |tx| {
@@ -1313,11 +1529,12 @@ async fn standing_grants_wait_for_an_admin_and_follow_the_role() {
 }
 
 /// ListenBrainz stand-in: one weekly-jams playlist with two tracks on two
-/// albums, no similar artists.
+/// albums, the second by [`MIX_ARTIST`], no similar artists.
 struct FakeMix;
 
 const MIX_REC_A: &str = "aaaa0000-0000-4000-8000-000000000001";
 const MIX_REC_B: &str = "aaaa0000-0000-4000-8000-000000000002";
+const MIX_ARTIST: &str = "aaaa0000-0000-4000-8000-0000000000a1";
 
 impl MixSources for FakeMix {
     fn reads_on(&self) -> bool {
@@ -1351,16 +1568,21 @@ impl MixSources for FakeMix {
         _id: &'a str,
         _creds: &'a ListenBrainzCredentials,
     ) -> BoxFuture<'a, Result<Vec<RecommendationTrack>, String>> {
-        let track = |title: &str, rec: &str| RecommendationTrack {
+        let track = |title: &str, rec: &str, artists: &[&str]| RecommendationTrack {
             title: title.to_owned(),
             creator: "Band".to_owned(),
             album: format!("{title} LP"),
             recording_mbid: Some(rec.to_owned()),
-            artist_mbids: Vec::new(),
+            artist_mbids: artists.iter().map(|id| (*id).to_owned()).collect(),
             caa_release_mbid: None,
             duration_ms: None,
         };
-        Box::pin(async move { Ok(vec![track("One", MIX_REC_A), track("Two", MIX_REC_B)]) })
+        Box::pin(async move {
+            Ok(vec![
+                track("One", MIX_REC_A, &[]),
+                track("Two", MIX_REC_B, &[MIX_ARTIST]),
+            ])
+        })
     }
     fn release_groups<'a>(
         &'a self,
@@ -1377,10 +1599,10 @@ impl MixSources for FakeMix {
     fn similar_artists<'a>(
         &'a self,
         _user_id: &'a str,
-        _mbid: &'a str,
+        mbids: &'a [String],
         _limit: usize,
-    ) -> BoxFuture<'a, Result<Vec<SimilarArtist>, String>> {
-        Box::pin(async { Ok(Vec::new()) })
+    ) -> BoxFuture<'a, Vec<Result<Vec<SimilarArtist>, String>>> {
+        Box::pin(async move { mbids.iter().map(|_| Ok(Vec::new())).collect() })
     }
     fn top_recording<'a>(
         &'a self,
@@ -1396,9 +1618,8 @@ impl MixSources for FakeMix {
 const RADIOHEAD: &str = "a74b1b7f-71a5-4011-9441-d0b5e4122711";
 const KARMA_POLICE: &str = "9e2ad5bc-c6f9-40d2-a36f-3122ee2072a3";
 const OK_COMPUTER: &str = "b1392450-e666-3926-a536-22c65f834433";
-/// The two artists the recorded LB Radio answer finds like Radiohead, each
-/// with a top song of its own, the album ListenBrainz places it on and that
-/// album's name.
+/// Two artists labs finds like Radiohead, each with a top song of its own,
+/// the album ListenBrainz places it on and that album's name.
 const SIMILAR_TOPS: [(&str, &str, &str, &str); 2] = [
     (
         "ada7a83c-e3e1-40f1-93f9-3e73dbc9298a",
@@ -1416,10 +1637,11 @@ const SIMILAR_TOPS: [(&str, &str, &str, &str); 2] = [
 
 /// A linked person's Weekly Mix is topped up with the top song of each
 /// artist similar to the ones in it, on the album ListenBrainz places that
-/// song on, and no song twice. ListenBrainz gives an artist's top songs only
-/// to a linked account, so those reads and the album lookup carry the
-/// person's own token; an artist's top albums are never asked for. An
-/// unlinked person gets no mix and nothing is sent.
+/// song on, and no song twice. The similar artists are the kept list, read
+/// earlier for an artist page with no one's token. ListenBrainz gives an
+/// artist's top songs only to a linked account, so those reads and the
+/// album lookup carry the person's own token; an artist's top albums are
+/// never asked for. An unlinked person gets no mix and nothing is sent.
 #[tokio::test]
 async fn a_weekly_mix_tops_up_with_the_persons_own_link() {
     use droppedneedle_providers::listenbrainz::DEFAULT_BASE_URL;
@@ -1466,12 +1688,38 @@ async fn a_weekly_mix_tops_up_with_the_persons_own_link() {
             body: lookup.to_string().into_bytes(),
         },
     );
-    let radio = include_str!("../fixtures/listenbrainz/lb_radio_artist.json");
+    // Labs' list and the listener counts, written to the recorded shapes.
+    let neighbours: Vec<Value> = SIMILAR_TOPS
+        .iter()
+        .enumerate()
+        .map(|(at, (artist, ..))| {
+            json!({"artist_mbid": artist, "name": format!("Like Radiohead {at}"),
+                "score": 100 - at, "reference_mbid": RADIOHEAD})
+        })
+        .collect();
     wire.answer(
-        &lb(&format!("lb-radio/artist/{RADIOHEAD}")),
+        &format!(
+            "{}/similar-artists/json",
+            droppedneedle_providers::listenbrainz::LABS_BASE_URL
+        ),
         200,
         &[],
-        radio,
+        Value::Array(neighbours).to_string(),
+    );
+    let counts: Vec<Value> = SIMILAR_TOPS
+        .iter()
+        .map(|(artist, ..)| {
+            json!({"artist_mbid": artist, "total_listen_count": 5000, "total_user_count": 500})
+        })
+        .collect();
+    wire.on(
+        droppedneedle_providers::executor::Method::Post,
+        &lb("popularity/artist"),
+        Scripted::Answer {
+            status: 200,
+            headers: Vec::new(),
+            body: Value::Array(counts).to_string().into_bytes(),
+        },
     );
     for (artist, song, _, release) in SIMILAR_TOPS {
         let top = json!([{"recording_name": format!("Song on {release}"),
@@ -1498,6 +1746,7 @@ async fn a_weekly_mix_tops_up_with_the_persons_own_link() {
         wire.clone(),
         droppedneedle_providers::ProviderEndpoints {
             listenbrainz: DEFAULT_BASE_URL.to_owned(),
+            listenbrainz_labs: droppedneedle_providers::listenbrainz::LABS_BASE_URL.to_owned(),
             ..droppedneedle_providers::ProviderEndpoints::closed()
         },
     );
@@ -1512,6 +1761,21 @@ async fn a_weekly_mix_tops_up_with_the_persons_own_link() {
         .expect("link");
     let dir = db.path().parent().expect("scratch dir").join("lb-settings");
     let settings = droppedneedle_acquire::test_support::scratch_settings(&dir).expect("settings");
+    // The list an artist page kept: the mix reads kept lists only.
+    droppedneedle_catalog::discover::listening::shared::similar_artists(
+        &droppedneedle_catalog::discover::facts::KeptFacts::new(
+            db.db().clone(),
+            db.clock().clone(),
+        ),
+        &providers.cache,
+        &providers.listenbrainz,
+        RADIOHEAD,
+        10,
+        droppedneedle_providers::RequestPriority::UserInitiated,
+    )
+    .await
+    .expect("the artist page's similar artists");
+    let counted = wire.sent().len();
     let playlists = PlaylistStore::new(CollectionsDb::new(db.db().clone(), db.clock().clone()));
     let builder = droppedneedle_acquire::requests::mix_sources::live_builder(
         &state,
@@ -1562,6 +1826,22 @@ async fn a_weekly_mix_tops_up_with_the_persons_own_link() {
         asked("top-release-groups-for-artist").is_empty(),
         "an artist's top albums are never asked for"
     );
+    for sent in &sent[..counted] {
+        assert!(
+            sent.headers
+                .iter()
+                .all(|(name, _)| !name.eq_ignore_ascii_case("authorization")),
+            "{} carried a token",
+            sent.url
+        );
+    }
+    assert!(
+        sent[counted..]
+            .iter()
+            .all(|sent| !sent.url.path().contains("similar-artists")
+                && !sent.url.path().contains("popularity/artist")),
+        "the mix reads the kept list and counts"
+    );
     for read in ["top-recordings-for-artist", "metadata/recording"] {
         assert!(!asked(read).is_empty(), "{read} was asked");
         for sent in asked(read) {
@@ -1580,8 +1860,9 @@ async fn a_weekly_mix_tops_up_with_the_persons_own_link() {
 }
 
 // History pages; a user hides a row from their own view while an admin
-// deletes it, and `status=reimportable` lists only the failed requests whose
-// download kept its files, and only for an admin.
+// deletes it, a rejected row included, and `status=reimportable` lists
+// only the failed requests whose download kept its files, and only for an
+// admin.
 #[tokio::test]
 async fn history_pages_hides_and_lists_reimportable() {
     let case = "pages and clears";
@@ -1651,6 +1932,29 @@ async fn history_pages_hides_and_lists_reimportable() {
     .await;
     assert_eq!(owners["total"], 2, "{case}");
 
+    // A rejected request clears like a failed or cancelled one.
+    let case = "rejected";
+    let (state, _db, _dispatch) = setup().await;
+    ask(&state, ADA, MBID_B).await;
+    let reject = format!("/api/v3/requests/approvals/{MBID_B}/reject");
+    call(&state, Method::POST, &reject, Some(ADMIN), None).await;
+    let clear = format!("/api/v3/requests/history/{MBID_B}");
+    let (_, cleared) = call(&state, Method::DELETE, &clear, Some(ADA), None).await;
+    assert_eq!(cleared["success"], true, "{case}: {cleared}");
+    let (_, adas) = call(
+        &state,
+        Method::GET,
+        "/api/v3/requests/history",
+        Some(ADA),
+        None,
+    )
+    .await;
+    assert_eq!(adas["total"], 0, "{case}: hidden from Ada");
+    let (_, cleared) = call(&state, Method::DELETE, &clear, Some(ADMIN), None).await;
+    assert_eq!(cleared["success"], true, "{case}: {cleared}");
+    let row = state.store.get(RequestKind::Album, MBID_B).await.unwrap();
+    assert!(row.is_none(), "{case}: an admin deletes it");
+
     let case = "reimportable";
     let (state, _db, dispatch) = setup().await;
     for mbid in [MBID_A, MBID_B] {
@@ -1699,7 +2003,7 @@ async fn recovery_finishes_cancels_and_dispatches() {
     // An owner cancel cut off after the row moved to `cancelling`.
     state
         .store
-        .prepare_requester_cancel(RequestKind::Album, MBID_A, "u-tris", 1_700_000_000)
+        .prepare_requester_cancel(RequestKind::Album, MBID_A, "u-tris", 1_700_000_000, false)
         .await
         .unwrap();
     // An approval whose dispatch never happened.
@@ -2652,7 +2956,8 @@ fn ask_to_follow(album: &str, artist: &str, auto_download: bool) -> Value {
 // write: one that names no artist is refused, a plain user's auto-download
 // waits for an admin, a repeat ask on a
 // live row follows too, a batch follows each artist, and a request the
-// quota refuses leaves no follow behind.
+// quota refuses leaves no follow behind. No follow is ever stored without
+// the artist's name.
 #[tokio::test]
 async fn a_request_that_asks_to_follow_follows_the_artist() {
     let (state, db, dispatch) = setup().await;
@@ -2714,6 +3019,82 @@ async fn a_request_that_asks_to_follow_follows_the_artist() {
         follow.followed && follow.auto_download,
         "a trusted ask arms itself"
     );
+
+    let names = |user: &str, artist: &str| -> Vec<String> {
+        db.db().column(
+            "SELECT artist_name FROM acquire_followed_artists \
+             WHERE user_id = ?1 AND artist_mbid_lower = ?2",
+            [user, artist],
+        )
+    };
+    // A batch item that names no artist keeps a follow's own name, else
+    // takes the name of the row it joins when that row is for the same
+    // artist, and otherwise follows nobody.
+    let nameless = |artist: &str| {
+        json!({
+            "items": [{"musicbrainz_id": MBID_A, "album_title": "Album", "artist_mbid": artist}],
+            "monitor_artist": true,
+        })
+    };
+    call(
+        &state,
+        Method::POST,
+        batches,
+        Some(TRUSTED),
+        Some(nameless(ARTIST)),
+    )
+    .await;
+    assert_eq!(names("u-tris", ARTIST), ["Artist"], "the row's name");
+    let own = format!("/api/v3/artists/{ARTIST}/follow");
+    let named = json!({"followed": true, "artist_name": "Radiohead"});
+    call(&state, Method::PUT, &own, Some(ADMIN), Some(named)).await;
+    call(
+        &state,
+        Method::POST,
+        batches,
+        Some(ADMIN),
+        Some(nameless(ARTIST)),
+    )
+    .await;
+    assert_eq!(
+        names("u-root", ARTIST),
+        ["Radiohead"],
+        "a follow's own name"
+    );
+    call(
+        &state,
+        Method::POST,
+        batches,
+        Some(ADMIN),
+        Some(nameless(MBID_B)),
+    )
+    .await;
+    assert!(names("u-root", MBID_B).is_empty(), "another artist's row");
+
+    // The follow route stores a name: a new follow without one is refused
+    // and stores nothing, an existing follow keeps its name, and an
+    // unfollow needs none.
+    let artist = "44444444-4444-4444-8444-444444444444";
+    let put = format!("/api/v3/artists/{artist}/follow");
+    for body in [
+        json!({"followed": true}),
+        json!({"followed": true, "artist_name": "  "}),
+    ] {
+        let (status, _) = call(&state, Method::PUT, &put, Some(ADA), Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a new follow needs a name");
+    }
+    assert!(names("u-ada", artist).is_empty(), "a refused follow");
+    let named = json!({"followed": true, "artist_name": "Someone"});
+    let (status, _) = call(&state, Method::PUT, &put, Some(ADA), Some(named)).await;
+    assert_eq!(status, StatusCode::OK);
+    let again = json!({"followed": true});
+    let (status, _) = call(&state, Method::PUT, &put, Some(ADA), Some(again)).await;
+    assert_eq!(status, StatusCode::OK, "a follow kept");
+    assert_eq!(names("u-ada", artist), ["Someone"], "a follow kept");
+    let off = json!({"followed": false});
+    let (status, _) = call(&state, Method::PUT, &put, Some(ADA), Some(off)).await;
+    assert_eq!(status, StatusCode::OK, "an unfollow");
+    assert!(names("u-ada", artist).is_empty(), "an unfollow");
 }
 
 // A dispatch whose link loses the row's generation to another linker of the

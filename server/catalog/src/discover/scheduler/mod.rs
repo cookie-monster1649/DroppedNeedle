@@ -5,7 +5,7 @@
 //! warm-cycle loop calls [`WarmScheduler::tick`] every 90 seconds: it
 //! prunes activity older than a day, takes the user whose due activity
 //! was serviced longest ago, and warms each of their features through
-//! its registration (the discover page, home, the queue deck). A feature
+//! its registration (the discover page and home). A feature
 //! that built is due again in twelve hours, and one that did not build,
 //! found nothing or timed out in 15 minutes, so a provider that is down or
 //! refusing is not asked again every pass. Activity recorded through the
@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use crate::discover::due::Due;
 use crate::discover::listening::{ListeningData, SourceContext};
 use crate::discover::ports::BoxFuture;
 use activity::{Activity, ActivityDb};
@@ -43,7 +44,7 @@ pub enum Feature {
     Home,
     /// The discover page.
     Discover,
-    /// The queue deck.
+    /// The queue deck, from before the weekly set; recorded, never warmed.
     Queue,
     /// An artist page's discover sections.
     Artist,
@@ -70,6 +71,7 @@ pub struct WarmScheduler {
     listening: ListeningData,
     clock: Arc<dyn Clock>,
     enabled: bool,
+    due: Arc<Due>,
     registrations: Vec<Arc<dyn Warm>>,
     warming: Mutex<HashSet<String>>,
     recorded: Mutex<HashMap<Activity, i64>>,
@@ -107,12 +109,14 @@ pub struct ArtistDetail<'a> {
 
 impl WarmScheduler {
     /// A scheduler over the activity in `activity` that warms through
-    /// `registrations`. `enabled` is the deployment's kill switch.
+    /// `registrations`. `enabled` is the deployment's kill switch; a
+    /// person's visit queues their own work through `due` either way.
     pub fn new(
         activity: ActivityDb,
         listening: ListeningData,
         clock: Arc<dyn Clock>,
         enabled: bool,
+        due: Arc<Due>,
         registrations: Vec<Arc<dyn Warm>>,
     ) -> Self {
         Self {
@@ -120,6 +124,7 @@ impl WarmScheduler {
             listening,
             clock,
             enabled,
+            due,
             registrations,
             warming: Mutex::default(),
             recorded: Mutex::default(),
@@ -170,8 +175,12 @@ impl WarmScheduler {
     }
 
     /// Take the first user with activity due under the current source
-    /// (or `only_user`) and warm their features.
+    /// (or `only_user`) and warm their features. A pass for one person is
+    /// their visit, which queues their own work even with warming off.
     pub async fn run_due(&self, only_user: Option<&str>) {
+        if let Some(user_id) = only_user {
+            self.due.visit(user_id).await;
+        }
         if !self.enabled {
             return;
         }

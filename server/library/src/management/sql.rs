@@ -1,10 +1,14 @@
 //! Management's statements over its applied work: each album's outcome
 //! and the publish bundles a job wrote, for its results and its undo.
 
+// `sql!` needs a macro call in parentheses to take it as one part.
+#![allow(unused_parens, clippy::double_parens)]
+
 use droppedneedle_kernel::db::time::Millis;
 
 use super::models::{Eligibility, OverrideMode, TagScope};
 use super::takeover::Cause;
+use crate::jobs::sql::dead_preview;
 use crate::jobs::{ManagementPhase, OperationState, WorkState};
 use crate::publish::sql::HAS_BYTES_RECORD;
 
@@ -180,12 +184,25 @@ droppedneedle_kernel::sql! {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
     pub(super) PURGE_OF_IDEMPOTENCY_KEY = "SELECT impact_token, purged_baseline_count, detached_reference_count \
                      FROM library_management_baseline_purges WHERE idempotency_key = ?1";
-    pub(super) DROP_BASELINE_BLOB_REFS = "DELETE FROM library_publish_blob_refs WHERE owner_kind IN ('baseline', 'v2_baseline')";
-    pub(super) DROP_PUBLISH_BASELINES = "DELETE FROM library_publish_baselines";
-    pub(super) DROP_COVER_BASELINES = "DELETE FROM library_publish_cover_baselines";
+    pub(super) DROP_BASELINE_BLOB_REFS = "DELETE FROM library_publish_blob_refs \
+                 WHERE rowid IN (SELECT rowid FROM library_publish_blob_refs \
+                 WHERE owner_kind IN ('baseline', 'v2_baseline') LIMIT 500)";
+    pub(super) DROP_PUBLISH_BASELINES = "DELETE FROM library_publish_baselines \
+                 WHERE rowid IN (SELECT rowid FROM library_publish_baselines LIMIT 500)";
+    pub(super) DROP_COVER_BASELINES = "DELETE FROM library_publish_cover_baselines \
+                 WHERE rowid IN (SELECT rowid FROM library_publish_cover_baselines LIMIT 500)";
     pub(super) DETACH_BASELINES = "UPDATE library_track_management_state SET baseline_id = NULL, \
-                 row_revision = row_revision + 1 WHERE baseline_id IS NOT NULL";
-    pub(super) DROP_MANAGEMENT_BASELINES = "DELETE FROM library_management_baselines";
+                 row_revision = row_revision + 1 \
+                 WHERE local_track_id IN (SELECT local_track_id FROM library_track_management_state \
+                 WHERE baseline_id IS NOT NULL LIMIT 500)";
+    pub(super) DROP_MANAGEMENT_BASELINES = "DELETE FROM library_management_baselines \
+                 WHERE rowid IN (SELECT rowid FROM library_management_baselines LIMIT 500)";
+    pub(super) SWEEP_UNREFERENCED_MANAGEMENT_BLOBS = "DELETE FROM library_management_blobs \
+                 WHERE sha256 IN (SELECT b.sha256 FROM library_management_blobs b \
+                 WHERE NOT EXISTS (SELECT 1 FROM library_management_baselines m \
+                 WHERE m.semantic_snapshot_blob_sha256 = b.sha256) \
+                 AND NOT EXISTS (SELECT 1 FROM library_publish_blob_refs r \
+                 WHERE r.owner_kind = 'v2_baseline' AND r.sha256 = b.sha256) LIMIT 500)";
     pub(super) RECORD_BASELINE_PURGE = "INSERT INTO library_management_baseline_purges (idempotency_key, impact_token, \
                  actor_user_id, purged_baseline_count, detached_reference_count, created_at) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
@@ -219,6 +236,26 @@ droppedneedle_kernel::sql! {
     pub(super) SET_PHASE = "UPDATE library_management_job_snapshots SET phase = ?2, updated_at = ?3, \
          row_revision = row_revision + 1 WHERE job_id = ?1";
     pub(super) CLEAR_ITEMS = "DELETE FROM library_management_plan_items WHERE job_id = ?1";
+    /// The previews never applied that are done with (`?1` is now) and
+    /// still hold plan items or generated files, oldest first.
+    pub(super) DEAD_PREVIEWS = "SELECT job.id FROM library_operation_jobs job \
+         WHERE job.kind = 'library_management' AND " + (dead_preview!("?1")) + " \
+         AND (EXISTS(SELECT 1 FROM library_management_plan_items p WHERE p.job_id = job.id) \
+         OR EXISTS(SELECT 1 FROM library_publish_blob_refs r \
+         WHERE r.owner_kind = 'preview' AND r.owner_id = job.id)) \
+         ORDER BY job.created_at, job.id";
+    /// The first `?3` plan items of preview `?1`, while it is done with
+    /// (`?2` is now).
+    pub(super) CLEAR_DEAD_ITEMS = "DELETE FROM library_management_plan_items WHERE job_id = ?1 \
+         AND ordinal IN (SELECT ordinal FROM library_management_plan_items WHERE job_id = ?1 \
+         ORDER BY ordinal LIMIT ?3) \
+         AND EXISTS(SELECT 1 FROM library_operation_jobs job WHERE job.id = ?1 AND " + (dead_preview!("?2")) + ")";
+    /// The hold preview `?1` has on its generated files, while it is done
+    /// with (`?2` is now). The publish tick then removes the files nothing
+    /// else holds.
+    pub(super) DROP_DEAD_PREVIEW_REFS = "DELETE FROM library_publish_blob_refs \
+         WHERE owner_kind = 'preview' AND owner_id = ?1 \
+         AND EXISTS(SELECT 1 FROM library_operation_jobs job WHERE job.id = ?1 AND " + (dead_preview!("?2")) + ")";
     pub(super) INSERT_ITEMS = "INSERT INTO library_management_plan_items (job_id, ordinal, bundle_ordinal, \
          local_album_id, local_track_id, expected_album_revision, expected_identity_revision, \
          expected_album_identity_revision, expected_override_revision, expected_catalog_revision, \

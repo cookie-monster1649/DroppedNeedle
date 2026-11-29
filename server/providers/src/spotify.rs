@@ -12,10 +12,13 @@
 
 use std::time::Duration;
 
+use std::sync::{Arc, Mutex};
+
 use base64::Engine as _;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::RequestPriority;
+use crate::cache::CacheKey;
 use crate::client::{decode, parse_base, unusable_base};
 use crate::error::ProviderError;
 use crate::executor::{Answer, Backoff, Executor, Request, Spec, Url, standard_classify};
@@ -192,6 +195,25 @@ impl From<TokenAnswer> for TokenGrant {
     }
 }
 
+/// How long before its expiry an app token is replaced.
+const APP_TOKEN_MARGIN: Duration = Duration::from_secs(60);
+
+/// The app token reads reuse until it nears its expiry, for one app.
+struct AppToken {
+    /// The client id and a tag of the secret it was granted for.
+    app: String,
+    access_token: String,
+    replace_at: tokio::time::Instant,
+}
+
+impl std::fmt::Debug for AppToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppToken")
+            .field("app", &self.app)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The Spotify client. Built once with the providers; cheap to clone.
 #[derive(Debug, Clone)]
 pub struct SpotifyClient {
@@ -201,6 +223,8 @@ pub struct SpotifyClient {
     /// Fork: where oEmbed is asked: Spotify's web origin beside the real
     /// API, else the API's own address (a test mock serves both).
     web_base: Option<Url>,
+    /// The app's own token (client credentials), shared by clones.
+    app_token: Arc<Mutex<Option<AppToken>>>,
 }
 
 impl SpotifyClient {
@@ -218,7 +242,76 @@ impl SpotifyClient {
             api_base: parse_base(api_base, SOURCE),
             accounts_base: parse_base(accounts_base, SOURCE),
             web_base: parse_base(web_base, SOURCE),
+            app_token: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// An access token for the app itself (the client credentials grant),
+    /// for reads that need no user. One is reused until a minute before it
+    /// expires, or until the app's id or secret changes.
+    ///
+    /// # Errors
+    ///
+    /// As [`SpotifyClient::exchange_code`].
+    pub async fn app_token(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+        priority: RequestPriority,
+    ) -> Result<String, ProviderError> {
+        let app = format!("{client_id}:{}", CacheKey::secret_tag(client_secret));
+        if let Some(token) = self.held_app_token().as_ref()
+            && token.app == app
+            && token.replace_at > tokio::time::Instant::now()
+        {
+            return Ok(token.access_token.clone());
+        }
+        let grant = self
+            .token(
+                client_id,
+                client_secret,
+                &[("grant_type", "client_credentials")],
+                priority,
+            )
+            .await?;
+        let lifetime = Duration::from_secs(u64::try_from(grant.expires_in_secs).unwrap_or(0));
+        *self.held_app_token() = Some(AppToken {
+            app,
+            access_token: grant.access_token.clone(),
+            replace_at: tokio::time::Instant::now() + lifetime.saturating_sub(APP_TOKEN_MARGIN),
+        });
+        Ok(grant.access_token)
+    }
+
+    /// One track (`GET /tracks/{id}`) read with the app's own token
+    /// ([`SpotifyClient::app_token`]). A token Spotify refuses is dropped,
+    /// so the next read asks for a new one.
+    ///
+    /// # Errors
+    ///
+    /// As [`SpotifyClient::track`].
+    pub async fn app_track(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+        track_id: &str,
+        priority: RequestPriority,
+    ) -> Result<models::EntryTrack, ProviderError> {
+        let token = self.app_token(client_id, client_secret, priority).await?;
+        let read = self.track(&token, track_id, priority).await;
+        if matches!(read, Err(ProviderError::Unauthorized { .. })) {
+            let mut held = self.held_app_token();
+            if held.as_ref().is_some_and(|held| held.access_token == token) {
+                *held = None;
+            }
+        }
+        read
+    }
+
+    fn held_app_token(&self) -> std::sync::MutexGuard<'_, Option<AppToken>> {
+        self.app_token
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The authorize page for one app, redirect URI and state, or `None`

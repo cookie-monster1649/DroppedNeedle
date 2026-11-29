@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 
-use droppedneedle_kernel::db::Db;
+use droppedneedle_kernel::db::{Db, DbError};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -57,44 +57,26 @@ pub enum SectionKey {
     LibraryArtists,
     /// Home: library albums.
     LibraryAlbums,
-    /// Discover: the queue deck.
-    DiscoverQueue,
-    /// Discover: scored album picks.
-    TopPicks,
-    /// Discover: what similar listeners play.
-    ListenersLikeYou,
+    /// Discover: the person's weekly set.
+    WeeklySet,
     /// Discover: album suggestions from a playlist.
     PlaylistDiscovery,
-    /// Discover: genre-clustered mixes.
+    /// Discover: one mix of tracks for each of the person's tastes.
     DailyMixes,
     /// Discover: album radios per seed artist.
     RadioSections,
-    /// Discover: similar artists per seed artist.
-    BecauseYouListenTo,
-    /// Discover: more similar artists.
-    ArtistsYouMightLike,
-    /// Discover: artists popular in the user's genres.
-    PopularInYourGenres,
-    /// Discover: recent releases picked for the user.
-    FreshReleases,
-    /// Discover: releases from followed artists.
-    NewFromFollowed,
-    /// Discover: albums missing from artists the library collects.
-    MissingEssentials,
-    /// Discover: artists played a lot, but not lately.
-    Rediscover,
-    /// Discover: library albums with a round birthday this year.
+    /// Discover: the last 90 days' releases from the person's artists.
+    NewFromYourArtists,
+    /// Discover: albums missing from artists the person plays and the
+    /// library collects.
+    GapsInYourArtists,
+    /// Discover: the person's own albums played a lot but not lately, and
+    /// the ones they asked for and never played.
+    FromYourShelves,
+    /// Discover: the sound bench, more like one track by how it sounds.
+    SoundBench,
+    /// Home: library albums with a round birthday this year.
     Anniversaries,
-    /// Discover: the user's recent Last.fm scrobbles.
-    LastfmRecentScrobbles,
-    /// Discover: genres the library barely has.
-    UnexploredGenres,
-    /// Discover: artists trending worldwide.
-    GloballyTrending,
-    /// Discover: the user's Last.fm weekly artist chart.
-    LastfmWeeklyArtistChart,
-    /// Discover: the user's Last.fm weekly album chart.
-    LastfmWeeklyAlbumChart,
 }
 
 impl SectionKey {
@@ -123,18 +105,14 @@ pub enum SectionZone {
     YourLibrary,
     /// Genre tiles.
     BrowseGenres,
-    /// Discover: the queue, Top Picks, the lounge, the weekly playlist.
+    /// Discover: the weekly set, the weekly playlist, the playlist tool.
     Essentials,
     /// Discover: Daily Mixes and radio.
     MadeForYou,
-    /// Discover: similar artists.
-    BecauseYouListened,
     /// Discover: new releases.
     NewAndFresh,
     /// Discover: the user's own library and history.
     FromYourLibrary,
-    /// Discover: charts.
-    TrendingNow,
 }
 
 impl SectionZone {
@@ -147,10 +125,8 @@ impl SectionZone {
             Self::BrowseGenres => "Browse Genres",
             Self::Essentials => "Essentials",
             Self::MadeForYou => "Made For You",
-            Self::BecauseYouListened => "Because You Listened",
             Self::NewAndFresh => "New & Fresh",
             Self::FromYourLibrary => "From Your Library",
-            Self::TrendingNow => "Trending Now",
         }
     }
 }
@@ -164,6 +140,8 @@ pub enum Requires {
     Lastfm,
     /// The library.
     Library,
+    /// Sound analysis, switched on by an admin.
+    SoundAnalysis,
 }
 
 impl Requires {
@@ -173,6 +151,7 @@ impl Requires {
             Self::Listenbrainz => "listenbrainz",
             Self::Lastfm => "lastfm",
             Self::Library => "library",
+            Self::SoundAnalysis => "sound_analysis",
         }
     }
 }
@@ -183,24 +162,8 @@ impl Requires {
 pub enum Input {
     /// The user's top artists.
     Seeds,
-    /// Artists similar to each seed.
-    Similar,
-    /// The worldwide artist chart.
-    Trending,
-    /// The user's Last.fm weekly artist chart.
-    LastfmWeeklyArtists,
-    /// The user's Last.fm weekly album chart.
-    LastfmWeeklyAlbums,
-    /// The user's recent Last.fm scrobbles.
-    LastfmRecent,
-    /// ListenBrainz fresh releases for the user.
-    Fresh,
     /// The user's ListenBrainz genres.
     Genres,
-    /// The user's Last.fm top artists, whose tags stand for genres.
-    LastfmGenreArtists,
-    /// The user's Jellyfin play counts.
-    Jellyfin,
     /// The library's identified albums.
     LibraryAlbums,
 }
@@ -210,12 +173,21 @@ pub enum Input {
 pub enum Dedupe {
     /// It keeps every row.
     None,
-    /// Built one after another in page order, it skips artists an
-    /// earlier artist section already showed.
-    Artists,
-    /// It drops albums a section of a lower rank already showed (Top
-    /// Picks, rank 0, only claims).
+    /// It drops albums a section of a lower rank already showed.
     Albums(u8),
+}
+
+/// What a section's rows stand on, for the health numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Basis {
+    /// It claims to be about this person.
+    Personal,
+    /// The same for every account: the shared library.
+    Library,
+    /// Sitewide charts.
+    Chart,
+    /// The person's own plays shown back.
+    OwnHistory,
 }
 
 /// One section.
@@ -239,6 +211,8 @@ pub struct SectionDef {
     pub dedupe: Dedupe,
     /// Whether albums the library holds are left out of it when served.
     pub hides_owned: bool,
+    /// What its rows stand on.
+    pub basis: Basis,
 }
 
 const fn home(
@@ -247,6 +221,7 @@ const fn home(
     title: &'static str,
     description: &'static str,
     requires: Option<Requires>,
+    basis: Basis,
 ) -> SectionDef {
     SectionDef {
         page: Page::Home,
@@ -258,17 +233,19 @@ const fn home(
         inputs: &[],
         dedupe: Dedupe::None,
         hides_owned: false,
+        basis,
     }
 }
 
+/// A Discover entry with no shared reads and no part in the dedupe;
+/// [`SectionDef::reading`] adds them.
 const fn discover(
     key: SectionKey,
     zone: SectionZone,
     title: &'static str,
     description: &'static str,
     requires: Option<Requires>,
-    inputs: &'static [Input],
-    dedupe: Dedupe,
+    basis: Basis,
 ) -> SectionDef {
     SectionDef {
         page: Page::Discover,
@@ -277,12 +254,26 @@ const fn discover(
         title,
         description,
         requires,
-        inputs,
-        dedupe,
+        inputs: &[],
+        dedupe: Dedupe::None,
         hides_owned: false,
+        basis,
     }
 }
 
+impl SectionDef {
+    /// This entry with the shared reads a build makes for it and its part
+    /// in the dedupe.
+    const fn reading(self, inputs: &'static [Input], dedupe: Dedupe) -> Self {
+        Self {
+            inputs,
+            dedupe,
+            ..self
+        }
+    }
+}
+
+use Basis as B;
 use Input as I;
 use SectionKey as K;
 use SectionZone as Z;
@@ -295,6 +286,7 @@ pub const SECTIONS: &[SectionDef] = &[
         "Popular Now",
         "Albums popular across your music source this week.",
         None,
+        B::Chart,
     ),
     home(
         K::TrendingArtists,
@@ -302,6 +294,7 @@ pub const SECTIONS: &[SectionDef] = &[
         "Trending Artists",
         "Artists trending across your music source right now.",
         None,
+        B::Chart,
     ),
     home(
         K::WeeklyExploration,
@@ -309,6 +302,7 @@ pub const SECTIONS: &[SectionDef] = &[
         "Weekly Exploration",
         "Your ListenBrainz weekly exploration playlist.",
         Some(Requires::Listenbrainz),
+        B::Personal,
     ),
     home(
         K::YourTopAlbums,
@@ -316,6 +310,7 @@ pub const SECTIONS: &[SectionDef] = &[
         "Your Top Albums",
         "What you personally played most this month.",
         None,
+        B::OwnHistory,
     ),
     home(
         K::RecentlyPlayed,
@@ -323,6 +318,7 @@ pub const SECTIONS: &[SectionDef] = &[
         "Recently Played",
         "Your latest plays in DroppedNeedle.",
         None,
+        B::OwnHistory,
     ),
     home(
         K::RecentlyAdded,
@@ -330,6 +326,7 @@ pub const SECTIONS: &[SectionDef] = &[
         "Recently Added",
         "The newest imports in your library.",
         Some(Requires::Library),
+        B::Library,
     ),
     home(
         K::GenreList,
@@ -337,6 +334,7 @@ pub const SECTIONS: &[SectionDef] = &[
         "Browse Genres",
         "Genre tiles built from your library.",
         Some(Requires::Library),
+        B::Library,
     ),
     home(
         K::FavoriteArtists,
@@ -344,6 +342,7 @@ pub const SECTIONS: &[SectionDef] = &[
         "Favorite Artists",
         "Artists from your loved tracks.",
         None,
+        B::OwnHistory,
     ),
     home(
         K::LibraryArtists,
@@ -351,6 +350,7 @@ pub const SECTIONS: &[SectionDef] = &[
         "Library Artists",
         "A shelf of artists from your library.",
         Some(Requires::Library),
+        B::Library,
     ),
     home(
         K::LibraryAlbums,
@@ -358,33 +358,23 @@ pub const SECTIONS: &[SectionDef] = &[
         "Library Albums",
         "A shelf of albums from your library.",
         Some(Requires::Library),
+        B::Library,
+    ),
+    home(
+        K::Anniversaries,
+        Z::YourLibrary,
+        "Milestone Anniversaries",
+        "Library albums turning 10, 20, 30… this year.",
+        Some(Requires::Library),
+        B::Library,
     ),
     discover(
-        K::DiscoverQueue,
+        K::WeeklySet,
         Z::Essentials,
-        "Discover Queue",
-        "A personalised album-by-album discovery deck.",
+        "This week",
+        "Up to eight albums picked for you each week.",
         None,
-        &[],
-        Dedupe::None,
-    ),
-    discover(
-        K::TopPicks,
-        Z::Essentials,
-        "Top Picks for You",
-        "Albums we think you'd like, scored against your taste.",
-        None,
-        &[I::Seeds, I::Similar, I::Genres],
-        Dedupe::Albums(0),
-    ),
-    discover(
-        K::ListenersLikeYou,
-        Z::Essentials,
-        "Listening Lounge",
-        "Browse albums picked for you by ear - tap a cover to hear it.",
-        None,
-        &[],
-        Dedupe::Albums(4),
+        B::Personal,
     ),
     discover(
         K::WeeklyExploration,
@@ -392,8 +382,7 @@ pub const SECTIONS: &[SectionDef] = &[
         "Weekly Exploration",
         "Your ListenBrainz weekly exploration playlist.",
         Some(Requires::Listenbrainz),
-        &[],
-        Dedupe::None,
+        B::Personal,
     ),
     discover(
         K::PlaylistDiscovery,
@@ -401,17 +390,15 @@ pub const SECTIONS: &[SectionDef] = &[
         "Discover for a Playlist",
         "Album suggestions seeded from any playlist.",
         None,
-        &[],
-        Dedupe::None,
+        B::Personal,
     ),
     discover(
         K::DailyMixes,
         Z::MadeForYou,
         "Daily Mixes",
-        "Genre-clustered mixes of new and familiar albums.",
+        "One mix for each of your tastes, new each day.",
         Some(Requires::Library),
-        &[I::Seeds, I::Genres, I::LibraryAlbums],
-        Dedupe::Albums(5),
+        B::Personal,
     ),
     discover(
         K::RadioSections,
@@ -419,101 +406,43 @@ pub const SECTIONS: &[SectionDef] = &[
         "Radio Stations",
         "Album radios seeded by your top artists.",
         None,
-        &[I::Seeds, I::LibraryAlbums],
-        Dedupe::Albums(6),
-    ),
+        B::Personal,
+    )
+    .reading(&[I::Seeds, I::LibraryAlbums], Dedupe::Albums(6)),
     discover(
-        K::BecauseYouListenTo,
-        Z::BecauseYouListened,
-        "Because You Listened",
-        "Artists similar to the ones you play most.",
-        None,
-        &[I::Seeds, I::Similar],
-        Dedupe::Artists,
-    ),
-    discover(
-        K::ArtistsYouMightLike,
-        Z::BecauseYouListened,
-        "Artists You Might Like",
-        "A wider net of similar artists.",
-        None,
-        &[I::Seeds, I::Similar],
-        Dedupe::Artists,
-    ),
-    discover(
-        K::PopularInYourGenres,
-        Z::BecauseYouListened,
-        "Popular in Your Genres",
-        "Big names in the genres you listen to.",
-        None,
-        &[I::Genres, I::LastfmGenreArtists],
-        Dedupe::Artists,
-    ),
-    discover(
-        K::FreshReleases,
+        K::NewFromYourArtists,
         Z::NewAndFresh,
-        "Fresh Releases",
-        "New releases picked for you by ListenBrainz.",
-        Some(Requires::Listenbrainz),
-        &[I::Fresh],
-        Dedupe::Albums(1),
-    ),
-    discover(
-        K::NewFromFollowed,
-        Z::NewAndFresh,
-        "New From Artists You Follow",
-        "Fresh releases from your followed artists.",
+        "New from your artists",
+        "The last 90 days' releases from artists you play, own or follow.",
         None,
-        &[],
-        Dedupe::Albums(2),
+        B::Personal,
     ),
     SectionDef {
         hides_owned: true,
         ..discover(
-            K::MissingEssentials,
+            K::GapsInYourArtists,
             Z::NewAndFresh,
-            "Missing Essentials",
-            "Celebrated albums missing from artists you collect.",
+            "Gaps in artists you collect",
+            "Albums missing from artists you play and own three or more albums of.",
             Some(Requires::Library),
-            &[I::LibraryAlbums],
-            Dedupe::Albums(3),
+            B::Personal,
         )
     },
     discover(
-        K::Rediscover,
+        K::FromYourShelves,
         Z::FromYourLibrary,
-        "Rediscover",
-        "Library albums you haven't played in a while.",
-        None,
-        &[I::Jellyfin],
-        Dedupe::None,
-    ),
-    discover(
-        K::Anniversaries,
-        Z::FromYourLibrary,
-        "Milestone Anniversaries",
-        "Library albums turning 10, 20, 30… this year.",
+        "From your shelves",
+        "Your albums played a lot but not lately, and ones you asked for and haven't played.",
         Some(Requires::Library),
-        &[],
-        Dedupe::None,
+        B::OwnHistory,
     ),
     discover(
-        K::LastfmRecentScrobbles,
+        K::SoundBench,
         Z::FromYourLibrary,
-        "Recent Scrobbles",
-        "Your latest Last.fm scrobbles.",
-        Some(Requires::Lastfm),
-        &[I::LastfmRecent],
-        Dedupe::Albums(8),
-    ),
-    discover(
-        K::UnexploredGenres,
-        Z::BrowseGenres,
-        "Unexplored Genres",
-        "Genres adjacent to your taste you haven't dug into.",
-        None,
-        &[I::Seeds, I::Similar],
-        Dedupe::None,
+        "By ear",
+        "More like one of your tracks, found by how your own files sound.",
+        Some(Requires::SoundAnalysis),
+        B::OwnHistory,
     ),
     discover(
         K::GenreList,
@@ -521,36 +450,9 @@ pub const SECTIONS: &[SectionDef] = &[
         "Browse Genres",
         "Genre tiles built from your library.",
         Some(Requires::Library),
-        &[I::Genres],
-        Dedupe::None,
-    ),
-    discover(
-        K::GloballyTrending,
-        Z::TrendingNow,
-        "Globally Trending",
-        "Artists trending worldwide.",
-        None,
-        &[I::Trending],
-        Dedupe::Artists,
-    ),
-    discover(
-        K::LastfmWeeklyArtistChart,
-        Z::TrendingNow,
-        "Last.fm Weekly Artists",
-        "Your Last.fm weekly artist chart.",
-        Some(Requires::Lastfm),
-        &[I::LastfmWeeklyArtists],
-        Dedupe::Artists,
-    ),
-    discover(
-        K::LastfmWeeklyAlbumChart,
-        Z::TrendingNow,
-        "Last.fm Weekly Albums",
-        "Your Last.fm weekly album chart.",
-        Some(Requires::Lastfm),
-        &[I::LastfmWeeklyAlbums],
-        Dedupe::Albums(7),
-    ),
+        B::Library,
+    )
+    .reading(&[I::Genres], Dedupe::None),
 ];
 
 /// A page's sections in page order.
@@ -566,6 +468,25 @@ pub fn find(page: Page, key: SectionKey) -> Option<&'static SectionDef> {
 /// The sections of `page` the user switched off. A failed read shows
 /// every section, with a log line.
 pub async fn switched_off(db: &Db, user_id: &str, page: Page) -> HashSet<SectionKey> {
+    read_switched_off(db, user_id, page)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, page = page.as_str(), "section settings unreadable; showing every section");
+            HashSet::new()
+        })
+}
+
+/// The sections of `page` the user switched off, for work that waits
+/// rather than act as if every section were on.
+///
+/// # Errors
+///
+/// The read's failure.
+pub async fn read_switched_off(
+    db: &Db,
+    user_id: &str,
+    page: Page,
+) -> Result<HashSet<SectionKey>, DbError> {
     let rows: Vec<String> = read_all(
         db,
         "discover.sections.switched_off",
@@ -573,15 +494,12 @@ pub async fn switched_off(db: &Db, user_id: &str, page: Page) -> HashSet<Section
         (user_id.to_owned(), page.as_str()),
         |row| row.get(0),
     )
-    .await
-    .unwrap_or_else(|error| {
-        tracing::warn!(%error, page = page.as_str(), "section settings unreadable; showing every section");
-        Vec::new()
-    });
-    rows.iter()
+    .await?;
+    Ok(rows
+        .iter()
         .filter_map(|name| SectionKey::named(name))
         .filter(|key| find(page, *key).is_some())
-        .collect()
+        .collect())
 }
 
 /// The keys in `off`, sorted, as a saved build lists them.

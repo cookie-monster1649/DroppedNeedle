@@ -188,7 +188,6 @@ fn rig_with(
         )
     });
     let clients = Arc::new(LiveClients::new(
-        platform.http.shared().clone(),
         platform.http.no_redirect().clone(),
         platform.http.same_host_redirects().clone(),
         droppedneedle_providers::Providers::closed().newznab,
@@ -201,6 +200,12 @@ fn rig_with(
             crate::common::bundles::offline_catalog(&platform.db, auth.deps.clone()),
         )),
         plugins.clone(),
+        droppedneedle_acquire::test_support::deemix_wiring(
+            &platform.settings,
+            platform.clock.clone(),
+            &droppedneedle_providers::Providers::closed(),
+        )
+        .expect("deemix wiring"),
     ));
     let probe_cache = Arc::new(ProbeCache::new(clients.clone()));
     let probes = Arc::new(LiveProbes::new(probe_cache.clone()));
@@ -2740,4 +2745,203 @@ async fn without_a_spotify_link_only_the_name_is_known() {
         (body["found"].clone(), body["source"].clone()),
         (json!(true), json!("deezer"))
     );
+}
+
+/// Upstream v3.2.0's playlist-file album proofs, over [`imports::file_albums`]
+/// (fork: the Spotify import keeps the fork's resolver).
+mod file_albums_upstream {
+    use super::*;
+    use droppedneedle_acquire::imports::file_albums::{
+        AlbumResolver, FileAlbum, FileSong, FoundAlbum,
+    };
+
+    /// The resolver of playlist file albums, over the MusicBrainz mock.
+    async fn file_album_resolver(tag: &str) -> (AuthRig, MockMusicBrainz, AlbumResolver) {
+        let auth = AuthRig::new(tag).await;
+        let musicbrainz = serve_musicbrainz(&auth).await;
+        let closed = "http://127.0.0.1:9";
+        let providers = providers_at(&auth.platform, closed, closed, None);
+        let resolver = AlbumResolver::new(&providers, auth.platform.settings.live());
+        (auth, musicbrainz, resolver)
+    }
+
+    /// A file album of `title` by `artist` holding `songs`, each with the
+    /// ISRC given beside it.
+    fn file_album(title: &str, artist: &str, songs: &[(&str, Option<&str>)]) -> FileAlbum {
+        FileAlbum {
+            title: title.to_owned(),
+            artist: artist.to_owned(),
+            songs: songs
+                .iter()
+                .map(|(song, isrc)| FileSong {
+                    title: (*song).to_owned(),
+                    isrc: isrc.map(str::to_owned),
+                })
+                .collect(),
+        }
+    }
+
+    /// A playlist file's album is the group of a release under its title that
+    /// carries a recording with an ISRC the file gives, with nothing to break
+    /// a tie: a same-named album and single both carrying it leave it unknown.
+    /// An ISRC that proves no group, MusicBrainz knowing it only under another
+    /// title or not at all, falls back to the listing, where a recording
+    /// MusicBrainz lists under another ISRC does not count.
+    #[tokio::test]
+    async fn file_album_proof_by_isrc() {
+        const SOUNDTRACK: &str = "5907a1b0-0000-4000-8000-000000000f01";
+        let (_auth, _musicbrainz, resolver) = file_album_resolver("file-album-isrc").await;
+        for (title, isrc, group) in [
+            (
+                "Night Signals: Music From the Film",
+                "QZAAA2600001",
+                Some(SOUNDTRACK),
+            ),
+            ("Glass Bloom", "QZAAA2600002", None),
+            ("Another Night", "QZAAA2600001", None),
+        ] {
+            let album = file_album(title, "Aurora Current", &[("Signal Fire", Some(isrc))]);
+            let found = resolver
+                .resolve_file_album(&album)
+                .await
+                .expect("musicbrainz answers");
+            assert_eq!(
+                found.as_ref().map(|found| found.group.as_str()),
+                group,
+                "{title} by {isrc}"
+            );
+        }
+        for (song, isrc, group, why) in [
+            (
+                "Paper Lanterns",
+                "QZBBB2600001",
+                Some("5907a1b0-0000-4000-8000-000000001001"),
+                "an ISRC MusicBrainz lacks falls back to the listing",
+            ),
+            (
+                "Salt Road",
+                "QZBBB2600002",
+                None,
+                "a recording listed under another ISRC does not count",
+            ),
+        ] {
+            let album = file_album("Harbour Lights", "Willow Fen", &[(song, Some(isrc))]);
+            let found = resolver
+                .resolve_file_album(&album)
+                .await
+                .expect("musicbrainz answers");
+            assert_eq!(found.map(|found| found.group).as_deref(), group, "{why}");
+        }
+    }
+
+    /// One listing case: the album's title, its artist, its songs, the group
+    /// it proves (none for nothing found) and what the case shows.
+    type ListingCase<'a> = (&'a str, &'a str, &'a [&'a str], Option<String>, &'a str);
+
+    /// With no ISRC a playlist file's album is the one release group where a
+    /// recording of each song, credited to the album's artist by exact name,
+    /// sits on an official release of two or more tracks under the album's
+    /// title. A same-named EP ties, a one-track single, a bootleg, a credit
+    /// that only contains the artist's name, two compilations of one title and
+    /// a search counting more than it shows find nothing. A soundtrack is
+    /// found through the recording's credit, and a song only on the deluxe
+    /// edition still proves the album's group.
+    #[tokio::test]
+    async fn file_album_proof_by_listing() {
+        let group = |n: u64| format!("5907a1b0-0000-4000-8000-{n:012}");
+        let (_auth, _musicbrainz, resolver) = file_album_resolver("file-album-listing").await;
+        let cases: [ListingCase; 9] = [
+            (
+                "Harbour Lights",
+                "Willow Fen",
+                &["Paper Lanterns"],
+                Some(group(1001)),
+                "one song on one album",
+            ),
+            (
+                "Copper Sky",
+                "Willow Fen",
+                &["Tin Roof"],
+                None,
+                "a same-named EP",
+            ),
+            (
+                "Lone Star",
+                "Willow Fen",
+                &["Lone Star"],
+                None,
+                "only a single",
+            ),
+            (
+                "Harbour Lights",
+                "Fen",
+                &["Paper Lanterns"],
+                None,
+                "part of a name",
+            ),
+            (
+                "Midnight Run (Original Soundtrack)",
+                "Willow Fen",
+                &["Night Drive"],
+                Some(group(1005)),
+                "a soundtrack",
+            ),
+            (
+                "Greatest Hits",
+                "Willow Fen",
+                &["Bright Days"],
+                None,
+                "two compilations",
+            ),
+            (
+                "Deep Water",
+                "Willow Fen, Guest Singer",
+                &["Copper Wire", "Iron Gate"],
+                Some(group(1008)),
+                "two songs, one on the deluxe edition",
+            ),
+            (
+                "Everyday",
+                "Willow Fen",
+                &["Common Song"],
+                None,
+                "a search over its limit",
+            ),
+            (
+                "Live at the Mill",
+                "Willow Fen",
+                &["Ghost Light"],
+                None,
+                "a bootleg",
+            ),
+        ];
+        for (title, artist, songs, want, why) in cases {
+            let songs: Vec<(&str, Option<&str>)> = songs.iter().map(|song| (*song, None)).collect();
+            let found = resolver
+                .resolve_file_album(&file_album(title, artist, &songs))
+                .await
+                .expect("musicbrainz answers");
+            assert_eq!(found.map(|found| found.group), want, "{why}");
+        }
+        let found = resolver
+            .resolve_file_album(&file_album(
+                "Deep Water",
+                "Willow Fen",
+                &[("Copper Wire", None), ("Iron Gate", None)],
+            ))
+            .await
+            .expect("musicbrainz answers");
+        assert_eq!(
+            found,
+            Some(FoundAlbum {
+                group: group(1008),
+                recordings: [
+                    ("copper wire".to_owned(), group(1106)),
+                    ("iron gate".to_owned(), group(1107)),
+                ]
+                .into(),
+            }),
+            "each song gets the one recording of its title on the group"
+        );
+    }
 }

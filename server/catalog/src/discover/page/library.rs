@@ -1,6 +1,5 @@
 //! What the discover page reads from the local library: the owned
-//! albums, the genre index over the scanned tags, milestone anniversaries
-//! and new releases from followed artists.
+//! albums and the genre index over the scanned tags.
 //!
 //! A genre counts the distinct artists credited (track, album or album
 //! artist) on indexed tracks tagged with it.
@@ -19,38 +18,6 @@ pub struct LibraryAlbum {
     pub release_group_mbid: String,
     /// Lowercased album-artist MBID, when identified.
     pub artist_mbid: Option<String>,
-}
-
-/// One library album shown on a shelf.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ShelfAlbum {
-    /// Native album id.
-    pub local_id: String,
-    /// Release-group MBID, when identified.
-    pub release_group_mbid: Option<String>,
-    /// Album title.
-    pub title: String,
-    /// Album artist name.
-    pub artist_name: Option<String>,
-    /// Album artist MBID, when identified.
-    pub artist_mbid: Option<String>,
-    /// Release year, when tagged.
-    pub year: Option<i64>,
-}
-
-/// One new release from a followed artist.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FollowedRelease {
-    /// Release-group MBID.
-    pub release_group_mbid: String,
-    /// Release title.
-    pub title: String,
-    /// Artist name.
-    pub artist_name: String,
-    /// Artist MBID.
-    pub artist_mbid: String,
-    /// First release date, when known.
-    pub first_release_date: Option<String>,
 }
 
 /// Library reads over the reader pool.
@@ -87,7 +54,7 @@ impl LibraryReads {
     }
 
     /// Every album that owns a release group, by the shared ownership rule.
-    /// Missing Essentials counts them per artist and hides their groups.
+    /// Radio hides their groups.
     pub async fn owned_albums(&self) -> Result<Vec<LibraryAlbum>, String> {
         let rows = read_all(
             &self.db,
@@ -118,30 +85,6 @@ impl LibraryReads {
         )
         .await
         .map_err(|error| format!("top genres read: {error}"))?;
-        Ok(rows
-            .into_iter()
-            .map(|row| (row.genre_folded, row.cnt))
-            .collect())
-    }
-
-    /// Credited artists per genre, keyed by folded genre.
-    pub async fn genre_artist_counts(
-        &self,
-        genres: &[String],
-    ) -> Result<HashMap<String, i64>, String> {
-        let wanted = dedup_folded(genres);
-        if wanted.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let rows = read_all(
-            &self.db,
-            "discover.library.genre_counts",
-            sql::genre_artist_counts(ListLen::new(wanted.len())),
-            rusqlite::params_from_iter(wanted),
-            sql::GenreCount::read,
-        )
-        .await
-        .map_err(|error| format!("genre counts read: {error}"))?;
         Ok(rows
             .into_iter()
             .map(|row| (row.genre_folded, row.cnt))
@@ -240,94 +183,5 @@ impl LibraryReads {
             names.extend(rows.into_iter().map(|row| (row.mbid, row.name)));
         }
         Ok(names)
-    }
-
-    /// Library albums tagged with one genre, recently changed first.
-    pub async fn albums_by_genre(
-        &self,
-        genre: &str,
-        limit: i64,
-    ) -> Result<Vec<ShelfAlbum>, String> {
-        let folded = fold(genre);
-        if folded.is_empty() {
-            return Ok(Vec::new());
-        }
-        let rows = read_all(
-            &self.db,
-            "discover.library.genre_albums",
-            sql::ALBUMS_BY_GENRE.text(),
-            (folded, limit.max(1)),
-            sql::ShelfAlbumColumns::read,
-        )
-        .await
-        .map_err(|error| format!("genre albums read: {error}"))?;
-        Ok(rows.into_iter().map(shelf_album).collect())
-    }
-
-    /// Library albums released exactly one of `ages` years before
-    /// `this_year`, oldest first.
-    pub async fn anniversary_albums(
-        &self,
-        this_year: i64,
-        ages: &[i64],
-        limit: i64,
-    ) -> Result<Vec<ShelfAlbum>, String> {
-        if ages.is_empty() {
-            return Ok(Vec::new());
-        }
-        let binds: Vec<i64> = ages
-            .iter()
-            .map(|age| this_year - age)
-            .chain([limit.max(1)])
-            .collect();
-        let rows = read_all(
-            &self.db,
-            "discover.library.anniversary_albums",
-            sql::anniversary_albums(ListLen::new(ages.len())),
-            rusqlite::params_from_iter(binds),
-            sql::ShelfAlbumColumns::read,
-        )
-        .await
-        .map_err(|error| format!("anniversary albums read: {error}"))?;
-        Ok(rows.into_iter().map(shelf_album).collect())
-    }
-
-    /// The newest releases from artists the user follows that the library
-    /// does not hold yet.
-    pub async fn followed_releases(
-        &self,
-        user_id: &str,
-        limit: i64,
-    ) -> Result<Vec<FollowedRelease>, String> {
-        let rows = read_all(
-            &self.db,
-            "discover.library.followed_releases",
-            sql::FOLLOWED_RELEASES.text(),
-            (user_id.to_owned(), limit.max(1)),
-            sql::FollowedReleaseColumns::read,
-        )
-        .await
-        .map_err(|error| format!("followed releases read: {error}"))?;
-        Ok(rows
-            .into_iter()
-            .map(|row| FollowedRelease {
-                release_group_mbid: row.release_group_mbid,
-                title: row.title,
-                artist_name: row.artist_name,
-                artist_mbid: row.artist_mbid,
-                first_release_date: row.first_release_date,
-            })
-            .collect())
-    }
-}
-
-fn shelf_album(row: sql::ShelfAlbumColumns) -> ShelfAlbum {
-    ShelfAlbum {
-        local_id: row.id,
-        release_group_mbid: row.release_group_mbid,
-        title: row.title,
-        artist_name: row.album_artist_name,
-        artist_mbid: row.artist_mbid,
-        year: row.year,
     }
 }

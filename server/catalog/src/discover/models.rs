@@ -6,10 +6,15 @@
 
 use std::collections::HashMap;
 
+use droppedneedle_kernel::page::Page;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+pub use super::feedback::{FeedbackKind, FeedbackTarget};
+pub use super::health::PageHealth;
+pub use super::record::{MadeFrom, PickEvent};
 pub use super::sections::{SectionKey, SectionZone};
+pub use super::tunings::TuningKind;
 pub use crate::metadata::models::{AlbumRef, ArtistRef};
 pub use droppedneedle_kernel::runtime_config::sections::ListenSource;
 
@@ -130,6 +135,10 @@ pub enum RadioSeedKind {
     Genre,
     /// A list of seed rows (radio plans only).
     Items,
+    /// A library track id (radio plans only).
+    Track,
+    /// A playlist id (radio plans only).
+    Playlist,
 }
 
 impl RadioSeedKind {
@@ -140,6 +149,8 @@ impl RadioSeedKind {
             Self::Album => "album",
             Self::Genre => "genre",
             Self::Items => "items",
+            Self::Track => "track",
+            Self::Playlist => "playlist",
         }
     }
 }
@@ -306,15 +317,30 @@ pub struct GenreArtworkAlbum {
     pub album_artist_name: Option<String>,
 }
 
-/// A discover teaser on home: one seed artist plus similar artists.
+/// Home's way into Discover: the person's newest set, with the first pick
+/// they have not answered, or none once every pick is answered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct DiscoverPreview {
-    /// Seed artist name.
-    pub seed_artist: String,
-    /// Seed MusicBrainz artist id.
-    pub seed_artist_mbid: String,
-    /// Similar artists.
-    pub items: Vec<ArtistRef>,
+    /// The ISO week number of the set's first day.
+    pub week_number: i64,
+    /// When the next set comes out (unix ms).
+    pub next_set_at: i64,
+    /// The set's albums, in pick order.
+    pub albums: Vec<AlbumRef>,
+    /// The first pick not answered yet; null once every pick is answered.
+    #[serde(default)]
+    pub next: Option<TeaserPick>,
+}
+
+/// The pick Home's teaser shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct TeaserPick {
+    /// Its place in the set, from 1.
+    pub pick_no: i64,
+    /// The album, with its year and type.
+    pub album: AlbumRef,
+    /// Why it is in the set, as shown when the set was built.
+    pub reason: String,
 }
 
 /// Home: its sections, in page order, plus the page-level fields. A
@@ -332,8 +358,9 @@ pub struct HomeResponse {
     pub genre_artwork: HashMap<String, GenreArtwork>,
     /// Genre artwork schema version.
     pub genre_artwork_schema_version: String,
-    /// Discover teaser: the first "because you listen to" shelf of the
-    /// user's last discover page.
+    /// Discover teaser: the newest set's next pick. Not sent while the
+    /// person has no set, nor while a new set is due and every pick of the
+    /// last one is answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discover_preview: Option<DiscoverPreview>,
     /// True while a fuller build runs in the background (the UI polls).
@@ -455,60 +482,18 @@ pub struct ChartPage<T> {
     pub has_more: bool,
 }
 
+/// The person's own Last.fm lists for their charts page: recent scrobbles
+/// and this week's top albums and artists, each left out when empty or
+/// when its read failed. Empty for a person without Last.fm linked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct YourLastfmResponse {
+    /// The lists, in page order.
+    pub shelves: Vec<ChartSection>,
+}
+
 // ---------------------------------------------------------------------------
 // Discover
 // ---------------------------------------------------------------------------
-
-/// One "because you listen to" shelf: seed plus similar albums.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct BecauseYouListenTo {
-    /// Seed artist name.
-    pub seed_artist: String,
-    /// Seed MusicBrainz artist id.
-    pub seed_artist_mbid: String,
-    /// Similar-albums shelf.
-    pub section: ChartSection,
-    /// Seed listen count backing the pick; null when the provider sent none.
-    pub listen_count: Option<i64>,
-    /// Banner art URL, when resolved.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub banner_url: Option<String>,
-    /// Wide thumbnail URL, when resolved.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wide_thumb_url: Option<String>,
-    /// Fanart URL, when resolved.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fanart_url: Option<String>,
-}
-
-/// One personalized top pick.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct TopPickItem {
-    /// Picked album.
-    pub album: AlbumRef,
-    /// Match score, 0-100.
-    pub match_pct: i64,
-    /// Human reasons behind the pick.
-    pub reasons: Vec<String>,
-    /// Seed artist name, when there is one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seed_artist: Option<String>,
-}
-
-/// The personalized top-picks shelf.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct TopPicksSection {
-    /// Shelf title.
-    pub title: String,
-    /// Ranked picks.
-    pub items: Vec<TopPickItem>,
-    /// Provider behind the picks, when it has one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<ShelfSource>,
-    /// True while picks are trending-only because personalization has not
-    /// resolved yet (the UI shows a "still personalising" hint).
-    pub personalizing: bool,
-}
 
 /// How a listening service fared in a discover build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -518,6 +503,44 @@ pub enum ServiceState {
     Degraded,
     /// Every read of it failed.
     Unavailable,
+}
+
+/// Why a section switched on is not plainly built. The one list of these
+/// reasons, for the page's sections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionCondition {
+    /// No build has made it since it was switched on.
+    Building,
+    /// Its last build failed, so the one built before is shown.
+    Kept,
+    /// Its last build failed and there is nothing earlier to show.
+    SourceDown,
+    /// It needs a service the person has not linked.
+    NeedsLink,
+    /// It came back under half its usual size.
+    Thin,
+    /// Every read answered, with nothing to show.
+    Empty,
+    /// It is built from the person's tastes, which are not worked out yet.
+    NeedsTaste,
+}
+
+/// How one section of a page stands, when it is not plainly built.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SectionState {
+    /// Which section it is.
+    pub key: SectionKey,
+    /// The zone it is shown in.
+    pub zone: SectionZone,
+    /// How it stands.
+    pub state: SectionCondition,
+    /// The service behind it, when one is the cause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ListenSource>,
+    /// When the section shown was built (unix seconds), for `kept`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
 }
 
 /// One section of a page.
@@ -540,36 +563,259 @@ pub enum SectionContent {
         /// The shelf.
         shelf: ChartSection,
     },
-    /// Several shelves (Daily Mixes, radio).
+    /// Several shelves (radio).
     Shelves {
         /// The shelves.
         shelves: Vec<ChartSection>,
-    },
-    /// The "because you listen to" shelves.
-    Because {
-        /// One per seed artist.
-        entries: Vec<BecauseYouListenTo>,
-    },
-    /// Top Picks.
-    Picks {
-        /// The picks.
-        picks: TopPicksSection,
     },
     /// The weekly exploration playlist.
     Weekly {
         /// The playlist.
         weekly: WeeklyExploration,
     },
+    /// New releases from the person's artists, dated and typed.
+    NewReleases {
+        /// The newest of them.
+        new_releases: NewReleaseSheet,
+    },
+    /// Albums missing from artists the person plays and the library
+    /// collects, each with the artist's albums the library holds.
+    Gaps {
+        /// The gaps, the person's heaviest artists first.
+        gaps: Vec<Gap>,
+    },
+    /// The person's own albums turned over.
+    OwnShelves {
+        /// Its two lists.
+        own_shelves: OwnShelves,
+    },
+    /// By ear: the sound bench, shown only while sound analysis is on.
+    SoundBench {
+        /// What the bench is first tuned to.
+        sound_bench: SoundBench,
+    },
+    /// The person's Daily Mixes, one for each of their tastes.
+    Mixes {
+        /// The mixes, in page order.
+        mixes: Vec<DailyMix>,
+    },
+}
+
+/// The sound bench's first tuning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SoundBench {
+    /// The person's most played analysed library track of the last 30
+    /// days; none while they have played none, when the bench asks them
+    /// to pick a track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<BenchTrack>,
+    /// The sound model the library's files were read with.
+    pub model: String,
+    /// The analysis version the library's sound was read at.
+    pub analysis_version: i64,
+}
+
+/// A library track on the sound bench.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct BenchTrack {
+    /// The local track id.
+    pub track_id: String,
+    pub title: String,
+    pub artist_name: String,
+    /// The local album id.
+    pub album_id: String,
+    pub album_title: Option<String>,
+    /// Its length in whole seconds, when known.
+    pub duration_seconds: Option<i64>,
+}
+
+/// One release on a person's list of new releases from their artists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NewRelease {
+    /// The release: its date (`release_date`, `YYYY-MM-DD`), its type,
+    /// whether the library holds it and whether a request for it is open.
+    pub album: AlbumRef,
+    /// Why it is listed, for a release by an artist close to theirs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// What kind of release it is besides its type, when it is a live
+    /// set, a demo or a compilation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_kind: Option<SecondaryKind>,
+}
+
+/// A new release's kind besides its type, of those the list names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SecondaryKind {
+    /// A live recording.
+    Live,
+    /// A demo.
+    Demo,
+    /// A compilation.
+    Compilation,
+}
+
+impl SecondaryKind {
+    /// The first of `types` (MusicBrainz secondary types, as spelled there)
+    /// the list names, if any.
+    pub fn of(types: &[String]) -> Option<Self> {
+        types
+            .iter()
+            .find_map(|kind| match kind.trim().to_ascii_lowercase().as_str() {
+                "live" => Some(Self::Live),
+                "demo" => Some(Self::Demo),
+                "compilation" => Some(Self::Compilation),
+                _ => None,
+            })
+    }
+}
+
+/// The newest of a person's new releases, as the page shows them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NewReleaseSheet {
+    /// The newest releases, newest first.
+    pub releases: Vec<NewRelease>,
+    /// How many the whole list holds.
+    pub total: u64,
+    /// When ListenBrainz's list of new releases was read (unix seconds);
+    /// none when none is kept, and the list holds only what the person's
+    /// follows found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<i64>,
+}
+
+/// An album missing from an artist the person plays and the library
+/// collects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Gap {
+    /// The missing album: its type and first release year when known, and
+    /// whether a request for it is open.
+    pub album: AlbumRef,
+    /// The line: "You have 6 of their albums, not this one."
+    pub reason: String,
+    /// The artist's albums the library holds, oldest first, each with its
+    /// library id and its year when tagged. The line counts them.
+    pub held: Vec<AlbumRef>,
+}
+
+/// From your shelves: the person's own albums, in two lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct OwnShelves {
+    /// Played a lot, not lately: most played first.
+    pub played_a_lot: Vec<OwnShelfAlbum>,
+    /// Asked for and never played: the oldest arrival first.
+    pub never_played: Vec<OwnShelfAlbum>,
+    /// The first month of the person's history (`YYYY-MM`, server time);
+    /// none while they have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_from: Option<String>,
+    /// The month the lists were made in (`YYYY-MM`, server time).
+    pub month: String,
+}
+
+/// One of the person's own albums on their shelves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct OwnShelfAlbum {
+    /// The album, with its library id.
+    pub album: AlbumRef,
+    /// The line built from its own numbers: "18 plays in February, none
+    /// since.", "17 plays, last in July." or "Asked for in March, not
+    /// played yet."
+    pub line: String,
+    /// The month of the person's last play of it (`YYYY-MM`, server time);
+    /// none for one never played.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_played: Option<String>,
+}
+
+/// How a track came to be on a Daily Mix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MixTrackKind {
+    /// A library track by one of the taste's own artists.
+    Artist,
+    /// A library track found by how it sounds: close to the taste's
+    /// library tracks. Only library tracks are ever found by sound.
+    Sound,
+    /// A track from an album in the person's pool for this taste, one the
+    /// library does not hold.
+    New,
+}
+
+droppedneedle_kernel::spelled!(MixTrackKind {
+    Artist => "artist",
+    Sound => "sound",
+    New => "new",
+});
+
+/// One track of a Daily Mix, in the mix's order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct MixTrack {
+    /// How it came to be on the mix.
+    pub kind: MixTrackKind,
+    /// Its title.
+    pub title: String,
+    /// Its artist's name.
+    pub artist_name: String,
+    /// Its artist's MusicBrainz id, lowercased, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist_mbid: Option<String>,
+    /// Its recording's MusicBrainz id, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_mbid: Option<String>,
+    /// The library track, for one the library holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_track_id: Option<String>,
+    /// The library file's container, for one the library holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_format: Option<String>,
+    /// Its length in whole seconds, for one the library holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_seconds: Option<u32>,
+    /// Its album: the library's for one it holds, the release group from
+    /// the person's pool for a new one, with whether the library holds it
+    /// or a request for it is open as the page is served.
+    pub album: AlbumRef,
+    /// Why a new track is offered, from the pool's evidence; none for a
+    /// library track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<PickReason>,
+}
+
+/// One Daily Mix: the tracks built for one of the person's tastes on one
+/// day, named by the taste's own artists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DailyMix {
+    /// Its id, the same for its place on the page from day to day.
+    pub id: String,
+    /// Its name: the taste's most played artists, "Circa Survive, La
+    /// Dispute and more".
+    pub name: String,
+    /// The artists its name names, most played first.
+    pub artists: Vec<PickReasonArtist>,
+    /// The UTC day it was built for (`YYYY-MM-DD`).
+    pub day: String,
+    /// How many of its tracks the library holds.
+    pub yours: u32,
+    /// How many of its tracks are new to the library.
+    pub new: u32,
+    /// Its tracks, in the order they play.
+    pub tracks: Vec<MixTrack>,
 }
 
 /// Discover: its sections, in page order, plus the page-level fields. A
-/// section with no rows is left out.
+/// section with no rows is left out, and `section_states` says why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct DiscoverResponse {
     /// The sections, in page order.
     pub sections: Vec<PageSection>,
-    /// Whether the queue deck is enabled for the user.
-    pub discover_queue_enabled: bool,
+    /// In page order, each section switched on that is not plainly built:
+    /// kept from an earlier build, short, empty or missing, and why.
+    #[serde(default)]
+    pub section_states: Vec<SectionState>,
+    /// Whether the weekly set is switched on for the user.
+    pub weekly_set_enabled: bool,
     /// Integration availability behind the shelves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integration_status: Option<IntegrationStatus>,
@@ -619,236 +865,796 @@ pub struct DiscoverActivityResponse {
     pub generation: i64,
 }
 
-/// Acknowledgement of a triggered background refresh.
+/// One user's latest discover page numbers.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct RefreshResponse {
-    /// Always `ok` when the trigger lands.
-    pub status: String,
-    /// Human message.
-    pub message: String,
+pub struct PageHealthRow {
+    /// The user's id.
+    pub user_id: String,
+    /// When the page was built, unix seconds.
+    pub built_at: i64,
+    /// Its numbers.
+    pub health: PageHealth,
 }
 
-// ---------------------------------------------------------------------------
-// Queue
-// ---------------------------------------------------------------------------
+/// Every user's latest discover numbers: counts only, no music named.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DiscoverHealthResponse {
+    /// Discover pages, one per user.
+    pub pages: Vec<PageHealthRow>,
+}
 
-/// One lightweight queue card: the deck renders these before enrichment.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct QueueItemLight {
-    /// MusicBrainz release-group id.
-    pub musicbrainz_id: String,
-    /// Album title.
-    pub title: String,
-    /// Artist name.
-    pub artist_name: String,
-    /// The artist's MusicBrainz id.
-    pub artist_id: String,
-    /// Human reason behind the pick.
-    pub recommendation_reason: String,
-    /// Cover URL, when known.
+/// One thing a person tells Discover: about an album (`no`, `know_it`,
+/// `not_now`, which need `release_group_mbid`) or an artist
+/// (`not_artist`, which needs only `artist_mbid`). Names are kept as given
+/// for the list.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DiscoverFeedbackRequest {
+    /// What the person said.
+    pub kind: FeedbackKind,
+    /// MusicBrainz release-group id of the album.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cover_url: Option<String>,
-    /// True for wildcard (out-of-profile) picks.
-    pub is_wildcard: bool,
-    /// True when already owned.
-    pub in_library: bool,
-}
-
-/// Enrichment behind one queue card.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct QueueEnrichment {
-    /// MusicBrainz artist id, when known.
+    pub release_group_mbid: Option<String>,
+    /// MusicBrainz id of the artist the album is filed under.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artist_mbid: Option<String>,
-    /// Release date, when known.
+    /// Album name, for the list.
+    #[serde(default)]
+    pub release_name: String,
+    /// Artist name, for the list.
+    #[serde(default)]
+    pub artist_name: String,
+    /// Where the answer was given, when the caller says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub release_date: Option<String>,
-    /// Release country, when known.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub country: Option<String>,
-    /// Genre/style tags.
-    pub tags: Vec<String>,
-    /// YouTube URL for the album, when found.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub youtube_url: Option<String>,
-    /// YouTube search URL fallback.
-    pub youtube_search_url: String,
-    /// Whether YouTube search is available at all.
-    pub youtube_search_available: bool,
-    /// Artist biography snippet, when known.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub artist_description: Option<String>,
-    /// Artist listen count, when known.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub listen_count: Option<i64>,
+    pub made_from: Option<MadeFrom>,
 }
 
-/// The queue deck: cards plus the build they came from.
+/// One thing the web UI saw happen to a pick.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DiscoverPickEventRequest {
+    /// MusicBrainz release-group id of the pick.
+    pub release_group_mbid: String,
+    /// What happened.
+    pub event: PickEvent,
+}
+
+/// One thing a person told Discover, in effect.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DiscoverFeedbackEntry {
+    /// Whether it is about an album or an artist.
+    pub target: FeedbackTarget,
+    /// The target's MusicBrainz id, lowercased: the album's release group
+    /// or the artist.
+    pub target_mbid: String,
+    /// What the person said.
+    pub kind: FeedbackKind,
+    /// MusicBrainz release-group id, as given; empty when none was.
+    pub release_group_mbid: String,
+    /// MusicBrainz artist id, as given; empty when none was.
+    pub artist_mbid: String,
+    /// Album name, as given.
+    pub release_name: String,
+    /// Artist name, as given.
+    pub artist_name: String,
+    /// When it was said (unix seconds).
+    pub created_at: i64,
+    /// When it lapses (unix seconds); null while it holds until undone.
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+}
+
+/// Everything a person told Discover that is in effect, newest first.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DiscoverFeedbackResponse {
+    /// The answers, newest first.
+    pub items: Vec<DiscoverFeedbackEntry>,
+}
+
+/// One way a person tuned what Discover offers them, about one of their
+/// artists or every artist of one of their taste groups: exactly one of
+/// `target` and `group_no`, or a source the person turns off.
+/// `less_from_seed`, `more_from_seed`, `phase` and `not_this_source` are
+/// taken today; `less_of_kind` is refused.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DiscoverTuningRequest {
+    /// What the tuning is.
+    pub kind: TuningKind,
+    /// The MusicBrainz id of one of the person's own artists, or for
+    /// `not_this_source` the source: `lastfm` or `listenbrainz`.
+    #[serde(default)]
+    pub target: Option<String>,
+    /// One of the person's taste groups, by its number: the tuning is kept
+    /// for each artist the group holds now.
+    #[serde(default)]
+    pub group_no: Option<i64>,
+}
+
+/// One way a person tuned what Discover offers them.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DiscoverTuningEntry {
+    /// What the tuning is.
+    pub kind: TuningKind,
+    /// What it is about, lowercased.
+    pub target: String,
+    /// The target's name, as the person's taste rows give it, or the
+    /// source's.
+    pub name: String,
+    /// The taste group it was said for, by its anchor artist's MusicBrainz
+    /// id (lowercased); null for a tuning about one artist.
+    pub group_anchor_mbid: Option<String>,
+    /// That group's name when it was said; null for one artist.
+    pub group_label: Option<String>,
+    /// When it was said (unix seconds).
+    pub created_at: i64,
+}
+
+/// A person's taste as Discover reads it: the groups their picks are
+/// shared out by, each with its artists, what it was worked out from, and
+/// whether a tuning they made is still being followed.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DiscoverTasteResponse {
+    /// What the taste was worked out from; null before their first taste
+    /// build.
+    pub made_from: Option<TasteMadeFrom>,
+    /// Their groups, largest share first; empty without any.
+    pub groups: Vec<TasteGroup>,
+    /// Their picks are still catching up: a tuning they made is newer than
+    /// the picks built from it, or a taste or pool build is queued or
+    /// running.
+    pub updating: bool,
+}
+
+/// What a person's taste was worked out from.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TasteMadeFrom {
+    /// Their plays in the app.
+    pub plays_counted: i64,
+    /// Their listens imported from ListenBrainz.
+    pub imported_listens_counted: i64,
+    /// The earliest of them (unix seconds); null with none.
+    pub history_from_at: Option<i64>,
+}
+
+/// One of a person's taste groups.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TasteGroup {
+    /// Its number, by share: 0 is the largest.
+    pub group_no: i64,
+    /// Its heaviest artist's MusicBrainz id, lowercased: the key of a
+    /// statement about the whole group.
+    pub anchor_artist_mbid: String,
+    /// The name of its heaviest artist, which it is named after.
+    pub anchor_name: String,
+    /// Its share of each set, 0 to 1.
+    pub share: f64,
+    /// Whether it is played more or less of late than all told.
+    pub trend: super::engine::taste::Trend,
+    /// The latest play of any artist in it (unix seconds); null with none.
+    pub last_played_at: Option<i64>,
+    /// Its artists, most played first.
+    pub artists: Vec<TasteArtist>,
+}
+
+/// One artist in a person's taste group.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TasteArtist {
+    /// MusicBrainz id, lowercased.
+    pub artist_mbid: String,
+    /// Name, as the person's rows give it.
+    pub name: String,
+    /// Their plays of it in the app.
+    pub plays: i64,
+    /// Their imported listens of it.
+    pub imported_listens: i64,
+    /// Whether their picks start from it.
+    pub is_seed: bool,
+    /// What they said about it, when they did.
+    pub tuning: Option<TasteArtistTuning>,
+}
+
+/// A statement a person made about one artist.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TasteArtistTuning {
+    /// What it is.
+    pub kind: TuningKind,
+    /// The group it was said for, by its anchor's MusicBrainz id; null
+    /// when said for the artist.
+    pub group_anchor_mbid: Option<String>,
+    /// That group's name; null when said for the artist.
+    pub group_label: Option<String>,
+}
+
+/// Every way a person tuned what Discover offers them, newest first.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DiscoverTuningsResponse {
+    /// The tunings, newest first.
+    pub items: Vec<DiscoverTuningEntry>,
+}
+
+/// An album to put on the caller's Later pile, named for the list.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct LaterRequest {
+    /// The album's title.
+    pub title: String,
+    /// The album's artist.
+    pub artist_name: String,
+    /// The artist's MusicBrainz id, when known. One that is not an id is
+    /// left out.
+    #[serde(default)]
+    pub artist_mbid: Option<String>,
+}
+
+/// One album on the caller's Later pile.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct LaterAlbum {
+    /// The album, with whether an album request for it is open. The library
+    /// owns none of the pile's albums: one it comes to own leaves the list.
+    pub album: AlbumRef,
+    /// When it went on the pile (unix seconds).
+    pub added_at: i64,
+}
+
+/// An artist the caller names as one they love, named as it was shown.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StatedArtistRequest {
+    /// The artist's name.
+    pub artist_name: String,
+}
+
+/// One artist the caller named as one they love.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct DiscoverQueueResponse {
-    /// Deck cards in order.
-    #[serde(default)]
-    pub items: Vec<QueueItemLight>,
-    /// Build id behind the deck.
-    pub queue_id: String,
+pub struct StatedArtist {
+    /// The artist's MusicBrainz id, lowercased.
+    pub artist_mbid: String,
+    /// The artist's name, as it was shown.
+    pub artist_name: String,
+    /// When it was named (unix seconds).
+    pub stated_at: i64,
 }
 
-/// Where one user's queue build stands.
+/// The artists the caller named as ones they love.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StatedArtistsResponse {
+    /// The artists, in the order they were named.
+    pub items: Vec<StatedArtist>,
+    /// The most one person may name.
+    pub limit: u32,
+}
+
+/// What a pick's reason rests on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum QueueBuildStatus {
-    /// No build has run since the server started.
-    Idle,
-    /// A build is running.
-    Building,
-    /// A built queue is saved.
+pub enum PickReasonKind {
+    /// The person's own artists lead to it.
+    YourArtists,
+    /// A service picked it for the person.
+    Source,
+    /// A fact about one of the person's artists leads to it: its band.
+    Fact,
+    /// One of the person's own tracks sounds like it. Not written: sound
+    /// finds only what the library holds, and a library track is no pick,
+    /// so no weekly set pick ever has it.
+    Sound,
+}
+
+/// One of the person's own artists a reason names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PickReasonArtist {
+    /// Its MusicBrainz id, lowercased.
+    pub artist_mbid: String,
+    /// Its name.
+    pub name: String,
+}
+
+/// Why a pick is offered: one line built from the path that found it, and
+/// the person's own artists it names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PickReason {
+    /// What it rests on.
+    pub kind: PickReasonKind,
+    /// The line, a sentence or two.
+    pub line: String,
+    /// Up to three of the person's artists the line names, strongest
+    /// first; none for a service's pick.
+    pub artists: Vec<PickReasonArtist>,
+}
+
+/// How a pick was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FoundBy {
+    /// People who play the person's artists also play its artist.
+    CoListening,
+    /// A service named it for the person.
+    SourcePick,
+    /// One of the person's artists' bands, members or other names, as
+    /// MusicBrainz links them.
+    BandLink,
+    /// By how the person's own files sound. Nothing left this server. Not
+    /// written: sound finds only what the library holds, never a pick.
+    Sound,
+}
+
+/// A service a pick's facts came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceSource {
+    /// ListenBrainz.
+    Listenbrainz,
+    /// Last.fm.
+    Lastfm,
+    /// MusicBrainz.
+    Musicbrainz,
+}
+
+/// One of the person's artists that led to a pick.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct EvidenceSeed {
+    /// Its MusicBrainz id, lowercased.
+    pub artist_mbid: String,
+    /// Its name.
+    pub name: String,
+    /// The person's plays and imported listens of it.
+    pub your_plays: i64,
+    /// How many of its albums the library holds.
+    pub albums_owned: i64,
+    /// The pick's artist's place in its list of similar artists, from 1.
+    pub rank: i64,
+    /// How long that list is.
+    pub of: i64,
+    /// Whether the person already asked for less from it.
+    pub turned_down: bool,
+}
+
+/// Whether a pick's artist is new to the person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NewToYou {
+    /// No plays or listens of the artist, or of the album, in their
+    /// history.
+    pub no_plays: bool,
+    /// The library holds no album of the artist.
+    pub not_in_library: bool,
+}
+
+/// Everything behind one pick: what "Why this?" opens.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct PickEvidence {
+    /// MusicBrainz release-group id, lowercased.
+    pub release_group_mbid: String,
+    /// Album title.
+    pub title: String,
+    /// The artist it is filed under.
+    pub artist_name: String,
+    /// The line shown on the pick.
+    pub reason: PickReason,
+    /// The person's artists that led to it through co-listening, strongest
+    /// first; none for a pick found otherwise.
+    pub seeds: Vec<EvidenceSeed>,
+    /// Whether its artist is new to the person.
+    pub new_to_you: NewToYou,
+    /// The album's listeners, as last counted; null when not counted.
+    #[serde(default)]
+    pub listeners: Option<i64>,
+    /// Where that count came from; null when there is none.
+    #[serde(default)]
+    pub listeners_source: Option<EvidenceSource>,
+    /// How it was found.
+    pub found_by: FoundBy,
+    /// The service the finding fact came from.
+    pub source: EvidenceSource,
+    /// When that fact was read (unix ms); null when not known.
+    #[serde(default)]
+    pub source_read_at: Option<i64>,
+    /// For a pick found by sound: the person's own track that led here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_seed: Option<SoundSeed>,
+}
+
+/// The person's own library track a pick found by sound sounds like.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SoundSeed {
+    /// The local track id.
+    pub track_id: String,
+    /// Its title.
+    pub title: String,
+    /// Its artist's name.
+    pub artist_name: String,
+}
+
+// ---------------------------------------------------------------------------
+// The weekly set
+// ---------------------------------------------------------------------------
+
+pub use super::engine::weekly::{Depth, SetDay, ShortReason};
+
+/// Where the person's week stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WeekStatus {
+    /// This week's set is out: `set` is it.
     Ready,
-    /// The last build failed.
-    Error,
+    /// This week's set is being chosen while facts it needs come in;
+    /// `found_so_far` says how many picks are found. `set` is the last
+    /// one, when there is one.
+    BeingSetOut,
+    /// The person's first set waits for their ListenBrainz history to be
+    /// read, six hours at most.
+    ReadingHistory,
+    /// This week's set is not built yet and the last one stays, as `set`:
+    /// while a service it waits on is not answering (`failing` says which
+    /// and since when), or, for someone away a while, until their next
+    /// visit (`failing` is null).
+    KeptLastWeek,
+    /// Nothing to make a set from yet.
+    NothingYet,
 }
 
-/// Queue build state for polling.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct DiscoverQueueStatusResponse {
-    /// Build state. A saved queue past its age is `ready` with `stale` set.
-    pub status: QueueBuildStatus,
-    /// Build id, when there is one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub queue_id: Option<String>,
-    /// Card count, when there is one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub item_count: Option<i64>,
-    /// Build timestamp (unix seconds), when built.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub built_at: Option<i64>,
-    /// True when the deck is older than its TTL.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stale: Option<bool>,
-    /// Build failure, when failed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-/// Body triggering a queue build.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct QueueGenerateRequest {
-    /// Rebuild even when a fresh deck exists.
-    #[serde(default)]
-    pub force: bool,
-}
-
-/// What a generate trigger did.
+/// A service a set waits on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum QueueAction {
-    /// A build started.
-    Started,
-    /// A build was already running.
-    AlreadyBuilding,
-    /// A fresh deck is saved; nothing started.
-    AlreadyReady,
-    /// Scheduled builds are switched off; nothing started.
-    Disabled,
+pub enum SetSource {
+    /// ListenBrainz.
+    Listenbrainz,
+    /// MusicBrainz.
+    Musicbrainz,
+    /// Last.fm.
+    Lastfm,
 }
 
-/// What the generate trigger did, plus current build state.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct QueueGenerateResponse {
-    /// What the trigger did.
-    pub action: QueueAction,
-    /// Build state after the trigger.
-    pub status: QueueBuildStatus,
-    /// Build id, when there is one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub queue_id: Option<String>,
-    /// Card count, when there is one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub item_count: Option<i64>,
-    /// Build timestamp (unix seconds), when built.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub built_at: Option<i64>,
-    /// True when the deck is older than its TTL.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stale: Option<bool>,
-    /// Build failure, when failed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-/// Whether a queue card's YouTube preview was found.
+/// A service that stopped answering, and since when.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SourceFailing {
+    /// The service.
+    pub source: SetSource,
+    /// When it first failed (unix ms).
+    pub since: i64,
+}
+
+/// What became of one pick, read from the person's request for it, the
+/// library, their Later pile and what they told Discover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum PreviewStatus {
-    /// A video was found.
-    Available,
-    /// The search ran and found nothing.
-    NotFound,
-    /// No search could run (no key, no quota left, or no names); the
-    /// search link still works.
-    Unavailable,
+pub enum PickState {
+    /// They asked for it, and it is on its way.
+    Asked,
+    /// They asked for it, and the request waits for an admin.
+    AwaitingApproval,
+    /// They asked for it, and the request was turned down.
+    Refused,
+    /// They asked for it, and the download failed or was stopped.
+    Failed,
+    /// The library holds it.
+    Arrived,
+    /// It is on their Later pile.
+    Later,
+    /// They said no.
+    No,
+    /// They said they know it already.
+    Known,
+    /// They said not now.
+    NotNow,
+    /// They turned its artist down.
+    NotArtist,
+    /// Nothing yet.
+    Open,
 }
 
-/// On-demand YouTube preview behind one queue card.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct DiscoverQueuePreview {
-    /// Whether a preview was found.
-    pub status: PreviewStatus,
-    /// Watch URL, when available.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub youtube_url: Option<String>,
-    /// Search URL fallback, when there is one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub youtube_search_url: Option<String>,
-}
+droppedneedle_kernel::spelled!(PickState {
+    Asked => "asked",
+    AwaitingApproval => "awaiting_approval",
+    Refused => "refused",
+    Failed => "failed",
+    Arrived => "arrived",
+    Later => "later",
+    No => "no",
+    Known => "known",
+    NotNow => "not_now",
+    NotArtist => "not_artist",
+    Open => "open",
+});
 
-/// Body ignoring one queue card.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct QueueIgnoreRequest {
-    /// MusicBrainz release-group id to ignore.
-    pub release_group_mbid: String,
-    /// MusicBrainz artist id behind the card.
-    pub artist_mbid: String,
-    /// Release name for the ignore ledger.
-    pub release_name: String,
-    /// Artist name for the ignore ledger.
-    pub artist_name: String,
-}
-
-/// One ignored release.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct IgnoredRelease {
-    /// MusicBrainz release-group id.
-    pub release_group_mbid: String,
-    /// MusicBrainz artist id.
-    pub artist_mbid: String,
-    /// Release name.
-    pub release_name: String,
-    /// Artist name.
-    pub artist_name: String,
-    /// Ignore timestamp (unix seconds).
-    pub ignored_at: i64,
-}
-
-/// The user's ignore ledger.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct IgnoredReleasesResponse {
-    /// Ignored releases, newest first.
-    pub items: Vec<IgnoredRelease>,
-}
-
-/// Body checking which cards already landed in the library.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct QueueValidateRequest {
-    /// Release-group ids to check.
-    pub release_group_mbids: Vec<String>,
-}
-
-/// Library membership behind the checked cards.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct QueueValidateResponse {
-    /// The checked ids that are already owned.
+/// One taste a set's picks are filed under.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct SetTaste {
+    /// "Around" its heaviest artist.
+    pub name: String,
+    /// That artist's MusicBrainz id.
+    pub anchor_artist_mbid: String,
+    /// Its share of the person's taste; null for a person with no plays.
     #[serde(default)]
-    pub in_library: Vec<String>,
+    pub share: Option<f64>,
+    /// How many of the set's picks are filed under it.
+    pub picks: i64,
+}
+
+/// What a set was made from, as counted when it was built.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SetCounts {
+    /// Plays in the app and imported listens counted.
+    pub plays_counted: i64,
+    /// The first of them (unix ms); null with none.
+    #[serde(default)]
+    pub history_from_at: Option<i64>,
+    /// The latest of them (unix ms); null with none.
+    #[serde(default)]
+    pub history_to_at: Option<i64>,
+    /// The person's artists the set started from.
+    pub seeds: i64,
+    /// Artists those point at; null when no pool was built.
+    #[serde(default)]
+    pub neighbours_found: Option<i64>,
+    /// Of those, the ones the person knows or the library holds.
+    #[serde(default)]
+    pub known_left_out: Option<i64>,
+    /// Artists everybody likes, left out; null when that rule did not run.
+    #[serde(default)]
+    pub hubs_left_out: Option<i64>,
+    /// Artists on the library's shelves.
+    pub shelf_artists: i64,
+    /// Albums on the library's shelves.
+    pub shelf_albums: i64,
+    /// Whether the person's ListenBrainz history had been read in full.
+    pub linked: bool,
+}
+
+/// One pick of a set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct SetPick {
+    /// Its place in the set, from 1.
+    pub pick_no: i64,
+    /// The album, with its year and type.
+    pub album: AlbumRef,
+    /// Why it is in the set, as shown when the set was built.
+    pub reason: PickReason,
+    /// The entry of the set's `tastes` it is filed under; null is "further
+    /// out".
+    #[serde(default)]
+    pub taste_no: Option<i64>,
+    /// What became of it.
+    pub state: PickState,
+    /// Whether the person has heard its sample.
+    pub heard: bool,
+}
+
+/// One week's set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct WeeklySet {
+    /// When its week starts (unix ms): 00:00 server time on the set day.
+    pub week_start_at: i64,
+    /// The ISO week number of that day.
+    pub week_number: i64,
+    /// When it was built (unix ms).
+    pub built_at: i64,
+    /// When the next set comes out (unix ms).
+    pub next_set_at: i64,
+    /// Why it holds fewer than eight; null for a full set.
+    #[serde(default)]
+    pub short_reason: Option<ShortReason>,
+    /// The line shown after "Only {n} this week."; null for a full set.
+    #[serde(default)]
+    pub short_line: Option<String>,
+    /// What it was made from.
+    pub counts: SetCounts,
+    /// The tastes its picks are filed under, largest share first.
+    pub tastes: Vec<SetTaste>,
+    /// Its picks, in order.
+    pub picks: Vec<SetPick>,
+}
+
+/// The person's week: where it stands, and the set to show.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct WeekResponse {
+    /// Where it stands.
+    pub status: WeekStatus,
+    /// While `being_set_out`: how many picks are found so far.
+    #[serde(default)]
+    pub found_so_far: Option<i64>,
+    /// While `kept_last_week` because a service is not answering: which,
+    /// and since when. Null otherwise, `kept_last_week` for someone away a
+    /// while included.
+    #[serde(default)]
+    pub failing: Option<SourceFailing>,
+    /// This week's set when `ready`, else the newest one kept; null when
+    /// there is none.
+    #[serde(default)]
+    pub set: Option<WeeklySet>,
+}
+
+/// One album past the week's set, from the person's pool.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct DigFurtherPick {
+    /// The album, with its year and type.
+    pub album: AlbumRef,
+    /// Why it is offered.
+    pub reason: PickReason,
+}
+
+/// How the person's weekly set is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DiscoverPrefs {
+    /// The day their set comes out, from 00:00 server time. Friday unless
+    /// they chose another; a new day counts from the next week.
+    pub set_day: SetDay,
+    /// How far from what they know their picks go. Next door unless they
+    /// chose another; a new depth rebuilds their pool, and this week's set
+    /// stays as it is.
+    pub depth: Depth,
+    /// Whether Discover keeps their playlists for their apps ("This week's
+    /// set", "From your shelves", their Daily Mixes). On unless they turned
+    /// it off; off removes them.
+    pub app_playlists: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Past weeks
+// ---------------------------------------------------------------------------
+
+/// What the person did with a pick, as past weeks count and filter it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PickAnswer {
+    /// They asked for it, whatever became of the request.
+    Kept,
+    /// It is on their Later pile.
+    Later,
+    /// They said they know it already.
+    Known,
+    /// They said no or not now, or turned its artist down.
+    Passed,
+    /// Nothing yet.
+    Open,
+}
+
+impl PickAnswer {
+    /// Every pick state, for [`Self::states`].
+    const STATES: [PickState; 11] = [
+        PickState::Asked,
+        PickState::AwaitingApproval,
+        PickState::Refused,
+        PickState::Failed,
+        PickState::Arrived,
+        PickState::Later,
+        PickState::No,
+        PickState::Known,
+        PickState::NotNow,
+        PickState::NotArtist,
+        PickState::Open,
+    ];
+
+    /// The answer a pick in `state` counts as.
+    pub fn of(state: PickState) -> Self {
+        match state {
+            PickState::Asked
+            | PickState::AwaitingApproval
+            | PickState::Refused
+            | PickState::Failed
+            | PickState::Arrived => Self::Kept,
+            PickState::Later => Self::Later,
+            PickState::Known => Self::Known,
+            PickState::No | PickState::NotNow | PickState::NotArtist => Self::Passed,
+            PickState::Open => Self::Open,
+        }
+    }
+
+    /// The pick states that count as this answer.
+    pub fn states(self) -> Vec<PickState> {
+        Self::STATES
+            .into_iter()
+            .filter(|state| Self::of(*state) == self)
+            .collect()
+    }
+}
+
+/// How many of some picks got each answer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AnswerCounts {
+    /// Asked for.
+    pub kept: i64,
+    /// On the Later pile.
+    pub later: i64,
+    /// Known already.
+    pub known: i64,
+    /// Passed on.
+    pub passed: i64,
+    /// Not answered.
+    pub open: i64,
+}
+
+impl AnswerCounts {
+    /// Counts `picks` more as `answer`.
+    pub fn add(&mut self, answer: PickAnswer, picks: i64) {
+        let count = match answer {
+            PickAnswer::Kept => &mut self.kept,
+            PickAnswer::Later => &mut self.later,
+            PickAnswer::Known => &mut self.known,
+            PickAnswer::Passed => &mut self.passed,
+            PickAnswer::Open => &mut self.open,
+        };
+        *count += picks;
+    }
+}
+
+/// One pick of a past week, as it was shown, with what became of it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct PastPick {
+    /// Its place in the set, from 1.
+    pub pick_no: i64,
+    /// The album, with its year and type.
+    pub album: AlbumRef,
+    /// Why it was in the set, as shown that week.
+    pub reason: PickReason,
+    /// What became of it.
+    pub state: PickState,
+    /// For a kept pick, when it arrived in the library (unix ms); null
+    /// before it has.
+    #[serde(default)]
+    pub arrived_at: Option<i64>,
+    /// For a kept pick, how often the person has played the album the
+    /// library holds for it; null while they have not.
+    #[serde(default)]
+    pub plays: Option<i64>,
+}
+
+/// One past week: the picks of its set that match the filter, in order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct PastWeek {
+    /// When its week started (unix ms).
+    pub week_start_at: i64,
+    /// The ISO week number of that day.
+    pub week_number: i64,
+    /// What the person did with every pick of the set, filter or not.
+    pub tally: AnswerCounts,
+    /// The picks that match the filter; every pick without one.
+    pub picks: Vec<PastPick>,
+}
+
+/// What every set of the person's came to, counts only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WeeksRecord {
+    /// Picks in every set.
+    pub picked: i64,
+    /// Of them, the ones the person sampled.
+    pub sampled: i64,
+    /// What the person did with them.
+    pub answers: AnswerCounts,
+    /// From when "still played a month on" can be counted: the first kept
+    /// pick's arrival plus 30 days (unix ms); null while none has arrived.
+    #[serde(default)]
+    pub counted_from_at: Option<i64>,
+    /// Kept picks that arrived 30 days ago or more; null while none has.
+    #[serde(default)]
+    pub month_on: Option<i64>,
+    /// Of those, the ones played after their first 30 days (within the
+    /// first 90); null while `month_on` is.
+    #[serde(default)]
+    pub still_played: Option<i64>,
+}
+
+/// One page of past weeks, newest first; the first page also carries the
+/// record of every set.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PastWeeksPage {
+    #[serde(flatten)]
+    pub page: Page<PastWeek>,
+    /// On the first page only.
+    #[schema(required = true)]
+    pub record: Option<WeeksRecord>,
+}
+
+/// An album the person kept from a set, and the week it was first picked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct FoundPick {
+    /// The album's release-group id, lowercased.
+    pub release_group_mbid: String,
+    /// When that week started (unix ms).
+    pub week_start_at: i64,
+    /// Its ISO week number.
+    pub week_number: i64,
+}
+
+/// The albums the person kept from their sets, newest week first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct FoundOnDiscover {
+    pub items: Vec<FoundPick>,
 }
 
 // ---------------------------------------------------------------------------
@@ -889,7 +1695,8 @@ pub enum RadioMode {
 pub struct RadioPlanRequest {
     /// What the plan starts from.
     pub seed_type: RadioSeedKind,
-    /// Seed id (mbid or genre name); empty for item seeds.
+    /// Seed id: an artist or release-group mbid, a genre name, a library
+    /// track id or a playlist id; empty for item seeds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_id: Option<String>,
     /// Seed rows for `items` plans.
@@ -901,9 +1708,42 @@ pub struct RadioPlanRequest {
     /// Wanted track count.
     #[serde(default = "default_radio_count")]
     pub count: i64,
-    /// Recording mbids to leave out.
+    /// The station's tracks so far, in the order they play: those played,
+    /// then those still to play. None of them, nor another copy of one,
+    /// comes again; the next tracks follow on from the last library one,
+    /// and no thirty in a row hold more than four by one artist.
     #[serde(default)]
-    pub exclude_recording_mbids: Vec<String>,
+    pub station_tracks: Vec<StationTrack>,
+    /// Library tracks the person asked for more like on this station:
+    /// each seeds the station with double weight.
+    #[serde(default)]
+    pub more_like: Vec<String>,
+    /// Library tracks the person said "Not this" to on this station: they
+    /// never come again and tracks that sound like them come later.
+    #[serde(default)]
+    pub not_this: Vec<String>,
+    /// Order by sound alone, without pushing down tracks from outside the
+    /// seed's genre.
+    #[serde(default)]
+    pub sound_only: bool,
+}
+
+/// One of a station's tracks so far.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StationTrack {
+    /// The library track, for one the library holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_track_id: Option<String>,
+    /// Its recording's MusicBrainz id, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_mbid: Option<String>,
+    /// Its artist's MusicBrainz id; empty when not known.
+    #[serde(default)]
+    pub artist_mbid: String,
+    /// Its artist's name.
+    pub artist_name: String,
+    /// Its title.
+    pub track_name: String,
 }
 
 fn default_radio_count() -> i64 {
@@ -922,7 +1762,7 @@ pub struct RadioPlanTrack {
     /// MusicBrainz recording id, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording_mbid: Option<String>,
-    /// MusicBrainz release id, when known.
+    /// MusicBrainz release group id of its album, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album_mbid: Option<String>,
     /// Album title, when known.
@@ -939,15 +1779,59 @@ pub struct RadioPlanTrack {
     /// Duration in seconds, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_s: Option<f64>,
+    /// Why it is on the station, built from the path that put it there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<RadioReason>,
 }
 
-/// A complete radio plan.
+/// What put a track on a station.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RadioReasonKind {
+    /// It sounds like one of the station's seed tracks.
+    SoundsLike,
+    /// It sounds like a track the person asked for more like.
+    MoreLike,
+    /// It is by an artist similar to the station's artist.
+    CloseToArtist,
+    /// It is by the station's own artist, or by an artist on its playlist.
+    Seed,
+    /// It is by an artist tagged with the station's genre.
+    Genre,
+    /// It is from the shelf the station plays.
+    Shelf,
+}
+
+/// Why a track is on a station: one line and the names it is built from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct RadioReason {
+    /// What put it there.
+    pub kind: RadioReasonKind,
+    /// The line, a short sentence.
+    pub line: String,
+    /// The seed the line names: a track's title, an artist, an album, a
+    /// playlist or a genre.
+    pub seed_name: String,
+    /// The seed track, for a track found by sound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_track_id: Option<String>,
+    /// How close it sounds to that seed track, for a track found by
+    /// sound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closeness: Option<droppedneedle_library::sound::Closeness>,
+}
+
+/// A radio plan, or the next chunk of an endless station.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct RadioPlanResponse {
     /// Plan title.
     pub title: String,
     /// Planned tracks in order.
     pub tracks: Vec<RadioPlanTrack>,
+    /// The station holds only library tracks although tracks the library
+    /// lacks were asked for: no admin set up a source that plays them.
+    #[serde(default)]
+    pub library_only: bool,
 }
 
 /// Body generating one radio shelf.
@@ -1011,6 +1895,41 @@ pub struct PlaylistSuggestionsResponse {
 // Previews (30-second, keyless)
 // ---------------------------------------------------------------------------
 
+/// Which of an album's tracks an album preview answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AlbumPreviewMode {
+    /// The first tracks with a preview, in album order.
+    #[default]
+    First,
+    /// Up to three clips that show the album: its opener, its best-known
+    /// track and a deep cut, in that order.
+    Audition,
+}
+
+/// What an audition clip is to its album.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewRole {
+    /// The first track that has a preview.
+    Opener,
+    /// The track Deezer ranks highest, past the opener; the second track
+    /// with a preview where the source has no ranking.
+    BestKnown,
+    /// The track nearest two thirds of the way through the album.
+    DeepCut,
+}
+
+/// The service a preview clip comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewSource {
+    /// Deezer.
+    Deezer,
+    /// iTunes.
+    Itunes,
+}
+
 /// One previewed track.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct PreviewTrackItem {
@@ -1026,6 +1945,11 @@ pub struct PreviewTrackItem {
     /// Album position, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<i64>,
+    /// The service the clip comes from.
+    pub source: PreviewSource,
+    /// What the clip is to its album, in the audition mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<PreviewRole>,
 }
 
 /// A 30-second track preview. Empty (no URL) means no provider had one.
@@ -1045,19 +1969,19 @@ pub struct TrackPreviewResponse {
     pub provider: Option<String>,
 }
 
-/// Ordered 30-second samples of an album's first tracks.
+/// Ordered 30-second samples of an album.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AlbumPreviewResponse {
-    /// Sampled tracks in album order.
+    /// Sampled tracks: in album order, or in the audition's play order.
     #[serde(default)]
     pub tracks: Vec<PreviewTrackItem>,
     /// Provider that served the previews, when found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
+    pub provider: Option<PreviewSource>,
 }
 
 // ---------------------------------------------------------------------------
-// YouTube helpers behind the queue deck
+// YouTube video lookups
 // ---------------------------------------------------------------------------
 
 /// A resolved YouTube video. `error: "not_found"` means the search ran and

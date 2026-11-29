@@ -504,9 +504,11 @@ fn admin_app(rig: &Rig, deps: PluginsDeps) -> axum::Router {
     use axum::response::IntoResponse as _;
     use droppedneedle::middleware::{Boundary, request_scope};
 
-    let boundary = Boundary::new(rig.platform.ids.clone(), |_, _, _, status, _| {
-        status.into_response()
-    });
+    let boundary = Boundary::new(
+        rig.platform.ids.clone(),
+        Arc::new(|| None),
+        |_, _, _, status, _| status.into_response(),
+    );
     with_test_principal(
         plugin_routes().with_state(deps).into_router(),
         session("admin-1"),
@@ -1833,10 +1835,10 @@ async fn a_plugin_that_runs_late_is_asked_again_and_a_whole_answer_is_kept() {
         LocalCatalog::new(rig.platform.db.clone()),
         droppedneedle_catalog::metadata::PageSources {
             details: Arc::new(PluginDetailsSource(Arc::clone(&rig.host))),
-            ..crate::common::bundles::quiet_page_sources(crate::common::bundles::cover_warm_at(
+            ..crate::common::bundles::quiet_page_sources(
                 &rig.platform.db,
                 rig.platform.clock.clone(),
-            ))
+            )
         },
     );
 

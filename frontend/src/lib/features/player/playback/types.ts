@@ -10,6 +10,8 @@ export type LocalTrackInfo = {
 	size_bytes: number;
 	format: string;
 	bitrate?: number | null;
+	sample_rate?: number | null;
+	channels?: number | null;
 	date_added?: string | null;
 };
 
@@ -34,6 +36,19 @@ export type PlaybackState =
 export type SourceType = 'youtube' | 'local' | 'jellyfin' | 'navidrome' | 'plex';
 
 export type QueueOrigin = 'context' | 'manual';
+
+/** What a playback was started from, as its event names it. */
+export type PlayOrigin = components['schemas']['PlayOrigin'];
+
+/** How a playback ended, as its event names it. */
+export type PlayEnd = components['schemas']['PlayEnd'];
+
+/** What a queue was started from: an album, a playlist, a station. */
+export interface PlayedFrom {
+	kind: PlayOrigin;
+	/** The album, playlist or station it names, when it names one. */
+	id?: string;
+}
 
 export interface PlaybackSource {
 	readonly type: SourceType;
@@ -74,11 +89,19 @@ export interface NowPlaying {
 	trackName?: string;
 	artistId?: string;
 	format?: string;
+	/** The playing file's bitrate in kbps, when the source reports one. */
+	bitRate?: number | null;
+	/** The playing file's sample rate in Hz, when the source reports one. */
+	sampleRate?: number | null;
+	/** The playing file's channel count, when the source reports one. */
+	audioChannels?: number | null;
 	playlistTrackId?: string;
 	/** 30s preview stream (radio preview tier): never scrobbled/reported, fades out. */
 	isPreview?: boolean;
 	/** MusicBrainz recording the playing source gave for this file. */
 	recordingMbid?: string;
+	/** What the playing queue was started from; unset reads `unknown`. */
+	playedFrom?: PlayedFrom;
 }
 
 export type PlaybackMeta = {
@@ -88,6 +111,12 @@ export type PlaybackMeta = {
 	coverUrl: string | null;
 	artistId?: string;
 };
+
+export interface AudioQuality {
+	bitRate?: number | null;
+	sampleRate?: number | null;
+	audioChannels?: number | null;
+}
 
 export interface QueueItem {
 	/** Source-specific item identifier (Jellyfin item ID, local file ID, or YouTube video ID). */
@@ -104,10 +133,18 @@ export interface QueueItem {
 	sourceType: SourceType;
 	artistId?: string;
 	format?: string;
+	/** This source's bitrate in kbps, when it reports one. */
+	bitRate?: number | null;
+	/** This source's sample rate in Hz, when it reports one. */
+	sampleRate?: number | null;
+	/** This source's channel count, when it reports one. */
+	audioChannels?: number | null;
 	availableSources?: SourceType[];
 	sourceIds?: Partial<Record<SourceType, string>>;
 	/** Each source's format for its file, when known, so a switch to another source carries its own. */
 	sourceFormats?: Partial<Record<SourceType, string>>;
+	/** Each source's audio quality metadata, kept per source so a source switch never leaks stale values. */
+	sourceQuality?: Partial<Record<SourceType, AudioQuality>>;
 	/** MusicBrainz recording each source gave for its file, kept per source. */
 	recordingIds?: Partial<Record<SourceType, string>>;
 	duration?: number;
@@ -118,4 +155,11 @@ export interface QueueItem {
 	playlistTrackId?: string;
 	/** 30s preview stream (radio preview tier): never scrobbled/reported, fades out. */
 	isPreview?: boolean;
+	/** What the queue this item joined was started from; unset reads `unknown`. */
+	playedFrom?: PlayedFrom;
+	/** Why a station put it there. */
+	reason?: RadioReason | null;
 }
+
+/** Why a station put a track on: its line, and the seed track for one found by sound. */
+export type RadioReason = components['schemas']['RadioReason'];

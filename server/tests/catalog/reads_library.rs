@@ -6,10 +6,14 @@
 use crate::common::auth::{AuthRig, test_principal, with_test_principal};
 use crate::common::{ScratchDir, TestApp};
 use droppedneedle_catalog::local;
-use droppedneedle_catalog::lyrics::LyricsService;
+use droppedneedle_catalog::lyrics::{
+    APP_LOOKUPS_PER_HOUR, LyricsError, LyricsQuery, LyricsService, OnlineLyricsSource,
+};
+use droppedneedle_providers::lrclib::LyricsCandidate;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use axum::Router;
 use axum::body::Body;
@@ -17,21 +21,22 @@ use axum::http::{Request, StatusCode};
 use droppedneedle_auth::users::roles::{Role, SessionKind};
 use droppedneedle_kernel::db::Db;
 use droppedneedle_library::scan::coordinator::SharedResolver;
+use droppedneedle_library::tags::lyrics::{LineInput, Lyrics, Piece};
 use droppedneedle_media::stream::local_files::LibraryFiles;
 use local::LibraryDeps;
 use local::store::LocalCatalog;
 use local::stores::{
-    After, AlbumFilter, AlbumSort, ArtistScope, ArtistSort, BoxFuture, LyricDoc, LyricsPort,
-    StoreError, TrackFilter, TrackSort,
+    After, AlbumFilter, AlbumSort, ArtistScope, ArtistSort, BoxFuture, LyricsPort, StoreError,
+    TrackFilter, TrackSort,
 };
 use serde_json::Value;
 use tower::ServiceExt as _;
 
-/// Lyrics answered from a fixed set of docs.
-struct ScriptedLyrics(HashMap<String, LyricDoc>);
+/// Lyrics answered from a fixed set.
+struct ScriptedLyrics(HashMap<String, Lyrics>);
 
 impl LyricsPort for ScriptedLyrics {
-    fn get<'a>(&'a self, track_id: &'a str) -> BoxFuture<'a, Result<Option<LyricDoc>, StoreError>> {
+    fn get<'a>(&'a self, track_id: &'a str) -> BoxFuture<'a, Result<Option<Lyrics>, StoreError>> {
         Box::pin(async move { Ok(self.0.get(track_id).cloned()) })
     }
 }
@@ -39,13 +44,19 @@ impl LyricsPort for ScriptedLyrics {
 fn scripted_lyrics() -> ScriptedLyrics {
     ScriptedLyrics(HashMap::from([(
         "t1".to_owned(),
-        LyricDoc {
-            lines: vec![
-                ("line one".to_owned(), Some(1000)),
-                ("line two".to_owned(), Some(4500)),
-            ],
-            synced: true,
-        },
+        Lyrics::from_lines(vec![
+            LineInput {
+                start_ms: Some(1000),
+                end_ms: None,
+                pieces: vec![Piece::plain("line one")],
+            },
+            LineInput {
+                start_ms: Some(4500),
+                end_ms: None,
+                pieces: vec![Piece::plain("line two")],
+            },
+        ])
+        .expect("lines with text"),
     )]))
 }
 
@@ -68,6 +79,7 @@ fn deps(beside: &AuthRig, db: &Db, lyrics: Option<Arc<dyn LyricsPort>>) -> Libra
                 catalog.clone(),
                 files.clone(),
                 Arc::new(crate::common::bundles::NoOnlineLyrics),
+                Arc::clone(&beside.platform.clock),
             ))
         }),
         catalog,
@@ -113,14 +125,18 @@ async fn get(app: Router, path: &str) -> (StatusCode, Value) {
 /// walks this.
 const ROUTES: &[&str] = &[
     "/api/v3/library/albums",
+    "/api/v3/library/albums/letters",
     "/api/v3/library/albums/al1",
     "/api/v3/library/albums/al1/tracks",
     "/api/v3/library/albums/al1/copies",
+    "/api/v3/library/albums/unlinked-copies?title=Second%20Dawn&artist=Aurora",
     "/api/v3/library/artists",
+    "/api/v3/library/artists/letters",
     "/api/v3/library/artists/a1",
     "/api/v3/library/artists/a1/albums",
     "/api/v3/library/artists/a1/appearances",
     "/api/v3/library/tracks",
+    "/api/v3/library/tracks/letters",
     "/api/v3/library/tracks/t1/lyrics",
     "/api/v3/library/stats",
     "/api/v3/library/recently-added",
@@ -883,7 +899,6 @@ fn sorted_ids(items: &Value, key: &str) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_album_set_everywhere() {
     use crate::common::compat::{CompatApp, PLAYER, named, rest};
-    use droppedneedle_catalog::discover::page::library::LibraryReads;
 
     let rig = CompatApp::unscanned("reads-library-album-set").await;
     rig.app.seed(ALBUM_KINDS).await;
@@ -1063,7 +1078,7 @@ async fn one_album_set_everywhere() {
         "9b2c4f10-0000-4000-8000-0000000000a2"
     );
 
-    // Owned: the library half of search, membership, follows and Discover.
+    // Owned: the library half of search, membership and follows.
     let (status, found) = rig
         .app
         .call("GET", "/api/v3/search?q=set&buckets=albums", &native, None)
@@ -1111,15 +1126,27 @@ async fn one_album_set_everywhere() {
         sorted_ids(&releases["items"], "release_group_mbid"),
         not_owned
     );
-    let mut discover: Vec<String> = LibraryReads::new(rig.app.state().library.db.clone())
-        .followed_releases(&player_id, 50)
-        .await
-        .expect("followed releases read")
-        .into_iter()
-        .map(|release| release.release_group_mbid)
+    // New from your artists lists the follow's releases owned or not, and
+    // marks owned exactly the albums the library owns.
+    let (status, listed) = rig
+        .app
+        .call("GET", "/api/v3/discover/new-releases", &native, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let mut marked: Vec<String> = listed["items"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter(|row| row["album"]["in_library"] == true)
+        .map(|row| {
+            row["album"]["musicbrainz_id"]
+                .as_str()
+                .expect("an id")
+                .to_owned()
+        })
         .collect();
-    discover.sort();
-    assert_eq!(discover, not_owned);
+    marked.sort();
+    assert_eq!(marked, ["rg-live", "rg-pair"], "{listed}");
 
     // Player apps: owned albums only, listed, by id and in artist counts.
     let subsonic_json = |body: Vec<u8>| -> Value {
@@ -1343,6 +1370,44 @@ async fn lists_filter_by_formats_and_minimum_tracks() {
         seen_filtered_out,
         "the fixture has an artist the minimum drops"
     );
+}
+
+#[tokio::test]
+async fn track_page_includes_only_the_callers_requested_play_history() {
+    let fixture = sqlite_fixture().await;
+    seed(&fixture, "INSERT INTO auth_users (id, display_name, role, created_at) VALUES ('user-ada', 'Ada', 'user', 1);
+        INSERT INTO library_play_history (id, user_id, local_track_id, track_name, artist_name, played_at) VALUES
+        ('listen1', 'user-ada', 't1', 'First', 'Artist', 10000),
+        ('listen2', 'user-ada', 't1', 'First', 'Artist', 25000),
+        ('listen3', 'u1', 't2', 'Second', 'Artist', 40000)").await;
+    let auth = AuthRig::new("track-page-history").await;
+    let router = |caller| app(deps(&auth, fixture.runtime.db(), None), Some(caller));
+    let path = "/api/v3/library/tracks?formats=flac&include_play_stats=true";
+    let (status, plain) = get(router(ADA), "/api/v3/library/tracks").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(plain.get("play_stats").is_none());
+    for (caller, played, other, count, last) in [
+        (ADA, "t1", "t2", 2, 25.0),
+        (("u1", Role::User), "t2", "t1", 1, 40.0),
+    ] {
+        let (status, page) = get(router(caller), path).await;
+        assert_eq!(status, StatusCode::OK);
+        let stats = page["play_stats"].as_object().expect("play history");
+        assert_eq!(stats.len(), page["items"].as_array().expect("tracks").len());
+        assert_eq!(
+            stats[played],
+            serde_json::json!({"play_count":count, "last_played":last})
+        );
+        assert_eq!(
+            stats[other],
+            serde_json::json!({"play_count":0, "last_played":null})
+        );
+    }
+    let (_, first) = get(router(ADA), &format!("{path}&limit=1")).await;
+    let id = first["items"][0]["id"].as_str().expect("track id");
+    let stats = first["play_stats"].as_object().expect("play history");
+    assert_eq!(stats.len(), 1);
+    assert!(stats.contains_key(id));
 }
 
 /// The lists keep what the caller rated within a span of stars, at least
@@ -1650,6 +1715,47 @@ async fn copies_match_the_release_group_in_any_case() {
         .map(|album| album.id)
         .collect();
     assert_eq!(copies, ["al3"]);
+}
+
+/// An album page asks for copies by name: only a live copy with files and
+/// no MusicBrainz match, under the same folded title and album artist, is
+/// listed. A linked copy, another artist's album and one without files are
+/// not, and a blank name is refused.
+#[tokio::test]
+async fn unlinked_copies_list_only_unmatched_albums_of_that_name() {
+    let fixture = sqlite_fixture().await;
+    seed(
+        &fixture,
+        "UPDATE local_albums SET title = 'Second Dawn', title_folded = 'second dawn' \
+         WHERE id IN ('al1', 'al3'); \
+         INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, \
+         album_artist_name, album_artist_name_folded, album_artist_id, year, \
+         grouping_source, created_at, updated_at) VALUES \
+         ('al5', 'r1', 'g5', 'Second Dawn', 'second dawn', 'Aurora', 'aurora', 'a1', 2001, \
+          'automatic', 500, 500)",
+    )
+    .await;
+    let beside = AuthRig::new("reads-library-unlinked").await;
+    let app = app(deps(&beside, fixture.runtime.db(), None), Some(ADA));
+    let (status, body) = get(
+        app.clone(),
+        "/api/v3/library/albums/unlinked-copies?title=SECOND%20%20Dawn&artist=aurora",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({"copies": [
+            {"id": "al2", "title": "Second Dawn", "track_count": 1, "format": "mp3"}
+        ]})
+    );
+
+    let (status, body) = get(
+        app,
+        "/api/v3/library/albums/unlinked-copies?title=%20&artist=aurora",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
 
 /// Two copies own one release group and the older has the higher id: the
@@ -2145,4 +2251,454 @@ async fn playlist_entries_link_to_the_library_tracks_they_name() {
         .find(|track| track.track_name == "Opener")
         .and_then(|track| track.library_file_id);
     assert_eq!(opener.as_deref(), Some("t1"));
+}
+
+/// Names that fold the same, sort before `a` or after `z`: digits,
+/// punctuation, an accent folding away, curly quotes, braces, Hangul and a
+/// letter folding keeps. Each is an artist, an album of theirs and a track
+/// on it, by them, in FLAC every other row.
+const AWKWARD_NAMES: &[&str] = &[
+    "123 Go",
+    "'Quoted'",
+    "_Under",
+    "\u{201c}Curly\u{201d}",
+    "Ábaco",
+    "abaco",
+    "ABACO",
+    "Mañana",
+    "Zebra",
+    "zz Top",
+    "{Brace}",
+    "~Tilde",
+    "한국어",
+    "Æon",
+    "Beta",
+];
+
+/// The base fixture with [`AWKWARD_NAMES`] added, a track with no artist
+/// name, and some of them hearted by Ada.
+async fn awkward_fixture() -> SqliteFixture {
+    use droppedneedle_kernel::db::fold_text;
+    let fixture = sqlite_fixture().await;
+    let quoted = |text: &str| text.replace('\'', "''");
+    let mut sql = vec![
+        "INSERT INTO auth_users (id, display_name, role, created_at) \
+         VALUES ('user-ada', 'Ada', 'user', 1)"
+            .to_owned(),
+    ];
+    for (index, name) in AWKWARD_NAMES.iter().enumerate() {
+        let (name, folded) = (quoted(name), quoted(&fold_text(name)));
+        let format = if index % 2 == 0 { "flac" } else { "mp3" };
+        sql.push(format!(
+            "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at) \
+             VALUES ('w{index:02}', '{name}', '{folded}', 'person', 3000, 3000)"
+        ));
+        sql.push(format!(
+            "INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, \
+             album_artist_name, album_artist_name_folded, album_artist_id, year, \
+             grouping_source, created_at, updated_at) VALUES \
+             ('wal{index:02}', 'r1', 'wg{index:02}', '{name}', '{folded}', '{name}', '{folded}', \
+             'w{index:02}', 2010, 'automatic', {at}, {at})",
+            at = 3000 + index
+        ));
+        sql.push(format!(
+            "INSERT INTO local_album_artists (local_album_id, position, local_artist_id, role) \
+             VALUES ('wal{index:02}', 0, 'w{index:02}', 'main')"
+        ));
+        sql.push(format!(
+            "INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, \
+             path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, \
+             artist_name, artist_name_folded, album_title, album_title_folded, \
+             album_artist_name, album_artist_name_folded, disc_number, track_number, year, \
+             duration_seconds, file_format, availability, ingest_source, imported_at, \
+             membership_source) VALUES \
+             ('wt{index:02}', 'wal{index:02}', 'r1', '/m/wt{index:02}.{format}', \
+             'wt{index:02}.{format}', 'wh{index:02}', 1000, 1, 'ws{index:02}', '{name}', \
+             '{folded}', '{name}', '{folded}', '{name}', '{folded}', '{name}', '{folded}', \
+             1, 1, 2010, 100.0, '{format}', 'indexed', 'scan', 3000.0, 'automatic')"
+        ));
+        sql.push(format!(
+            "INSERT INTO local_track_artists (local_track_id, position, local_artist_id, role) \
+             VALUES ('wt{index:02}', 0, 'w{index:02}', 'main')"
+        ));
+    }
+    sql.push(
+        "UPDATE local_tracks SET artist_name = NULL, artist_name_folded = NULL WHERE id = 'wt14'"
+            .to_owned(),
+    );
+    sql.push(
+        "INSERT INTO catalog_user_favorites (user_id, item_kind, item_id, created_at) VALUES \
+         ('user-ada', 'album', 'wal00', 1), ('user-ada', 'album', 'wal04', 2), \
+         ('user-ada', 'album', 'wal09', 3), ('user-ada', 'album', 'wal12', 4), \
+         ('user-ada', 'artist', 'w03', 1), ('user-ada', 'artist', 'w05', 2), \
+         ('user-ada', 'artist', 'w13', 3), \
+         ('user-ada', 'track', 'wt01', 1), ('user-ada', 'track', 'wt06', 2), \
+         ('user-ada', 'track', 'wt10', 3), ('user-ada', 'track', 't1', 4)"
+            .to_owned(),
+    );
+    let batch = sql.join(";\n");
+    fixture
+        .runtime
+        .db()
+        .write(
+            droppedneedle_kernel::db::Lane::Foreground,
+            "awkward names",
+            move |tx| {
+                tx.execute_batch(&batch)
+                    .map_err(droppedneedle_kernel::db::DbError::from)
+            },
+        )
+        .await
+        .expect("awkward names seed");
+    fixture
+}
+
+/// A list's query without its seed, which a cursor carries itself.
+fn without_seed(query: &str) -> String {
+    query
+        .split('&')
+        .filter(|part| !part.starts_with("seed="))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Every row of a list, walked page by page on its cursors from `query`.
+async fn walk_list(app: &dyn Fn() -> Router, list: &str, query: &str) -> Vec<Value> {
+    let mut rows = Vec::new();
+    let mut path = format!("/api/v3/library/{list}?{query}&limit=4");
+    let onward = without_seed(query);
+    loop {
+        let (status, page) = get(app(), &path).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {page}");
+        rows.extend(page["items"].as_array().expect("items").iter().cloned());
+        match page["next"].as_str() {
+            Some(next) => path = format!("/api/v3/library/{list}?{onward}&limit=4&after={next}"),
+            None => return rows,
+        }
+    }
+}
+
+/// The letter a row's sort name files it under, worked out here from the
+/// name the row shows: no text or a first folded character before `a` is
+/// `#`, `a` to `z` its capital, anything after `z` `other`.
+fn letter_of(name: &str) -> String {
+    let folded = droppedneedle_kernel::db::fold_text(name);
+    match folded.chars().next() {
+        Some(letter @ 'a'..='z') => letter.to_ascii_uppercase().to_string(),
+        Some(letter) if letter > 'z' => "other".to_owned(),
+        _ => "#".to_owned(),
+    }
+}
+
+/// A list's letters as its rows show them: runs of one letter, each with
+/// its first position and length. Each letter is one run.
+fn letters_of(rows: &[Value], name: &str) -> Vec<Value> {
+    let mut letters: Vec<(String, u64, u64)> = Vec::new();
+    for (position, row) in rows.iter().enumerate() {
+        let letter = letter_of(row[name].as_str().unwrap_or_default());
+        match letters.last_mut() {
+            Some((last, _, count)) if *last == letter => *count += 1,
+            _ => {
+                assert!(
+                    letters.iter().all(|(seen, ..)| *seen != letter),
+                    "{letter} comes in two runs: {rows:?}"
+                );
+                letters.push((letter, position as u64, 1));
+            }
+        }
+    }
+    letters
+        .into_iter()
+        .map(|(key, position, count)| {
+            serde_json::json!({"key": key, "position": position, "count": count})
+        })
+        .collect()
+}
+
+fn ids_of(rows: &[Value]) -> Vec<&str> {
+    rows.iter()
+        .map(|row| row["id"].as_str().expect("an id"))
+        .collect()
+}
+
+/// Each list sorted by a name answers a letter index whose positions and
+/// counts are where a walk of the list puts each letter, both ways round,
+/// with and without a filter and over one person's favourites; any other
+/// sort has no letters.
+#[tokio::test]
+async fn letter_indexes_match_a_walk_of_the_list() {
+    let fixture = awkward_fixture().await;
+    let beside = AuthRig::new("reads-library-letters").await;
+    let app = || app(deps(&beside, fixture.runtime.db(), None), Some(ADA));
+    for (list, query, name) in [
+        ("albums", "sort=name", "title"),
+        ("albums", "sort=name&order=desc", "title"),
+        ("albums", "sort=artist", "artist_name"),
+        ("albums", "sort=artist&order=desc", "artist_name"),
+        ("albums", "sort=name&formats=flac", "title"),
+        ("albums", "sort=name&order=desc&favorites=true", "title"),
+        ("artists", "sort=name", "name"),
+        ("artists", "sort=name&order=desc", "name"),
+        ("artists", "sort=name&scope=album_artists&q=a", "name"),
+        ("artists", "sort=name&favorites=true", "name"),
+        ("tracks", "sort=title", "title"),
+        ("tracks", "sort=title&order=desc", "title"),
+        ("tracks", "sort=artist", "artist_name"),
+        ("tracks", "sort=artist&order=desc", "artist_name"),
+        ("tracks", "sort=album&order=desc", "album_title"),
+        ("tracks", "sort=title&formats=flac", "title"),
+        ("tracks", "sort=title&q=abaco", "title"),
+        ("tracks", "sort=title&order=desc&favorites=true", "title"),
+    ] {
+        let rows = walk_list(&app, list, query).await;
+        assert!(rows.len() > 1, "{list}?{query} lists rows");
+        let (status, index) = get(app(), &format!("/api/v3/library/{list}/letters?{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{list}?{query}: {index}");
+        assert_eq!(
+            index["letters"].as_array().expect("letters"),
+            &letters_of(&rows, name),
+            "{list}?{query}"
+        );
+    }
+    for path in [
+        "/api/v3/library/albums/letters?sort=date_added",
+        "/api/v3/library/albums/letters?favorites=true",
+        "/api/v3/library/artists/letters?sort=album_count",
+        "/api/v3/library/tracks/letters?sort=random",
+    ] {
+        let (status, index) = get(app(), path).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {index}");
+        assert_eq!(index, serde_json::json!({"letters": []}), "{path}");
+    }
+}
+
+/// A page read at a position holds the rows a walk of the list has there,
+/// and reading on from it walks the rest; at or past the end the page is
+/// empty. A random order keeps its shuffle by its seed. A cursor goes with
+/// neither a position nor a seed.
+#[tokio::test]
+async fn a_page_at_a_position_is_where_the_walk_puts_it() {
+    let fixture = awkward_fixture().await;
+    let beside = AuthRig::new("reads-library-offsets").await;
+    let app = || app(deps(&beside, fixture.runtime.db(), None), Some(ADA));
+    for (list, query) in [
+        ("albums", "sort=name"),
+        ("albums", "sort=artist&order=desc&formats=flac"),
+        ("albums", "favorites=true"),
+        ("artists", "sort=name&order=desc"),
+        ("artists", "sort=album_count&order=desc&scope=album_artists"),
+        ("tracks", "sort=artist"),
+        ("tracks", "sort=title&formats=flac"),
+        ("tracks", "sort=title&q=abaco"),
+        ("tracks", "sort=random&seed=7"),
+    ] {
+        let rows = walk_list(&app, list, query).await;
+        let len = rows.len();
+        for offset in [0, 1, 4, len - 1, len, len + 5] {
+            let path = format!("/api/v3/library/{list}?{query}&limit=3&offset={offset}");
+            let (status, page) = get(app(), &path).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {page}");
+            let want = &rows[offset.min(len)..(offset + 3).min(len)];
+            let items = page["items"].as_array().expect("items");
+            assert_eq!(ids_of(items), ids_of(want), "{path}");
+            assert_eq!(page["total"], serde_json::json!(len), "{path}");
+            assert_eq!(page["next"].is_null(), offset + 3 >= len, "{path}");
+            let mut read = items.clone();
+            let mut next = page["next"].as_str().map(str::to_owned);
+            while let Some(cursor) = next {
+                let onward = without_seed(query);
+                let (status, page) = get(
+                    app(),
+                    &format!("/api/v3/library/{list}?{onward}&limit=3&after={cursor}"),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{path} read on: {page}");
+                read.extend(page["items"].as_array().expect("items").iter().cloned());
+                next = page["next"].as_str().map(str::to_owned);
+            }
+            assert_eq!(ids_of(&read), ids_of(&rows[offset.min(len)..]), "{path}");
+        }
+    }
+    for path in [
+        "/api/v3/library/albums?offset=-1",
+        "/api/v3/library/tracks?offset=1&after=abc",
+        "/api/v3/library/tracks?sort=random&seed=7&after=abc",
+        "/api/v3/library/artists?offset=-5",
+    ] {
+        let (status, body) = get(app(), path).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(body["error"]["code"], "INVALID_INPUT", "{path}");
+    }
+}
+
+/// LRCLIB as the lyrics service sees it: it counts its lookups and finds
+/// one synced line for every track; `kept` is the answer its cache keeps.
+struct CountedOnline {
+    asked: std::sync::atomic::AtomicUsize,
+    kept: Option<LyricsCandidate>,
+}
+
+fn candidate() -> LyricsCandidate {
+    LyricsCandidate {
+        provider_id: 1,
+        track_name: "Opener".to_owned(),
+        artist_name: "Aurora".to_owned(),
+        album_name: "First Light".to_owned(),
+        duration_seconds: 200.0,
+        instrumental: false,
+        plain_lyrics: None,
+        synced_lyrics: Some("[00:01.00]Found online".to_owned()),
+        word_synced: None,
+        provider_revision: "r1".to_owned(),
+    }
+}
+
+impl OnlineLyricsSource for CountedOnline {
+    fn switched_on(&self) -> bool {
+        true
+    }
+
+    fn lookup<'a>(
+        &'a self,
+        _query: LyricsQuery<'a>,
+        _priority: droppedneedle_providers::RequestPriority,
+    ) -> BoxFuture<'a, Result<Option<LyricsCandidate>, LyricsError>> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(Some(candidate())) })
+    }
+
+    fn kept<'a>(
+        &'a self,
+        _query: LyricsQuery<'a>,
+    ) -> BoxFuture<'a, Option<Option<LyricsCandidate>>> {
+        let kept = self.kept.clone().map(Some);
+        Box::pin(async move { kept })
+    }
+}
+
+/// A player app's online lyrics lookups are capped at 60 an hour per
+/// person: the 61st in the hour answers no lyrics and asks nothing, while
+/// another person and the web player still ask, the next hour asks again,
+/// and an answer the cache keeps is served past the cap without asking.
+#[tokio::test]
+async fn app_lyrics_lookups_are_capped_per_person_per_hour() {
+    use droppedneedle_kernel::test_support::ManualClock;
+
+    let fixture = sqlite_fixture().await;
+    let db = fixture.runtime.db();
+    let clock = ManualClock::at(1_000_000);
+    let service = |kept| {
+        let online = Arc::new(CountedOnline {
+            asked: std::sync::atomic::AtomicUsize::new(0),
+            kept,
+        });
+        let service = LyricsService::new(
+            LocalCatalog::new(db.clone()),
+            LibraryFiles::new(db.clone(), SharedResolver::default()),
+            online.clone(),
+            Arc::new(clock.clone()),
+        );
+        (service, online)
+    };
+    let asked = |online: &CountedOnline| online.asked.load(Ordering::SeqCst);
+
+    let (lyrics, online) = service(None);
+    for _ in 0..APP_LOOKUPS_PER_HOUR {
+        let found = lyrics.get_for_app("t1", "u1").await.expect("lyrics read");
+        assert!(found.is_some(), "under the cap the lookup answers");
+    }
+    assert_eq!(asked(&online), 60);
+    let past = lyrics.get_for_app("t1", "u1").await.expect("lyrics read");
+    assert!(past.is_none(), "past the cap nothing is looked up");
+    assert_eq!(asked(&online), 60);
+    assert!(
+        lyrics
+            .get_for_app("t1", "u2")
+            .await
+            .expect("read")
+            .is_some()
+    );
+    assert!(lyrics.get("t1").await.expect("read").is_some());
+    assert_eq!(asked(&online), 62);
+    clock.advance(3_600_000);
+    assert!(
+        lyrics
+            .get_for_app("t1", "u1")
+            .await
+            .expect("read")
+            .is_some()
+    );
+    assert_eq!(asked(&online), 63);
+
+    let (lyrics, online) = service(Some(candidate()));
+    for _ in 0..=APP_LOOKUPS_PER_HOUR {
+        let found = lyrics.get_for_app("t1", "u1").await.expect("lyrics read");
+        assert!(found.is_some(), "a kept answer is served");
+    }
+    assert_eq!(asked(&online), 0, "a kept answer asks nothing");
+}
+
+#[tokio::test]
+async fn genres_cache_hits_on_same_revision_and_refreshes_on_bump() {
+    use droppedneedle_kernel::db::Lane;
+
+    let fixture = sqlite_fixture().await;
+    let db = fixture.runtime.db();
+    let catalog = LocalCatalog::new(db.clone());
+
+    let first = catalog.genres().await.expect("initial genres");
+    let initial_count = first.len();
+
+    // Update a track's genre WITHOUT bumping library_catalog_revision:
+    // the revision-keyed cache serves the memoized list.
+    db.write(Lane::Foreground, "test.genres.raw_update", |tx| {
+        tx.execute(
+            "UPDATE local_tracks SET genre = 'Shoegaze', genre_folded = 'shoegaze' WHERE id = 't1'",
+            [],
+        )?;
+        Ok::<_, droppedneedle_kernel::db::DbError>(())
+    })
+    .await
+    .unwrap();
+    let cached = catalog.genres().await.expect("cached genres");
+    assert_eq!(cached.len(), initial_count);
+    assert!(
+        !cached.iter().any(|g| g.folded_name == "shoegaze"),
+        "genres() must hit revision cache while catalog revision is unchanged"
+    );
+
+    // Now bump library_catalog_revision: the next read recomputes fresh genres.
+    db.write(Lane::Foreground, "test.genres.bump_revision", |tx| {
+        tx.execute(
+            "INSERT INTO library_catalog_revision (singleton, value) VALUES (1, 1) \
+             ON CONFLICT(singleton) DO UPDATE SET value = value + 1",
+            [],
+        )?;
+        Ok::<_, droppedneedle_kernel::db::DbError>(())
+    })
+    .await
+    .unwrap();
+    let refreshed = catalog.genres().await.expect("refreshed genres");
+    assert!(
+        refreshed.iter().any(|g| g.folded_name == "shoegaze"),
+        "genres() must refresh after library_catalog_revision advances"
+    );
+
+    // Retired artists must never be returned by artists_by_ids.
+    db.write(Lane::Foreground, "test.artists.seed_retired", |tx| {
+        tx.execute_batch(
+            "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at, retired_into_artist_id) \
+             VALUES ('a-live', 'Live Band', 'live band', 'group', 1000, 1000, NULL), \
+                    ('a-retired', 'Retired Band', 'retired band', 'group', 1000, 1000, 'a-live');",
+        )?;
+        Ok::<_, droppedneedle_kernel::db::DbError>(())
+    })
+    .await
+    .unwrap();
+    let artists = catalog
+        .artists_by_ids(&["a-live".to_owned(), "a-retired".to_owned()])
+        .await
+        .expect("artists_by_ids");
+    assert_eq!(artists.len(), 1);
+    assert_eq!(artists[0].id, "a-live");
 }

@@ -10,7 +10,10 @@
 		type PlaylistRowState,
 		type PlaylistTrack
 	} from '$lib/api/playlists';
-	import { playlistTrackToQueueItem } from '$lib/features/player/playback/queueHelpers';
+	import {
+		playlistTrackToQueueItem,
+		withPlayedFrom
+	} from '$lib/features/player/playback/queueHelpers';
 	import { playerStore } from '$lib/features/player/state/player.svelte';
 	import { toastStore } from '$lib/stores/toast';
 	import { authStore } from '$lib/stores/authStore.svelte';
@@ -47,6 +50,7 @@
 	import type { PageData } from './$types';
 	import PlaylistHeader from '$lib/features/playlists/components/PlaylistHeader.svelte';
 	import PlaylistTrackList from '$lib/features/playlists/components/PlaylistTrackList.svelte';
+	import RotationBand from '$lib/features/playlists/components/RotationBand.svelte';
 	import DeletePlaylistModal from '$lib/features/playlists/components/DeletePlaylistModal.svelte';
 	import SharePlaylistModal from '$lib/features/playlists/components/SharePlaylistModal.svelte';
 	import PlaylistNotice from '$lib/features/playlists/components/PlaylistNotice.svelte';
@@ -340,7 +344,7 @@
 			toastStore.show({ message: 'Nothing here can be played right now', type: 'info' });
 			return;
 		}
-		playerStore.playQueue(items, 0, false);
+		playerStore.playQueue(withPlayedFrom(items, { kind: 'playlist', id: playlist.id }), 0, false);
 	}
 
 	function shuffleAll() {
@@ -352,7 +356,7 @@
 			toastStore.show({ message: 'Nothing here can be played right now', type: 'info' });
 			return;
 		}
-		playerStore.playQueue(items, 0, true);
+		playerStore.playQueue(withPlayedFrom(items, { kind: 'playlist', id: playlist.id }), 0, true);
 	}
 
 	function playFromTrack(index: number) {
@@ -365,7 +369,11 @@
 		const items = rowItems.filter((item): item is NonNullable<typeof item> => item !== null);
 		// Rows with no file are not queued, so count only the playable rows above this one.
 		const startIndex = rowItems.slice(0, index).filter((item) => item !== null).length;
-		playerStore.playQueue(items, startIndex, false);
+		playerStore.playQueue(
+			withPlayedFrom(items, { kind: 'playlist', id: playlist.id }),
+			startIndex,
+			false
+		);
 	}
 
 	function handleSourceChange() {
@@ -445,7 +453,7 @@
 		<PlaylistHeader
 			bind:this={header}
 			{playlist}
-			canEdit={isOwner}
+			canEdit={isOwner && !playlist.rotation}
 			{canDelete}
 			onplayall={playAll}
 			onshuffleall={shuffleAll}
@@ -457,6 +465,9 @@
 		/>
 
 		<div class="mx-auto max-w-7xl space-y-6 px-4 pb-10 sm:px-6 lg:px-8">
+			{#if playlist.rotation && isOwner}
+				<RotationBand playlistId={playlist.id} rotation={playlist.rotation} />
+			{/if}
 			{#if importing && playlist.tracks.length === 0}
 				<div class="space-y-3" aria-busy="true">
 					<p class="flex items-center gap-2 text-sm font-medium" role="status">

@@ -7,6 +7,7 @@
 		"queries/AlbumQueries.svelte.ts",
 		"queries/AlbumQueryKeyFactory.ts",
 		"queries/GetItQueries.svelte.ts",
+		"queries/albumCardAccess.svelte.ts",
 		"queries/albumMatch.svelte.ts",
 		"queries/albumTracks.ts",
 		"queries/catalogAdapters.ts",
@@ -25,11 +26,14 @@
 		"queries/types.ts"
 	],
 	"discover": [
+		"components/FoundOnDiscover.svelte",
 		"components/PlaylistDiscoveryModal.svelte",
 		"components/SampleButton.svelte",
 		"components/SimpleSourceSwitcher.svelte",
 		"queries/DiscoverDemand.svelte.ts",
+		"queries/later.svelte.ts",
 		"queries/types.ts",
+		"queries/week.svelte.ts",
 		"state/deckSampler.svelte.ts"
 	],
 	"downloads": [
@@ -57,6 +61,7 @@
 		"queries/AdminApprovalsQueries.svelte.ts"
 	],
 	"genre": ["components/GenreAlbumCard.svelte"],
+	"health": ["components/problemText.ts", "queries/problems.svelte.ts"],
 	"home": ["queries/home.svelte.ts"],
 	"lastfm": ["components/LastFmAlbumEnrichment.svelte", "components/LastFmEnrichment.svelte"],
 	"library": [
@@ -103,6 +108,7 @@
 		"components/LibraryScanScheduleControl.svelte",
 		"components/ManagementHoldSection.svelte",
 		"components/OperationJobStrip.svelte",
+		"components/RecycleBinFolderAccept.svelte",
 		"components/RecycledRemovals.svelte",
 		"components/ScriptWorkbench.svelte",
 		"queries/DuplicateQueries.svelte.ts",
@@ -151,6 +157,7 @@
 		"components/CssSnippetsMenu.svelte",
 		"components/CssVariablesPanel.svelte",
 		"components/cssVocabulary.ts",
+		"queries/ConnectionsMutations.svelte.ts",
 		"queries/ConnectionsQuery.svelte.ts",
 		"queries/connect-apps.svelte.ts",
 		"queries/scrobble-preferences.svelte.ts"
@@ -188,5 +195,6 @@
 		"state/spotifyLink.ts"
 	],
 	"upgrade": [],
+	"year": ["components/YearReviewCard.svelte"],
 	"youtube": ["components/AlbumYouTubeBar.svelte", "queries/types.ts", "queries/youtube.svelte.ts"]
 }

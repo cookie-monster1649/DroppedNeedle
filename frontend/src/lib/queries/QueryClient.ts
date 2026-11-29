@@ -43,7 +43,7 @@ export const setQueryDataWithPersister = async <
 >(
 	queryKey: TTaggedQueryKey,
 	updater: Updater<
-		NoInfer<TInferredQueryFnData> | undefined,
+		InferDataFromTag<NoInfer<TQueryFnData>, TTaggedQueryKey> | undefined,
 		NoInfer<TInferredQueryFnData> | undefined
 	>,
 	options?: SetDataOptions,
@@ -142,14 +142,14 @@ export const queryClient = new QueryClient({
 	defaultOptions: {
 		queries: {
 			enabled: browser,
-			// A flag read after `a.isLoading ||` is not tracked, so every change notifies.
-			notifyOnChangeProps: 'all',
 			retry: false,
 			refetchOnWindowFocus: true,
 			staleTime: STALE_DEFAULT,
 			gcTime: 1000 * 60 * 5, // 5 min: keep results in memory so back-nav is instant (30s evicted before staleTime, forcing a skeleton + IDB rehydrate each return)
 			persister: queryPersister.persisterFn
-		}
+		},
+		// A finished mutation's closures hold the page that ran it; TanStack keeps it 5 min by default.
+		mutations: { gcTime: 1000 }
 	}
 });
 

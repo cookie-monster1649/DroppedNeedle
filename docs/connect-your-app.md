@@ -14,7 +14,7 @@ DroppedNeedle answers the OpenSubsonic and Jellyfin APIs, so music apps can play
 
 ## Before you start
 
-1. **An admin turns the APIs on.** Both are off until an admin switches them on under Settings > Connect Apps: "OpenSubsonic API" for Subsonic apps, "Jellyfin-compatible API" for Jellyfin apps. Transcoding is set there too, and its "On-the-fly transcoding" switch also lets the web player transcode tracks your browser can't play ([Supported formats](library.md#supported-formats)).
+1. **An admin turns the APIs on.** Both are off until an admin switches them on under Settings > Connect Apps: "OpenSubsonic API" for Subsonic apps, "Jellyfin-compatible API" for Jellyfin apps. Transcoding is set there too, and its "On-the-fly transcoding" switch also lets the web player transcode tracks your browser can't play ([Supported formats](library.md#supported-formats)). Just after the Jellyfin-compatible API is turned on, Jellyfin apps may be told the server is busy for a short while, longer on a large library.
 2. **You make an app password.** Under Profile > Connect Apps, give it a name (such as `Symfonium (phone)`) and create it. The password is shown only this once; if you lose it, revoke it and make a new one. Make one per app or device, up to 25, so you can revoke one without signing the others out. Your account password never works in a music app.
 
 ## What to enter
@@ -36,15 +36,32 @@ Apps that use OpenSubsonic API keys can send the app password as the key instead
 |-|-|-|
 | Symfonium | OpenSubsonic | Its Jellyfin mode is not tested with DroppedNeedle |
 | Finamp | Jellyfin | Transcoded playback uses HLS, which needs transcoding on under Settings > Connect Apps |
-| Feishin | OpenSubsonic | |
+| Feishin | OpenSubsonic | Shows word-by-word lyrics, singers, background vocals and translations where your lyrics files carry them |
 | Arpeggi | Subsonic | |
 | Jellify | Jellyfin | |
 | Manet | Jellyfin | |
+| Music Assistant | OpenSubsonic | Enter the address in three fields, see below. Its Jellyfin provider is not tested with DroppedNeedle |
+
+### Music Assistant
+
+Music Assistant (Home Assistant's music server) asks for the address in three fields:
+
+- **Base URL:** `https://music.example.com`, with no path and no port.
+- **Port:** only when it is not 80 or 443.
+- **Path:** `subsonic`, or `music/subsonic` with `BASE_PATH` set to `/music`.
+
+Put the app password in the API key field. To have plays count here, add Music Assistant's "Subsonic Scrobbler" plugin. Leave Music Assistant's own ListenBrainz and Last.fm scrobbling off while DroppedNeedle forwards your plays, or each play counts twice.
+
+On a computer you can also install the web UI itself as an app, in its own window: see [Install as an app](install-as-an-app.md).
 
 ## Signing in from the browser
 
-An app that supports it can sign you in through the browser instead of asking for a typed app password: it opens a DroppedNeedle page, you sign in if you need to and tap Allow, and the app gets an app password of its own, listed under Profile > Connect Apps. This only works for apps an admin has listed under Settings > Connect Apps > Sign-in from apps, with the client ID and return addresses the app's maker gives. See [Signing in apps from the browser](app-connect.md).
+An admin registers the app once under Settings > Connect Apps > Sign-in from apps. In the app, choose browser sign-in, sign in to your DroppedNeedle server as usual, review the access shown and tap Allow. A Subsonic or Jellyfin app gets an app password that you can revoke under Profile > Connect Apps. An app registered for the DroppedNeedle API gets a device session that you can revoke under Profile > Sessions. See [Signing in apps from the browser](app-connect.md).
 
 ## What apps get
 
-Apps list your own playlists and those shared with you, plus other people's public playlists if you turn on the switch under Profile > Connect Apps. Plays in an app count like plays in the web player, and ratings are shared with Subsonic apps. A track is transcoded only when the app asks for another format or a lower bitrate. The details, including sign-in limits, pictures and ids, are in [Music apps](discovery.md#music-apps).
+Apps list your own playlists and those shared with you, plus other people's public playlists if you turn on the switch under Profile > Connect Apps. Plays in an app count like plays in the web player, and ratings are shared with Subsonic apps. Stars and ratings from an app are the same hearts and ratings as in the web UI, so Discover learns from them too.
+
+Discover keeps playlists for you in your apps: "This week's set" (the albums of your weekly set your library holds), "From your shelves" (your own albums played a lot but not lately, and the ones you asked for and never played) and one for each of your Daily Mixes (its tracks your library holds, named as the mix). The app makes them and changes them by itself; you can play them in your apps but not edit them, and the web UI doesn't list them, as Discover shows them there already. A list whose section you switched off on Discover is left out, and "Discover playlists in apps" under Profile > Scrobbling & Discovery turns them all off. "Forget my history" removes them.
+
+Similar songs (Subsonic `getSimilarSongs`) and instant mixes (Jellyfin's Instant Mix and Similar) come from your library only. Once an admin turns on sound analysis (Settings > Library) and it has analysed nine in ten of your tracks, they are the tracks that sound like the song, album or artist; until then, and for a track it hasn't analysed yet, the album artist's own tracks. While it has, Subsonic apps that support the OpenSubsonic `sonicSimilarity` extension can also ask for tracks that sound alike and for a path of songs from one track to another. An artist's similar artists list the artists in your library that Discover found close to it. A track is transcoded only when the app asks for another format or a lower bitrate. A Jellyfin app gets at most 20,000 items per request, and apps that page through a list get the rest. The details, including sign-in limits, pictures and ids, are in [Music apps](discovery.md#music-apps).

@@ -17,7 +17,6 @@ pub use identify::{FakeProviders, file_review};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::clock::LibraryClock as _;
 use droppedneedle_kernel::clock::Clock;
 use droppedneedle_kernel::db::statement::StatementFile;
 use droppedneedle_kernel::db::{Db, Lane};
@@ -64,6 +63,8 @@ pub fn statement_files() -> Vec<StatementFile> {
         crate::catalog_revision::sql::registered(),
         crate::jobs::sql::registered(),
         crate::management::sql::registered(),
+        crate::loudness::sql::registered(),
+        crate::sound::sql::registered(),
     ]
 }
 
@@ -77,6 +78,36 @@ impl crate::settings::LibrarySettings {
 impl crate::contrib::sqlite::SqliteContributions {
     pub(crate) fn db(&self) -> &Db {
         &self.db
+    }
+}
+
+impl crate::sound::Sweep {
+    /// Whether the ONNX models are currently resident in memory.
+    #[must_use]
+    pub fn models_loaded(&self) -> bool {
+        self.models.is_some()
+    }
+
+    /// Seed already-loaded models for unload tests without decoding audio.
+    pub fn preload_models_for_test(&mut self, models: crate::sound::Models) {
+        self.models = Some(models);
+    }
+}
+
+impl crate::sound::search::SoundSearch {
+    /// Idle eviction TTL for sound search index tests.
+    #[must_use]
+    pub fn idle_evict_ttl() -> Duration {
+        crate::sound::search::IDLE_EVICT
+    }
+
+    /// Whether the sound search index is currently cached in memory.
+    #[must_use]
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
     }
 }
 

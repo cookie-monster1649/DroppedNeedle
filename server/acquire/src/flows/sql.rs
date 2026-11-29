@@ -48,10 +48,6 @@ droppedneedle_kernel::sql! {
            AND lower(COALESCE(" + (recording_mbid!("ti", "t")) + ", '')) = ?1";
     /// The quality facts of several tracks: `(id, format, bitrate, depth)`.
     family TRACK_QUALITY_IN = track_quality_in;
-    /// Release groups with an open held entry.
-    pub(crate) HELD_GROUPS = "SELECT DISTINCT lower(release_group_mbid) \
-         FROM acquire_held_entries \
-         WHERE state IN ('held', 'placing') AND release_group_mbid IS NOT NULL";
     /// Finished upgrade tasks by album, newest first within one:
     /// `(group, status, finished at)`.
     pub(crate) UPGRADE_HISTORY = "SELECT lower(release_group_mbid), status, \
@@ -66,6 +62,32 @@ droppedneedle_kernel::sql! {
     /// The oldest admin.
     pub(crate) OLDEST_ADMIN = "SELECT id FROM auth_users WHERE role = 'admin' \
          ORDER BY created_at, id LIMIT 1";
+    /// Up to 500 follow new-release feed rows discovered before `?1` (unix ms).
+    pub(crate) PRUNE_NEW_RELEASE_FEED_CHUNK = "DELETE FROM acquire_new_release_feed \
+         WHERE release_group_mbid_lower IN ( \
+           SELECT release_group_mbid_lower FROM acquire_new_release_feed \
+           WHERE discovered_at < ?1 \
+           LIMIT 500 \
+         )";
+    /// Up to 500 terminal drop-import jobs created before `?1` (unix ms) whose
+    /// items are all settled and not referenced by an open held entry. Child
+    /// `drop_import_items` rows cascade.
+    pub(crate) PRUNE_DROP_IMPORT_JOBS_CHUNK = "DELETE FROM drop_import_jobs \
+         WHERE id IN ( \
+           SELECT j.id FROM drop_import_jobs j \
+           WHERE j.status IN ('completed', 'failed') \
+             AND j.created_at < ?1 \
+             AND NOT EXISTS ( \
+               SELECT 1 FROM drop_import_items i \
+               WHERE i.job_id = j.id \
+                 AND (i.status IN ('processing', 'needs_review') \
+                      OR EXISTS ( \
+                        SELECT 1 FROM acquire_held_entries e \
+                        WHERE e.drop_item_id = i.id AND e.state IN ('held', 'placing') \
+                      )) \
+             ) \
+           LIMIT 500 \
+         )";
 }
 
 /// The quality facts of `tracks` tracks: `(id, format, bitrate, depth)`.

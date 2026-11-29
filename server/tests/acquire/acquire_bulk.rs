@@ -28,6 +28,7 @@ fn track(position: u32, recording: &str) -> AlbumTrack {
         duration_seconds: Some(200.0),
         recording_mbid: recording.to_owned(),
         release_track_mbid: format!("6d0b7a1e-0000-4000-8000-0000000001{position:02}"),
+        isrcs: Vec::new(),
     }
 }
 
@@ -55,6 +56,7 @@ fn lookup() -> Arc<FixedAlbums> {
             release_group_mbid: GROUP.to_owned(),
             artist: "Portishead".to_owned(),
             various_artists: false,
+            barcode: None,
             year: Some(1994),
             tracks: vec![
                 track(1, "6d0b7a1e-0000-4000-8000-0000000000c1"),
@@ -70,6 +72,7 @@ fn lookup() -> Arc<FixedAlbums> {
 
 /// A playlist of user `u-ada`: `(entry, title, album id, recording,
 /// library file)` in order.
+#[allow(clippy::type_complexity)]
 async fn seed_playlist(
     db: &AcquireDb,
     playlist: &'static str,

@@ -8,14 +8,18 @@
 
 use std::sync::Arc;
 
+use crate::discover::cache::{self, PageKind};
+use crate::discover::due::Due;
 use crate::discover::genre::artwork::GenreArt;
+use crate::discover::health;
 use crate::discover::home::{LiveHome, genre_names};
 use crate::discover::page::{LiveDiscover, shelves::shelf_of};
 use crate::discover::scheduler::{ArtistDetail, Feature};
 use crate::discover::sql;
 use crate::discover::{
     models::{
-        DiscoverActivityResponse, DiscoverResponse, HomeResponse, IntegrationStatus, SectionKey,
+        DiscoverActivityResponse, DiscoverHealthResponse, DiscoverResponse, HomeResponse,
+        IntegrationStatus, SectionKey,
     },
     ports::{BoxFuture, ProviderFailure},
 };
@@ -119,18 +123,21 @@ pub struct LiveContent {
     page: LiveDiscover,
     home: LiveHome,
     art: Arc<GenreArt>,
+    due: Arc<Due>,
 }
 
 impl LiveContent {
     /// Read the integration flags from `settings` and the catalog from
-    /// `db`; discover comes from `page` and home from `home`, and genre
-    /// tiles take their artwork from `art`.
+    /// `db`; discover comes from `page` and home from `home`, genre tiles
+    /// take their artwork from `art`, and the demand tick queues each
+    /// person's daily work through `due`.
     pub fn new(
         settings: IntegrationSettings,
         db: Db,
         page: LiveDiscover,
         home: LiveHome,
         art: Arc<GenreArt>,
+        due: Arc<Due>,
     ) -> Self {
         Self {
             settings,
@@ -138,6 +145,7 @@ impl LiveContent {
             page,
             home,
             art,
+            due,
         }
     }
 
@@ -207,6 +215,14 @@ impl LiveContent {
         })
     }
 
+    /// Every user's latest discover page numbers.
+    pub async fn health(&self) -> Result<DiscoverHealthResponse, ProviderFailure> {
+        let rows = cache::stored(&self.db, PageKind::Discover)
+            .await
+            .map_err(|error| ProviderFailure::failed(format!("discover health read: {error}")))?;
+        Ok(health::from_stored(rows))
+    }
+
     /// Record one discover interaction; returns the personalization cursor.
     pub fn record_activity<'a>(
         &'a self,
@@ -228,9 +244,12 @@ impl LiveContent {
         })
     }
 
-    /// One pass of the warm cycle: prune old activity and rebuild what
-    /// recent activity says is due.
+    /// One pass of the warm cycle: queue each person's daily work, prune
+    /// old activity and rebuild what recent activity says is due.
     pub fn run_due_tick(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async move { self.page.scheduler().tick().await })
+        Box::pin(async move {
+            self.due.clock_pass().await;
+            self.page.scheduler().tick().await;
+        })
     }
 }

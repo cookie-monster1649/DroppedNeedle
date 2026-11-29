@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { coverSrc, type CoverKind } from '$lib/api/covers';
+	import { coverSrc, coverSrcset, type CoverKind } from '$lib/api/covers';
 	import { useDirectRemoteImages } from '$lib/features/settings/queries/AdvancedSettingsReads.svelte';
 	import { onDestroy } from 'svelte';
 	import { lazyImage, resetLazyImage } from '$lib/media/lazyImage';
@@ -21,7 +21,9 @@
 		mbid: string;
 		alt?: string;
 		size?: 'xs' | 'sm' | 'md' | 'lg' | 'xl' | 'hero' | 'full';
+		/** The largest cover size the box may need; our own covers get smaller candidates too. */
 		requestSize?: 250 | 500 | 1200;
+		/** `sizes` for a direct AudioDB picture asked at 250; our own covers measure their box. */
 		responsiveSizes?: string;
 		lazy?: boolean;
 		/** Load at once and ahead of other images: for a page's main picture. */
@@ -54,7 +56,7 @@
 		customUrl = null,
 		remoteUrl = null,
 		imageType = 'album',
-		source = 'provider',
+		source: _source = 'provider',
 		available = true,
 		retryOnError = true,
 		transparentFallback = false,
@@ -130,38 +132,35 @@
 			? appendAudioDBSizeSuffix(remoteUrl, 'lg')
 			: null
 	);
-	let resolvedCustomUrl = $derived(customUrl === null ? null : getApiUrl(customUrl));
+	let resolvedCustomUrl = $derived(customUrl ? getApiUrl(customUrl) : null);
 
+	let hasValidMbid = $derived(isValidMbid(mbid));
 	let canonicalAlbumCoverUrl = $derived(
-		imageType === 'album' && isValidMbid(mbid)
-			? coverSrc('release-group', mbid, requestedPixels)
-			: null
-	);
-	let validMbid = $derived(source === 'local' || imageType === 'album' ? true : isValidMbid(mbid));
-	let hasSource = $derived(
-		available &&
-			((useRemoteUrl && resolvedRemoteUrl) ||
-				(imageType === 'album'
-					? canonicalAlbumCoverUrl || resolvedCustomUrl || mbid
-					: validMbid || resolvedCustomUrl))
+		imageType === 'album' && hasValidMbid ? coverSrc('release-group', mbid, requestedPixels) : null
 	);
 	let apiEndpoint: CoverKind = $derived(imageType === 'album' ? 'release-group' : 'artist');
-	let fallbackCoverUrl = $derived(coverSrc(apiEndpoint, mbid, requestedPixels));
-	let responsiveCoverUrl = $derived(
-		requestSize === 250 && responsiveSizes ? coverSrc(apiEndpoint, mbid, 500) : null
+	// Both release-group and artist cover routes serve MusicBrainz ids only:
+	// a remote or local library id belongs to its own cover route (customUrl).
+	let fallbackCoverUrl = $derived(
+		hasValidMbid ? coverSrc(apiEndpoint, mbid, requestedPixels) : null
 	);
 	let coverUrl = $derived(
 		imageType === 'album'
-			? (canonicalAlbumCoverUrl ?? resolvedCustomUrl ?? fallbackCoverUrl)
-			: (resolvedCustomUrl ?? fallbackCoverUrl)
+			? (canonicalAlbumCoverUrl ?? resolvedCustomUrl ?? fallbackCoverUrl ?? '')
+			: (resolvedCustomUrl ?? fallbackCoverUrl ?? '')
+	);
+	let hasSource = $derived(
+		available && ((useRemoteUrl && resolvedRemoteUrl && !remoteError) || Boolean(coverUrl))
 	);
 	let displayCoverUrl = $derived(warmResolvedUrl ?? coverUrl);
 	let displayCoverSrcset = $derived.by(() => {
-		if (warmResolvedUrl || !responsiveSizes) return undefined;
-		if (useRemoteUrl && resolvedRemoteUrl && responsiveRemoteUrl) {
-			return `${resolvedRemoteUrl} 250w, ${responsiveRemoteUrl} 500w`;
+		if (warmResolvedUrl) return undefined;
+		if (useRemoteUrl && resolvedRemoteUrl && !remoteError) {
+			return responsiveRemoteUrl
+				? `${resolvedRemoteUrl} 250w, ${responsiveRemoteUrl} 500w`
+				: undefined;
 		}
-		return responsiveCoverUrl ? `${coverUrl} 250w, ${responsiveCoverUrl} 500w` : undefined;
+		return coverSrcset(coverUrl);
 	});
 	let visualSourceKey = $derived(
 		useRemoteUrl && resolvedRemoteUrl && !remoteError ? resolvedRemoteUrl : coverUrl
@@ -203,10 +202,7 @@
 	});
 
 	$effect(() => {
-		const source =
-			imageType === 'album'
-				? (canonicalAlbumCoverUrl ?? resolvedCustomUrl ?? mbid)
-				: (resolvedCustomUrl ?? mbid);
+		const source = coverUrl;
 		if (source && imgElement && source !== currentSource) {
 			currentSource = source;
 			imgError = false;
@@ -354,7 +350,6 @@
 				src={BLANK_GIF}
 				data-src={displayCoverUrl}
 				data-srcset={displayCoverSrcset}
-				sizes={responsiveSizes}
 				{alt}
 				class="relative w-full h-full object-cover opacity-0 transition-opacity duration-300"
 				decoding="async"
@@ -364,20 +359,24 @@
 				onload={onImgLoad}
 			/>
 		{:else}
-			<img
-				data-testid={testId}
-				src={displayCoverUrl}
-				srcset={displayCoverSrcset}
-				sizes={responsiveSizes}
-				{alt}
-				class="relative w-full h-full object-cover transition-opacity duration-300"
-				class:opacity-0={!imgLoaded}
-				loading="eager"
-				fetchpriority={fetchPriority}
-				decoding="async"
-				onerror={onImgError}
-				onload={onImgLoad}
-			/>
+			<!-- A srcset waits for the box to be measured, so the src is not fetched first. -->
+			{#key displayCoverUrl}
+				<img
+					data-testid={testId}
+					src={displayCoverSrcset ? BLANK_GIF : displayCoverUrl}
+					data-src={displayCoverSrcset ? displayCoverUrl : undefined}
+					data-srcset={displayCoverSrcset}
+					{alt}
+					class="relative w-full h-full object-cover transition-opacity duration-300"
+					class:opacity-0={!imgLoaded}
+					loading="eager"
+					fetchpriority={fetchPriority}
+					decoding="async"
+					use:lazyImage={{ eager: true }}
+					onerror={onImgError}
+					onload={onImgLoad}
+				/>
+			{/key}
 		{/if}
 	{/if}
 </div>

@@ -18,6 +18,19 @@ function createMockSource() {
 	};
 }
 
+function createMockGain() {
+	return {
+		gain: {
+			value: 1,
+			cancelScheduledValues: vi.fn(),
+			setValueAtTime: vi.fn(),
+			linearRampToValueAtTime: vi.fn()
+		},
+		connect: vi.fn(),
+		disconnect: vi.fn()
+	};
+}
+
 function createMockAnalyser() {
 	return {
 		fftSize: 0,
@@ -32,12 +45,16 @@ function createMockAnalyser() {
 function createMockContext(
 	mockSource: ReturnType<typeof createMockSource>,
 	mockFilterFactory: () => ReturnType<typeof createMockFilter>,
-	mockAnalyser: ReturnType<typeof createMockAnalyser>
+	mockAnalyser: ReturnType<typeof createMockAnalyser>,
+	mockGainFactory: () => ReturnType<typeof createMockGain>
 ) {
 	return {
 		state: 'suspended' as string,
+		currentTime: 0,
 		destination: {},
+		addEventListener: vi.fn(),
 		createMediaElementSource: vi.fn(() => mockSource),
+		createGain: vi.fn(mockGainFactory),
 		createBiquadFilter: vi.fn(mockFilterFactory),
 		createAnalyser: vi.fn(() => mockAnalyser),
 		resume: vi.fn(() => Promise.resolve()),
@@ -47,22 +64,26 @@ function createMockContext(
 
 vi.stubGlobal('AudioContext', vi.fn());
 
-import { AudioEngine } from './audioEngine';
+import { AudioEngine, claimPlaybackSession } from './audioEngine';
+import { setAudioDecks } from './audioElement';
 
 describe('AudioEngine', () => {
 	let engine: AudioEngine;
 	let mockSource: ReturnType<typeof createMockSource>;
 	let mockFilters: ReturnType<typeof createMockFilter>[];
 	let mockAnalyser: ReturnType<typeof createMockAnalyser>;
+	let mockGains: ReturnType<typeof createMockGain>[];
 	let mockCtx: ReturnType<typeof createMockContext>;
 	const mockAudio = { src: '' } as unknown as HTMLAudioElement;
 
 	beforeEach(() => {
 		vi.clearAllMocks();
+		vi.stubGlobal('navigator', {});
 		engine = new AudioEngine();
 		mockSource = createMockSource();
 		mockFilters = [];
 		mockAnalyser = createMockAnalyser();
+		mockGains = [];
 
 		const filterFactory = () => {
 			const f = createMockFilter();
@@ -70,35 +91,99 @@ describe('AudioEngine', () => {
 			return f;
 		};
 
-		mockCtx = createMockContext(mockSource, filterFactory, mockAnalyser);
+		const gainFactory = () => {
+			const g = createMockGain();
+			mockGains.push(g);
+			return g;
+		};
+
+		mockCtx = createMockContext(mockSource, filterFactory, mockAnalyser, gainFactory);
 		vi.mocked(AudioContext).mockImplementation(function () {
 			return mockCtx as unknown as AudioContext;
 		});
 	});
 
 	describe('connect', () => {
-		it('wires one graph of 10 filters per element, rebuilding it for another', () => {
-			expect.assertions(8);
-			engine.connect(mockAudio);
+		it('wires each deck through its level and fade gains into one EQ, rebuilding it for others', () => {
+			expect.assertions(10);
+			engine.connect([mockAudio]);
 
 			expect(mockCtx.createMediaElementSource).toHaveBeenCalledWith(mockAudio);
 			expect(mockCtx.createBiquadFilter).toHaveBeenCalledTimes(10);
 			expect(mockFilters).toHaveLength(10);
-			expect(mockSource.connect).toHaveBeenCalledWith(mockFilters[0]);
+			const [level, fade] = mockGains;
+			expect(mockSource.connect).toHaveBeenCalledWith(level);
+			expect(level.connect).toHaveBeenCalledWith(fade);
+			expect(fade.connect).toHaveBeenCalledWith(mockFilters[0]);
 			expect(mockFilters[8].connect).toHaveBeenCalledWith(mockFilters[9]);
 			expect(mockFilters[9].connect).toHaveBeenCalledWith(mockCtx.destination);
 
-			engine.connect({ src: 'other' } as unknown as HTMLAudioElement);
+			engine.connect([{ src: 'other' } as unknown as HTMLAudioElement]);
 
 			expect(mockSource.disconnect).toHaveBeenCalled();
 			expect(AudioContext).toHaveBeenCalledTimes(2);
 		});
 	});
 
+	describe('audio session', () => {
+		it('claims a playback session where the browser has one', () => {
+			expect.assertions(1);
+			const audioSession = { type: 'auto' };
+			vi.stubGlobal('navigator', { audioSession });
+			claimPlaybackSession();
+			expect(audioSession.type).toBe('playback');
+		});
+
+		it('sets nothing where the browser has none, or refuses the type', () => {
+			expect.assertions(3);
+			const nav = {};
+			vi.stubGlobal('navigator', nav);
+			expect(() => claimPlaybackSession()).not.toThrow();
+			expect(nav).toEqual({});
+
+			const refusing = {
+				set type(_: string) {
+					throw new DOMException('no page', 'InvalidStateError');
+				}
+			};
+			vi.stubGlobal('navigator', { audioSession: refusing });
+			expect(() => claimPlaybackSession()).not.toThrow();
+		});
+
+		it('is not claimed by building the engine, which happens at load', () => {
+			expect.assertions(1);
+			const audioSession = { type: 'auto' };
+			vi.stubGlobal('navigator', { audioSession });
+			engine.connect([mockAudio]);
+			expect(audioSession.type).toBe('auto');
+		});
+	});
+
+	describe('a deck that starts playing', () => {
+		function deck(): HTMLAudioElement {
+			return Object.assign(new EventTarget(), { src: '' }) as unknown as HTMLAudioElement;
+		}
+
+		it('wakes an interrupted engine once and leaves a running one alone', () => {
+			expect.assertions(2);
+			const a = deck();
+			setAudioDecks([a, deck()]);
+
+			mockCtx.state = 'interrupted';
+			a.dispatchEvent(new Event('playing'));
+			expect(mockCtx.resume).toHaveBeenCalledTimes(1);
+
+			mockCtx.resume.mockClear();
+			mockCtx.state = 'running';
+			a.dispatchEvent(new Event('playing'));
+			expect(mockCtx.resume).not.toHaveBeenCalled();
+		});
+	});
+
 	describe('setBandGain', () => {
 		it('clamps gain to [-12, 12]', () => {
 			expect.assertions(2);
-			engine.connect(mockAudio);
+			engine.connect([mockAudio]);
 			engine.setBandGain(0, 20);
 			expect(mockFilters[0].gain.value).toBe(12);
 
@@ -110,7 +195,7 @@ describe('AudioEngine', () => {
 	describe('setEnabled', () => {
 		it('zeros every gain when off and restores the stored ones when on', () => {
 			expect.assertions(3);
-			engine.connect(mockAudio);
+			engine.connect([mockAudio]);
 			engine.setAllGains([5, 5, 5, 5, 5, 5, 5, 5, 5, 5]);
 			engine.setEnabled(false, [5, 5, 5, 5, 5, 5, 5, 5, 5, 5]);
 

@@ -13,6 +13,7 @@
 
 <script lang="ts">
 	import {
+		AudioLines,
 		BadgeCheck,
 		CircleAlert,
 		Disc3,
@@ -54,6 +55,7 @@
 
 	const isSoulseek = $derived(candidate.source === 'soulseek');
 	const isUsenet = $derived(candidate.source === 'usenet');
+	const isDeezer = $derived(candidate.source === 'deezer');
 	const recommended = $derived(candidate.tier === 'recommended');
 	const refusal = $derived(candidate.refusal?.[0] ?? null);
 	const noteTone = $derived(recommended ? 'text-success' : refusal ? 'text-muted' : 'text-warning');
@@ -87,7 +89,11 @@
 				: null
 	);
 	const subtitle = $derived(
-		isUsenet ? (candidate.indexer ?? 'Usenet') : (candidate.username ?? candidate.source)
+		isUsenet
+			? (candidate.indexer ?? 'Usenet')
+			: isDeezer
+				? 'Deezer'
+				: (candidate.username ?? candidate.source)
 	);
 	const fileList = $derived(
 		candidate.files
@@ -107,6 +113,8 @@
 				<Disc3 class="size-7 text-muted" />
 			{:else if isUsenet}
 				<Download class="size-7 text-muted" />
+			{:else if isDeezer}
+				<AudioLines class="size-7 text-muted" />
 			{:else}
 				<Puzzle class="size-7 text-muted" />
 			{/if}
@@ -148,8 +156,10 @@
 						class="badge badge-sm"
 						class:badge-success={recommended}
 						class:badge-error={refusal === 'quality_outside_range'}
-						class:badge-outline={refusal === 'quality_outside_range'}>{candidate.format}</span
+						class:badge-outline={refusal === 'quality_outside_range'}
 					>
+						{candidate.format}
+					</span>
 				{/if}
 				{#if scoreLabel}
 					<span

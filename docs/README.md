@@ -2,8 +2,8 @@
 
 ## Set up
 
-- [Configuration](configuration.md): environment variables, folders to persist, permissions, where each setting lives, updating.
-- [Download clients](download-clients.md): setting up slskd, SABnzbd or NZBGet with Newznab indexers or Prowlarr, and drop imports.
+- [Configuration](configuration.md): environment variables, folders to persist, permissions, where each setting lives, updating, running without Docker.
+- [Download clients](download-clients.md): setting up slskd, SABnzbd or NZBGet with Newznab indexers or Prowlarr, Deemix for Deezer, and drop imports.
 - [Bringing in an existing library](downloads.md#bringing-in-an-existing-library): the import folder, for a collection DroppedNeedle should file for you.
 - [Accounts and sign-in](accounts-and-sign-in.md): roles, single sign-on, Plex and Jellyfin sign-in, password recovery.
 - [Reverse proxy and security](reverse-proxy-and-security.md): proxy headers, base path, public address, HSTS, content-security policy.
@@ -15,10 +15,14 @@
 - [Your library](library.md): scans, formats, identification, unconfirmed matches, album organization, lyrics, ratings.
 - [Library Management](library-management.md): profiles, tags, artwork, previews and Apply, undo, editions.
 - [Requests and downloads](downloads.md): editions and single tracks, following artists, held files, upgrades, choosing a copy.
+- [Your year in review](year-in-review.md): what the page shows, what counts, and who sees it.
+- [Lists on rotation](playlists-on-rotation.md): the five playlists made from your library, how they change, keeping and copying one.
 - [Discovery](discovery.md): Home, Discover, radio, Weekly Mix, covers, Last.fm, ListenBrainz, Spotify import, music apps in depth.
+- [Install as an app](install-as-an-app.md): the web UI on a phone, tablet or computer, with its own icon and window.
 - [Connect your music app](connect-your-app.md): what to enter in Symfonium, Finamp, Feishin and other Subsonic or Jellyfin apps.
 - [Custom CSS](custom-css.md): restyling the app, and the style hooks that stay stable across releases.
 - [Troubleshooting](troubleshooting.md): common problems and their fixes.
+- [Health](health.md): what Settings > Health lists and how to fix each problem.
 
 ## Run and extend
 

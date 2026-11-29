@@ -120,5 +120,10 @@ export const ROUTE_REASONS: readonly { method: string; path: string; reason: str
 		method: 'POST',
 		path: '/api/v3/admin/bulk-requests/{run_id}/state',
 		reason: 'fork bulk-request tool driven by scripts; no page'
+	},
+	{
+		method: 'GET',
+		path: '/api/v3/admin/discover/health',
+		reason: 'admin read with no screen yet'
 	}
 ];

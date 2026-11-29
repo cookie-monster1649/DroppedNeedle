@@ -21,6 +21,8 @@ use droppedneedle_media::playback::listening::ListeningStore;
 
 use super::Catalog;
 use super::error::CatalogError;
+use crate::discover::facts::WantOrder;
+use crate::discover::listening::similar;
 
 /// Discovery section sizes the precache warms: the page defaults, so the
 /// cached answers are the ones an artist page asks for.
@@ -60,6 +62,92 @@ impl Catalog {
         })
     }
 
+    /// Identified artists and albums added or identified at or after
+    /// `since_ms` (unix ms), for automatic post-scan precache passes.
+    pub async fn precache_library_since(&self, since_ms: i64) -> Result<PrecacheLibrary, String> {
+        let artists = self
+            .local()
+            .identified_artists_since(since_ms)
+            .await
+            .map_err(|error| format!("Could not read the library's artists: {error}"))?;
+        let albums = self
+            .local()
+            .identified_albums_since(since_ms)
+            .await
+            .map_err(|error| format!("Could not read the library's albums: {error}"))?;
+        Ok(PrecacheLibrary {
+            artists: artists
+                .into_iter()
+                .map(|(mbid, name)| LibraryArtist { mbid, name })
+                .collect(),
+            albums: albums
+                .into_iter()
+                .map(|(release_group_mbid, title, artist_name)| LibraryAlbum {
+                    release_group_mbid,
+                    title,
+                    artist_name,
+                })
+                .collect(),
+        })
+    }
+
+    /// Whether each artist's MusicBrainz page data (detail + release groups)
+    /// is held, checked in two batched cache reads.
+    async fn artist_pages_held(&self, artists: &[LibraryArtist]) -> Vec<bool> {
+        let detail_keys: Vec<_> = artists
+            .iter()
+            .map(|artist| self.artist_detail_key(&artist.mbid))
+            .collect();
+        let group_keys: Vec<_> = artists
+            .iter()
+            .map(|artist| self.release_groups_key(&artist.mbid))
+            .collect();
+        let cache = self.upstream().cache();
+        let details = cache
+            .peek_many::<super::artist::ArtistDetail>(&detail_keys)
+            .await;
+        let groups = cache
+            .peek_many::<super::artist::ReleaseGroupList>(&group_keys)
+            .await;
+        details
+            .into_iter()
+            .zip(groups)
+            .map(|(d, g)| d.is_some() && g.is_some())
+            .collect()
+    }
+
+    /// Whether each album's MusicBrainz release-group detail is held, checked
+    /// in one batched cache read.
+    async fn album_pages_held(&self, albums: &[LibraryAlbum]) -> Vec<bool> {
+        let keys: Vec<_> = albums
+            .iter()
+            .map(|album| self.group_key(&album.release_group_mbid))
+            .collect();
+        self.upstream()
+            .cache()
+            .peek_many::<super::album::GroupDetail>(&keys)
+            .await
+            .into_iter()
+            .map(|entry| entry.is_some())
+            .collect()
+    }
+
+    /// Whether each artist's TheAudioDB answer is held, checked in one
+    /// batched cache read.
+    async fn audiodb_artists_held(&self, artists: &[LibraryArtist]) -> Vec<bool> {
+        let keys: Vec<_> = artists
+            .iter()
+            .map(|artist| self.audiodb_artist_key(&artist.mbid))
+            .collect();
+        self.upstream()
+            .cache()
+            .peek_many::<super::models::ArtistImages>(&keys)
+            .await
+            .into_iter()
+            .map(|entry| entry.is_some())
+            .collect()
+    }
+
     /// Whether the artist page's MusicBrainz data is held, fresh or stale:
     /// a visit refreshes a stale page, so the precache fills only what is
     /// missing.
@@ -79,11 +167,25 @@ impl Catalog {
     }
 
     /// Fetch and cache the artist's discovery sections as `user_id` sees
-    /// them, from `source`.
-    async fn warm_artist_discovery(&self, user_id: &str, mbid: &str, source: ListenSource) {
+    /// them, from `source`; similar artists only `with_similar`, as
+    /// ListenBrainz's lists are kept facts the refresh job reads.
+    async fn warm_artist_discovery(
+        &self,
+        user_id: &str,
+        mbid: &str,
+        source: ListenSource,
+        with_similar: bool,
+    ) {
         let source = Some(source);
         let (similar, songs, albums) = tokio::join!(
-            self.similar_artists(user_id, mbid, SIMILAR_COUNT, source, BACKGROUND),
+            async {
+                if !with_similar {
+                    return Ok(());
+                }
+                self.similar_artists(user_id, mbid, SIMILAR_COUNT, source, BACKGROUND)
+                    .await
+                    .map(|_| ())
+            },
             self.top_songs(user_id, mbid, TOP_SONGS_COUNT, source, BACKGROUND),
             self.top_albums(user_id, mbid, TOP_ALBUMS_COUNT, source, BACKGROUND),
         );
@@ -150,7 +252,8 @@ impl Catalog {
     /// Wikidata link leads to. A page reads TheAudioDB from the cache only
     /// and queues a fill on a miss, so a cold page asks neither MusicBrainz
     /// nor TheAudioDB when Wikidata knows the MBID; background work asks
-    /// TheAudioDB directly.
+    /// TheAudioDB directly only with a custom API key, and otherwise reuses
+    /// any cached TheAudioDB answer.
     pub async fn artist_image_candidates(
         &self,
         mbid: &str,
@@ -171,7 +274,6 @@ impl Catalog {
             }
             return candidates;
         }
-        let mut detail = None;
         if priority.is_user_facing() {
             let cached = self.page_artist_images(mbid, mbid).await;
             if let Some(thumb) = cached.and_then(|images| images.thumb_url) {
@@ -181,29 +283,33 @@ impl Catalog {
                 return candidates;
             }
         } else {
-            let found = match self.artist_detail(mbid, priority).await {
-                Ok(Some(found)) => found,
-                Ok(None) => return ArtistImageCandidates::default(),
-                Err(error) => return musicbrainz_unavailable(mbid, &error),
-            };
-            match self
-                .artist_images_lookup(&found.mbid, &found.name, priority)
-                .await
-            {
-                Some(images) => {
-                    if let Some(thumb) = images.and_then(|images| images.thumb_url) {
-                        candidates
-                            .images
-                            .push(ArtistImageCandidate::uncredited(thumb));
-                        return candidates;
+            let advanced = self.upstream().settings().advanced();
+            if self.upstream().audiodb(&advanced).is_some() {
+                if has_custom_audiodb_key(&advanced) {
+                    match self.artist_images_lookup(mbid, "", priority).await {
+                        Some(images) => {
+                            if let Some(thumb) = images.and_then(|images| images.thumb_url) {
+                                candidates
+                                    .images
+                                    .push(ArtistImageCandidate::uncredited(thumb));
+                                return candidates;
+                            }
+                        }
+                        None => candidates.incomplete = true,
                     }
+                } else if let Some(thumb) = self
+                    .cached_artist_images(mbid)
+                    .await
+                    .and_then(|images| images.thumb_url)
+                {
+                    candidates
+                        .images
+                        .push(ArtistImageCandidate::uncredited(thumb));
+                    return candidates;
                 }
-                None => candidates.incomplete = true,
             }
-            detail = Some(found);
         }
-        let canonical = detail.as_ref().map_or(mbid, |found| found.mbid.as_str());
-        match self.wikidata_artist_pictures(canonical, priority).await {
+        match self.wikidata_artist_pictures(mbid, priority).await {
             WikidataPictures::Matched { images, failed } => {
                 candidates.images = images;
                 candidates.incomplete |= failed;
@@ -211,28 +317,29 @@ impl Catalog {
             }
             WikidataPictures::NoMatch { failed } => candidates.incomplete |= failed,
         }
-        let detail = match detail {
-            Some(found) => found,
-            None => match self.artist_detail(mbid, priority).await {
-                Ok(Some(found)) => {
-                    // A merged MBID: TheAudioDB's answer is kept under the
-                    // artist's current one.
-                    if found.mbid != mbid
-                        && let Some(thumb) = self
-                            .cached_artist_images(&found.mbid)
-                            .await
-                            .and_then(|images| images.thumb_url)
-                    {
-                        candidates
-                            .images
-                            .push(ArtistImageCandidate::uncredited(thumb));
-                        return candidates;
-                    }
-                    found
+        if !priority.is_user_facing() && !self.has_background_mb_budget().await {
+            candidates.incomplete = true;
+            return candidates;
+        }
+        let detail = match self.artist_detail(mbid, priority).await {
+            Ok(Some(found)) => {
+                // A merged MBID: TheAudioDB's answer is kept under the
+                // artist's current one.
+                if found.mbid != mbid
+                    && let Some(thumb) = self
+                        .cached_artist_images(&found.mbid)
+                        .await
+                        .and_then(|images| images.thumb_url)
+                {
+                    candidates
+                        .images
+                        .push(ArtistImageCandidate::uncredited(thumb));
+                    return candidates;
                 }
-                Ok(None) => return candidates,
-                Err(error) => return musicbrainz_unavailable(mbid, &error),
-            },
+                found
+            }
+            Ok(None) => return candidates,
+            Err(error) => return musicbrainz_unavailable(mbid, &error),
         };
         let biography = self.biography(&detail, priority).await;
         // A failed portrait lookup keeps the short outage marker.
@@ -310,17 +417,21 @@ impl Catalog {
 
     /// Fetch and cache TheAudioDB's answer for an artist at background
     /// priority. True when it names a thumbnail. Safe to repeat: a cached
-    /// answer is not asked again.
+    /// answer is not asked again, and MusicBrainz is only consulted when
+    /// AudioDB is enabled and name-search fallback actually needs the name.
     pub async fn fill_artist_images(&self, mbid: &str) -> bool {
-        let detail = match self.artist_detail(mbid, BACKGROUND).await {
-            Ok(Some(detail)) => detail,
-            Ok(None) => return false,
-            Err(error) => {
-                tracing::debug!(artist = mbid, %error, "AudioDB fill: MusicBrainz unavailable");
-                return false;
-            }
-        };
-        self.artist_images_lookup(&detail.mbid, &detail.name, BACKGROUND)
+        let advanced = self.upstream().settings().advanced();
+        if self.upstream().audiodb(&advanced).is_none() {
+            return false;
+        }
+        let cache = self.upstream().cache();
+        if cache.fresh(&self.audiodb_artist_key(mbid)).await {
+            return self
+                .cached_artist_images(mbid)
+                .await
+                .is_some_and(|images| images.thumb_url.is_some());
+        }
+        self.artist_images_lookup(mbid, "", BACKGROUND)
             .await
             .flatten()
             .is_some_and(|images| images.thumb_url.is_some())
@@ -430,6 +541,27 @@ impl CatalogPrecache {
         *known = Some((user_id.to_owned(), access));
         access
     }
+
+    /// Want `artist_mbid`'s similar-artist list and its neighbours' counts
+    /// for the kept facts' refresh, which reads them under the daily
+    /// ceiling: the precache itself reads no list. True when ListenBrainz
+    /// answers the section, so nothing more is read for it here.
+    async fn warm_similar(&self, artist_mbid: &str) -> bool {
+        if self.catalog.upstream().listenbrainz().is_none() {
+            return false;
+        }
+        let artist = [artist_mbid.to_owned()];
+        let (facts, cache) = (self.catalog.facts(), self.catalog.upstream().cache());
+        similar::want(facts, cache, &artist, WantOrder::Library).await;
+        true
+    }
+}
+
+/// Whether the configured AudioDB API key is a personal/paid key rather than
+/// empty or one of TheAudioDB's shared public free keys (`1`, `2`, `123`).
+fn has_custom_audiodb_key(settings: &AdvancedSettings) -> bool {
+    let key = settings.audiodb_api_key.expose().trim();
+    !key.is_empty() && !matches!(key, "1" | "2" | "123")
 }
 
 impl PrecacheSources for CatalogPrecache {
@@ -444,6 +576,7 @@ impl PrecacheSources for CatalogPrecache {
             });
         PrecacheTuning {
             audiodb_enabled: settings.audiodb_enabled,
+            audiodb_custom_key: has_custom_audiodb_key(&settings),
             ..PrecacheTuning::default()
         }
     }
@@ -456,10 +589,30 @@ impl PrecacheSources for CatalogPrecache {
         })
     }
 
+    fn library_since(&self, since_ms: i64) -> BoxFuture<'_, Result<PrecacheLibrary, String>> {
+        Box::pin(async move {
+            *self.access.lock().await = None;
+            self.catalog.precache_library_since(since_ms).await
+        })
+    }
+
     fn artist_cached<'a>(&'a self, artist: &'a LibraryArtist) -> BoxFuture<'a, bool> {
         Box::pin(async move {
             self.catalog.artist_page_cached(&artist.mbid).await
                 && self.artwork.artist_image_cached(&artist.mbid).await
+        })
+    }
+
+    fn uncached_artists<'a>(&'a self, artists: &'a [LibraryArtist]) -> BoxFuture<'a, Vec<usize>> {
+        Box::pin(async move {
+            let pages = self.catalog.artist_pages_held(artists).await;
+            let mut needed = Vec::new();
+            for (index, (artist, page_held)) in artists.iter().zip(pages).enumerate() {
+                if !page_held || !self.artwork.artist_image_cached(&artist.mbid).await {
+                    needed.push(index);
+                }
+            }
+            needed
         })
     }
 
@@ -490,8 +643,9 @@ impl PrecacheSources for CatalogPrecache {
     fn warm_discovery<'a>(&'a self, user_id: &'a str, artist_mbid: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let source = self.run_access(user_id).await.source();
+            let similar_wanted = self.warm_similar(artist_mbid).await;
             self.catalog
-                .warm_artist_discovery(user_id, artist_mbid, source)
+                .warm_artist_discovery(user_id, artist_mbid, source, !similar_wanted)
                 .await;
         })
     }
@@ -505,6 +659,24 @@ impl PrecacheSources for CatalogPrecache {
                     .artwork
                     .release_group_cover_cached(&album.release_group_mbid)
                     .await
+        })
+    }
+
+    fn uncached_albums<'a>(&'a self, albums: &'a [LibraryAlbum]) -> BoxFuture<'a, Vec<usize>> {
+        Box::pin(async move {
+            let pages = self.catalog.album_pages_held(albums).await;
+            let mut needed = Vec::new();
+            for (index, (album, page_held)) in albums.iter().zip(pages).enumerate() {
+                if !page_held
+                    || !self
+                        .artwork
+                        .release_group_cover_cached(&album.release_group_mbid)
+                        .await
+                {
+                    needed.push(index);
+                }
+            }
+            needed
         })
     }
 
@@ -522,16 +694,41 @@ impl PrecacheSources for CatalogPrecache {
                             .await;
                     }
                 },
-                self.artwork.warm_release_group_cover(
-                    &album.release_group_mbid,
-                    droppedneedle_providers::RequestPriority::BackgroundSync
-                ),
+                async {
+                    if !self
+                        .artwork
+                        .release_group_cover_cached(&album.release_group_mbid)
+                        .await
+                    {
+                        self.artwork
+                            .warm_release_group_cover(
+                                &album.release_group_mbid,
+                                droppedneedle_providers::RequestPriority::BackgroundSync,
+                            )
+                            .await;
+                    }
+                },
             );
         })
     }
 
     fn audiodb_artist_cached<'a>(&'a self, artist: &'a LibraryArtist) -> BoxFuture<'a, bool> {
         Box::pin(self.catalog.artist_images_known(&artist.mbid))
+    }
+
+    fn uncached_audiodb_artists<'a>(
+        &'a self,
+        artists: &'a [LibraryArtist],
+    ) -> BoxFuture<'a, Vec<usize>> {
+        Box::pin(async move {
+            self.catalog
+                .audiodb_artists_held(artists)
+                .await
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, held)| (!held).then_some(index))
+                .collect()
+        })
     }
 
     fn warm_audiodb_artist<'a>(&'a self, artist: &'a LibraryArtist) -> BoxFuture<'a, ()> {

@@ -15,7 +15,7 @@ use droppedneedle_auth::users::UsersDeps;
 
 use crate::{
     artwork as art, collections, discover, enrichment, local, lyrics, metadata, search, version,
-    wrapped, youtube,
+    wrapped, year, youtube,
 };
 
 /// Everything `create_app` needs to mount the catalog routes, built once.
@@ -42,6 +42,8 @@ pub struct CatalogSetup {
     pub artwork: art::ArtworkService,
     /// Saved YouTube links.
     pub youtube: youtube::YouTubeLinks,
+    /// Each person's year in review.
+    pub year: year::YearReviews,
 }
 
 /// What the catalog takes from the other areas, built before it.
@@ -62,11 +64,23 @@ pub struct CatalogPorts {
     pub download_readiness: Arc<dyn discover::content::DownloadReadiness>,
     /// Where discover, home and genre pages queue their image warm.
     pub cover_warm: art::warm::CoverWarm,
+    /// The jobs table discover queues each person's background work on.
+    pub jobs: droppedneedle_kernel::jobs::queue::JobQueue,
+    /// The app's one playback store, for forgetting how a person's plays
+    /// ended.
+    pub playback: Arc<droppedneedle_media::playback::sqlite::PlaybackStore>,
+    /// The app's one listening history store, for forgetting a person's
+    /// imported history.
+    pub history: Arc<droppedneedle_media::history::HistoryStore>,
+    /// The search over how the library's tracks sound, for radio.
+    pub sound: droppedneedle_library::sound::SoundSearch,
 }
 
 /// The cover and artist image service: local and Cover Art Archive art
 /// through the disk cache, and artist images named by `artists` (the
 /// catalog). The library plans covers through it before the bundle exists.
+/// Without a fixed bound the cache is sized to the library's albums and
+/// the room on the cache folder's volume.
 pub fn artwork(
     platform: &droppedneedle_kernel::platform::Platform,
     inputs: &CatalogInputs,
@@ -74,12 +88,22 @@ pub fn artwork(
 ) -> art::ArtworkService {
     use art::{ArtworkService, cache::ArtworkCache, local::LocalArtwork};
 
+    let covers = inputs.covers_dir.clone();
+    let clock = Arc::clone(&platform.clock);
+    let cache = match inputs.cover_cache_max_bytes {
+        Some(max_bytes) => ArtworkCache::new(covers, max_bytes, clock),
+        None => {
+            let volume = covers.parent().unwrap_or(&covers).to_owned();
+            ArtworkCache::sized_to_library(
+                covers,
+                crate::local::store::LocalCatalog::new(platform.db.clone()),
+                volume,
+                clock,
+            )
+        }
+    };
     ArtworkService::new(
-        ArtworkCache::new(
-            inputs.covers_dir.clone(),
-            inputs.cover_cache_max_bytes,
-            Arc::clone(&platform.clock),
-        ),
+        cache,
         LocalArtwork::new(platform.db.clone()),
         // Fork: stand-in ids take their source's cover.
         Arc::new(art::source_covers::SourceCovers::new(
@@ -119,6 +143,10 @@ impl CatalogSetup {
             library_files,
             download_readiness,
             cover_warm,
+            jobs,
+            playback,
+            history,
+            sound,
         } = ports;
         let discover = discover::wiring::production_deps(
             discover::wiring::DiscoverInputs {
@@ -132,7 +160,12 @@ impl CatalogSetup {
                 clock: Arc::clone(&platform.clock),
                 download_readiness,
                 warm: cover_warm,
+                jobs,
                 remotes,
+                playback,
+                history,
+                sound,
+                collections: collections.clone(),
             },
             settings,
         );
@@ -145,7 +178,7 @@ impl CatalogSetup {
                 build_date: platform.config.build_date.clone(),
             },
         )));
-        let wrapped = wrapped_state(&users, settings, inputs);
+        let wrapped = wrapped_state(&users, settings, catalog.upstream().cache().clone(), inputs);
         let local = library_deps(
             catalog.local().clone(),
             catalog.clone(),
@@ -153,6 +186,7 @@ impl CatalogSetup {
             enrichment.lyrics,
             library_files,
             artwork.clone(),
+            Arc::clone(&platform.clock),
         );
         // Saved links search through discover's YouTube client, so both
         // spend from one daily budget.
@@ -162,6 +196,11 @@ impl CatalogSetup {
             catalog.clone(),
             ids,
             clock,
+        );
+        let year = year::YearReviews::new(
+            Arc::clone(&platform.clock),
+            server_zone(platform.config.timezone.as_deref()),
+            local.clone(),
         );
         let search = search::SearchDeps::new(
             search::service::SearchService::new(db.clone(), catalog.clone()),
@@ -178,22 +217,26 @@ impl CatalogSetup {
             version,
             wrapped,
             youtube,
+            year,
         }
     }
 
     /// Start catalog's loops on `supervisor`: linking playlist entries to
-    /// the library as albums land.
+    /// the library as albums land, and queueing each active person's lists
+    /// on rotation.
     pub fn start_loops(
         &self,
         supervisor: &droppedneedle_kernel::jobs::Supervisor,
     ) -> Result<(), droppedneedle_kernel::jobs::AlreadyRunning> {
-        collections::library_links::start(&self.collections, supervisor)
+        collections::library_links::start(&self.collections, supervisor)?;
+        collections::rotation::job::start(&self.collections, supervisor)
     }
 }
 
 /// The library reads: the one local catalog, and tags and lyrics read
 /// from the files first, then the `online` lyrics while their switch is
-/// on. `covers` says which covers are known missing.
+/// on. `covers` says which covers are known missing; the player apps'
+/// lyrics lookups are counted on `clock`.
 fn library_deps(
     catalog: local::store::LocalCatalog,
     releases: metadata::Catalog,
@@ -201,9 +244,15 @@ fn library_deps(
     online: Arc<dyn lyrics::OnlineLyricsSource>,
     files: droppedneedle_media::stream::local_files::LibraryFiles,
     covers: art::ArtworkService,
+    clock: Arc<dyn droppedneedle_kernel::clock::Clock>,
 ) -> local::LibraryDeps {
     local::LibraryDeps {
-        lyrics: Arc::new(lyrics::LyricsService::new(catalog.clone(), files, online)),
+        lyrics: Arc::new(lyrics::LyricsService::new(
+            catalog.clone(),
+            files,
+            online,
+            clock,
+        )),
         catalog,
         upgrade_policy: settings.live(),
         covers,
@@ -211,12 +260,38 @@ fn library_deps(
     }
 }
 
+/// The server's time zone for the year in review, resolved once from `TZ`
+/// (else the host's zone), UTC when it does not resolve. It answers under
+/// its IANA name, else the `TZ` text. A host zone with neither (a copied
+/// `/etc/localtime`) has no name to give, so the review counts in UTC.
+fn server_zone(configured: Option<&str>) -> year::ServerZone {
+    use jiff::tz::TimeZone;
+
+    let zone = droppedneedle_library::settings::resolve_zone(configured).unwrap_or_else(|error| {
+        tracing::warn!(
+            timezone = configured.unwrap_or("system"),
+            %error,
+            "time zone not found; the year in review counts in UTC"
+        );
+        TimeZone::UTC
+    });
+    let name = zone.iana_name().or(configured).map(str::to_owned);
+    match name {
+        Some(name) => year::ServerZone::new(zone, name),
+        None => {
+            tracing::warn!("the host's time zone has no name; the year in review counts in UTC");
+            year::ServerZone::new(TimeZone::UTC, "UTC".to_owned())
+        }
+    }
+}
+
 /// What the catalog takes from the composition root beyond the database.
 pub struct CatalogInputs {
     /// Root of the cover cache (`<cache_dir>/covers`).
     pub covers_dir: std::path::PathBuf,
-    /// Size bound of the cover cache in bytes.
-    pub cover_cache_max_bytes: u64,
+    /// Fixed size bound of the cover cache in bytes; `None` sizes it to
+    /// the library.
+    pub cover_cache_max_bytes: Option<u64>,
     /// The factory's shared client.
     pub http: reqwest::Client,
     /// Shared provider limiters.
@@ -234,6 +309,7 @@ pub struct CatalogInputs {
 fn wrapped_state(
     users: &UsersDeps,
     settings: &droppedneedle_kernel::runtime_config::ConfigStore,
+    cache: droppedneedle_providers::ProviderCacheStore,
     inputs: CatalogInputs,
 ) -> wrapped::WrappedState {
     use wrapped::{ConfigWrappedKey, WrappedData, WrappedState, listenbrainz::ListenBrainzWrapped};
@@ -242,6 +318,7 @@ fn wrapped_state(
         users.users.clone(),
         inputs.listening,
         inputs.providers.listenbrainz.clone(),
+        cache,
         settings.live(),
         Arc::clone(&users.clock),
     ));

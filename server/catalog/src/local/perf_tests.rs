@@ -263,6 +263,27 @@ async fn explain_outer(db: &Db, text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The plan lines of `text` outside its correlated subqueries, every
+/// parameter bound NULL.
+async fn explain_uncorrelated(db: &Db, text: &str) -> Vec<String> {
+    let binds = vec![Value::Null; text.matches('?').count()];
+    let lines: Vec<(i64, i64, String)> =
+        fetch(db, &format!("EXPLAIN QUERY PLAN {text}"), binds, |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(3)?))
+        })
+        .await;
+    let mut inside: Vec<i64> = Vec::new();
+    let mut kept = Vec::new();
+    for (id, parent, line) in lines {
+        if line.starts_with("CORRELATED") || inside.contains(&parent) {
+            inside.push(id);
+        } else {
+            kept.push(line);
+        }
+    }
+    kept
+}
+
 /// Every track sort.
 const TRACK_SORTS: [TrackSort; 5] = [
     TrackSort::Title,
@@ -300,25 +321,25 @@ const ALBUM_RECORDS: [&str; 4] = [
     "AlbumRecord { id: \"al5\", title: \"100% \\\"Live\\\" _Unplugged_ 'Encore'\", \
      artist_name: \"Boreal\", artist_id: \"a2\", release_group_mbid: None, release_mbid: None, \
      artist_mbid: None, linked: false, guess_contradicted: false, provider_linked: false, track_count: 2, total_duration_seconds: 385.0, \
-     total_size_bytes: 4000000, format: Some(\"opus\"), year: Some(1987), \
+     total_size_bytes: 4000000, format: Some(\"opus\"), bit_rate: None, year: Some(1987), \
      is_compilation: false, cover_available: false, art_version: None, date_added: Some(1800.0), \
      contribution_id: None, contribution_state: None }",
     "AlbumRecord { id: \"al1\", title: \"First Light\", artist_name: \"Aurora\", \
      artist_id: \"a1\", release_group_mbid: Some(\"rg1\"), release_mbid: Some(\"r1\"), \
      artist_mbid: Some(\"m1\"), linked: true, guess_contradicted: false, provider_linked: false, track_count: 2, total_duration_seconds: 400.0, \
-     total_size_bytes: 8000000, format: Some(\"flac\"), year: Some(1994), \
+     total_size_bytes: 8000000, format: Some(\"flac\"), bit_rate: None, year: Some(1994), \
      is_compilation: false, cover_available: true, art_version: Some(1), date_added: Some(1000.0), \
      contribution_id: None, contribution_state: None }",
     "AlbumRecord { id: \"al3\", title: \"Lone Peak\", artist_name: \"Boreal\", \
      artist_id: \"a2\", release_group_mbid: None, release_mbid: None, artist_mbid: None, \
      linked: false, guess_contradicted: false, provider_linked: false, track_count: 2, total_duration_seconds: 430.0, \
-     total_size_bytes: 6000000, format: Some(\"flac\"), year: Some(1994), \
+     total_size_bytes: 6000000, format: Some(\"flac\"), bit_rate: None, year: Some(1994), \
      is_compilation: false, cover_available: false, art_version: None, date_added: Some(1500.0), \
      contribution_id: None, contribution_state: None }",
     "AlbumRecord { id: \"al2\", title: \"Second Dawn\", artist_name: \"Aurora\", \
      artist_id: \"a1\", release_group_mbid: None, release_mbid: None, \
      artist_mbid: Some(\"m1\"), linked: false, guess_contradicted: false, provider_linked: false, track_count: 1, total_duration_seconds: 180.0, \
-     total_size_bytes: 3000000, format: Some(\"mp3\"), year: Some(2001), \
+     total_size_bytes: 3000000, format: Some(\"mp3\"), bit_rate: None, year: Some(2001), \
      is_compilation: false, cover_available: false, art_version: None, date_added: Some(2000.0), \
      contribution_id: None, contribution_state: None }",
 ];
@@ -336,7 +357,10 @@ async fn walk_albums(
     limit: u64,
     seed: u32,
 ) -> (Vec<String>, Vec<u64>) {
-    let mut after = After { seed, key: None };
+    let mut after = After {
+        seed,
+        ..After::default()
+    };
     let (mut ids, mut totals) = (Vec::new(), Vec::new());
     loop {
         let page = fixture
@@ -424,6 +448,126 @@ async fn album_pages_match_the_fixture() {
         .map(|album| format!("{album:?}"))
         .collect();
     assert_eq!(records, ALBUM_RECORDS);
+}
+
+/// An album's primary bitrate is the rounded average of indexed tracks in
+/// its primary format with a positive bitrate: CBR stays exact, VBR
+/// rounds, other codecs never leak across a mixed album, and NULL, 0 and
+/// non-indexed tracks are ignored.
+#[tokio::test]
+async fn album_primary_bitrate_averages_primary_format_positive_bitrates() {
+    let fixture = seed_small().await;
+    let mut batch = String::from(
+        "INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, \
+         album_artist_name, album_artist_name_folded, album_artist_id, year, \
+         grouping_source, created_at, updated_at) VALUES ",
+    );
+    let albums = [
+        ("br-cbr", "CBR Album"),
+        ("br-vbr-up", "VBR Up"),
+        ("br-vbr-down", "VBR Down"),
+        ("br-mixed", "Mixed Primary"),
+        ("br-mixed-null", "Mixed No Bitrate"),
+        ("br-zero-null", "Zero And Null"),
+        ("br-ignore-zero", "Ignore Zero"),
+        ("br-m4a-alac", "AAC And ALAC"),
+    ];
+    for (idx, (id, title)) in albums.iter().enumerate() {
+        if idx > 0 {
+            batch.push_str(", ");
+        }
+        let folded = fold_text(title);
+        batch.push_str(&format!(
+            "('{id}', 'r1', 'g-{id}', '{title}', '{folded}', 'Aurora', 'aurora', 'a1', \
+             2020, 'automatic', 3000000, 3000000)"
+        ));
+    }
+    batch.push_str(
+        ";\nINSERT INTO local_tracks (\
+        id, local_album_id, root_id, file_path, relative_path, path_hash, \
+        file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, \
+        artist_name, artist_name_folded, album_title, album_title_folded, \
+        album_artist_name, album_artist_name_folded, disc_number, track_number, \
+        year, duration_seconds, file_format, bit_rate, bit_depth, availability, \
+        ingest_source, imported_at, membership_source) VALUES ",
+    );
+    let tracks: &[BitrateTrack] = &[
+        // CBR: all 320 -> 320
+        ("br-cbr", "mp3", Some(320), None, "indexed"),
+        ("br-cbr", "mp3", Some(320), None, "indexed"),
+        ("br-cbr", "mp3", Some(320), None, "indexed"),
+        // VBR rounding up: (192 + 256 + 256) / 3 = 234.67 -> 235
+        ("br-vbr-up", "mp3", Some(192), None, "indexed"),
+        ("br-vbr-up", "mp3", Some(256), None, "indexed"),
+        ("br-vbr-up", "mp3", Some(256), None, "indexed"),
+        // VBR rounding down: (192 + 192 + 256) / 3 = 213.33 -> 213
+        ("br-vbr-down", "mp3", Some(192), None, "indexed"),
+        ("br-vbr-down", "mp3", Some(192), None, "indexed"),
+        ("br-vbr-down", "mp3", Some(256), None, "indexed"),
+        // Mixed: 3 MP3 (192, 256, 320 -> 256) + 2 FLAC (980) -> MP3 / 256
+        ("br-mixed", "mp3", Some(192), None, "indexed"),
+        ("br-mixed", "mp3", Some(256), None, "indexed"),
+        ("br-mixed", "mp3", Some(320), None, "indexed"),
+        ("br-mixed", "flac", Some(980), Some(16), "indexed"),
+        ("br-mixed", "flac", Some(980), Some(16), "indexed"),
+        // Mixed where primary format has no positive bitrates -> MP3 / None
+        ("br-mixed-null", "mp3", None, None, "indexed"),
+        ("br-mixed-null", "mp3", Some(0), None, "indexed"),
+        ("br-mixed-null", "mp3", None, None, "indexed"),
+        ("br-mixed-null", "flac", Some(980), Some(16), "indexed"),
+        ("br-mixed-null", "flac", Some(980), Some(16), "indexed"),
+        // Only NULL and 0 -> None
+        ("br-zero-null", "mp3", None, None, "indexed"),
+        ("br-zero-null", "mp3", Some(0), None, "indexed"),
+        // NULL, 0 and missing ignored alongside positive values: (256 + 320) / 2 = 288
+        ("br-ignore-zero", "mp3", None, None, "indexed"),
+        ("br-ignore-zero", "mp3", Some(0), None, "indexed"),
+        ("br-ignore-zero", "mp3", Some(256), None, "indexed"),
+        ("br-ignore-zero", "mp3", Some(320), None, "indexed"),
+        ("br-ignore-zero", "mp3", Some(64), None, "missing"),
+        // AAC (m4a, no bit_depth) kept apart from ALAC (m4a, bit_depth set)
+        ("br-m4a-alac", "m4a", Some(256), None, "indexed"),
+        ("br-m4a-alac", "m4a", Some(256), None, "indexed"),
+        ("br-m4a-alac", "m4a", Some(950), Some(16), "indexed"),
+    ];
+    for (idx, (album_id, format, bit_rate, bit_depth, availability)) in tracks.iter().enumerate() {
+        if idx > 0 {
+            batch.push_str(", ");
+        }
+        let br = bit_rate.map_or_else(|| "NULL".to_owned(), |v| v.to_string());
+        let bd = bit_depth.map_or_else(|| "NULL".to_owned(), |v| v.to_string());
+        batch.push_str(&format!(
+            "('br-t{idx}', '{album_id}', 'r1', '/m/br-{idx}.{format}', 'br-{idx}.{format}', \
+             'h-br-{idx}', 1000000, 1, 's-br-{idx}', 'Track {idx}', 'track {idx}', \
+             'Aurora', 'aurora', '{album_id}', '{album_id}', 'Aurora', 'aurora', \
+             1, {}, 2020, 180.0, '{format}', {br}, {bd}, '{availability}', \
+             'scan', 3000000, 'automatic')",
+            idx + 1
+        ));
+    }
+    batch.push(';');
+    write_batch(&fixture, "seed bitrate albums", batch).await;
+
+    let expected: &[(&str, &str, Option<i64>)] = &[
+        ("br-cbr", "mp3", Some(320)),
+        ("br-vbr-up", "mp3", Some(235)),
+        ("br-vbr-down", "mp3", Some(213)),
+        ("br-mixed", "mp3", Some(256)),
+        ("br-mixed-null", "mp3", None),
+        ("br-zero-null", "mp3", None),
+        ("br-ignore-zero", "mp3", Some(288)),
+        ("br-m4a-alac", "m4a", Some(256)),
+    ];
+    for &(id, format, bit_rate) in expected {
+        let album = fixture
+            .catalog
+            .get_album(id)
+            .await
+            .expect("reads album")
+            .expect("album exists");
+        assert_eq!(album.format.as_deref(), Some(format), "album {id} format");
+        assert_eq!(album.bit_rate, bit_rate, "album {id} bit_rate");
+    }
 }
 
 /// A filtered player total runs its count once per catalog revision: a
@@ -753,7 +897,10 @@ async fn walk_tracks(
     limit: u64,
     seed: u32,
 ) -> Vec<String> {
-    let mut after = After { seed, key: None };
+    let mut after = After {
+        seed,
+        ..After::default()
+    };
     let mut ids = Vec::new();
     loop {
         let page = fixture
@@ -1259,6 +1406,11 @@ async fn assert_hot_plans(db: &Db) {
             "idx_local_albums_created",
         ),
         (
+            "newest albums at a position",
+            sql::album_key_at(AlbumSort::DateAdded, true, false),
+            "idx_local_albums_created",
+        ),
+        (
             "recently added",
             sql::RECENT_ALBUM_IDS.text().to_owned(),
             "idx_local_albums_created",
@@ -1285,11 +1437,102 @@ async fn assert_hot_plans(db: &Db) {
         );
     }
 
+    // A page at a position reads the key there on the order's own index,
+    // and a letter index counts along it: neither sorts the list, and a
+    // track walk tests for retired albums once, on their index, never by
+    // scanning the albums or the tracks.
+    for (name, text, index) in [
+        (
+            "tracks by title at a position",
+            sql::track_key_at_like(TrackSort::Title, false, false),
+            "idx_local_tracks_availability_title",
+        ),
+        (
+            "tracks by artist at a position",
+            sql::track_key_at_like(TrackSort::Artist, false, false),
+            "idx_local_tracks_artist_order",
+        ),
+        (
+            "tracks by album at a position",
+            sql::track_key_at_like(TrackSort::Album, false, false),
+            "idx_local_tracks_album_order_folded",
+        ),
+        (
+            "newest tracks at a position",
+            sql::track_key_at_like(TrackSort::DateAdded, true, false),
+            "idx_local_tracks_recent",
+        ),
+        (
+            "track letters by title",
+            sql::track_letters_like(TrackSort::Title, false),
+            "idx_local_tracks_availability_title",
+        ),
+        (
+            "track letters by artist",
+            sql::track_letters_like(TrackSort::Artist, false),
+            "idx_local_tracks_artist_order",
+        ),
+    ] {
+        let plan = explain_unbound(db, &text).await;
+        assert!(
+            plan.iter().any(|line| line.contains(index)),
+            "{name} walks {index}: {plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|line| line.contains("TEMP B-TREE FOR ORDER BY")),
+            "{name} sorts nothing: {plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|line| {
+                let mut words = line.split_whitespace();
+                words.next() == Some("SCAN")
+                    && matches!(words.next(), Some("t" | "a" | "ra" | "rt"))
+            }),
+            "{name} scans no albums or tracks: {plan:?}"
+        );
+        if name.starts_with("track") {
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("idx_local_albums_retired")),
+                "{name} seeks the retired albums: {plan:?}"
+            );
+        }
+    }
+    let plan = explain_outer(db, &sql::album_key_at(AlbumSort::Name, false, false)).await;
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("idx_local_albums_ownership")),
+        "an album at a position by name walks the title index: {plan:?}"
+    );
+
+    // The album walk by name at a position and its letter count sort
+    // nothing; only a row's own correlated subqueries may.
+    for (name, text) in [
+        (
+            "albums by name at a position",
+            sql::album_key_at(AlbumSort::Name, false, false),
+        ),
+        (
+            "album letters by name",
+            sql::album_letters(AlbumSort::Name, false),
+        ),
+    ] {
+        let plan = explain_uncorrelated(db, &text).await;
+        assert!(
+            !plan
+                .iter()
+                .any(|line| line.contains("TEMP B-TREE FOR ORDER BY")),
+            "{name} sorts nothing: {plan:?}"
+        );
+    }
+
     // A deep album page by name starts in the title index, not at the top.
     let plan = explain_unbound(db, &sql::album_page(AlbumSort::Name, false, true)).await;
     assert!(
         plan.iter()
-            .any(|line| line.contains("idx_local_albums_search (title_folded>?)")),
+            .any(|line| line.contains("idx_local_albums_ownership (title_folded>?)")),
         "a deep album page seeks its title: {plan:?}"
     );
 
@@ -1376,8 +1619,9 @@ async fn assert_hot_plans(db: &Db) {
         "album id page never table-scans: {plan:?}"
     );
 
-    // The page aggregate probes each album's tracks for the modal format;
-    // the probe must stay on the album index, never an availability scan.
+    // The page reads the primary format from the kept column and probes
+    // each album's tracks for the primary-format average bitrate; that probe
+    // must stay on the album index, never an availability scan.
     let plan = explain(
         db,
         &sql::album_rows(ListLen::new(2)),
@@ -1387,10 +1631,17 @@ async fn assert_hot_plans(db: &Db) {
         ],
     )
     .await;
+    let indexed_probes = plan
+        .iter()
+        .filter(|line| line.contains("SEARCH t2 USING INDEX idx_local_tracks_album_availability"))
+        .count();
+    assert_eq!(
+        indexed_probes, 1,
+        "the bitrate probe stays on the album index: {plan:?}"
+    );
     assert!(
-        plan.iter()
-            .any(|line| line.contains("SEARCH t2 USING INDEX idx_local_tracks_album_availability")),
-        "format probe stays on the album index: {plan:?}"
+        !plan.iter().any(|line| line.contains("SCAN t2")),
+        "format and bitrate probes never scan tracks: {plan:?}"
     );
 
     let plan = explain_unbound(
@@ -1527,14 +1778,14 @@ async fn assert_filter_plans(db: &Db) {
     let plan = explain_unbound(db, &sql::album_page(AlbumSort::Name, false, false)).await;
     assert!(
         plan.iter()
-            .any(|line| line.contains("idx_local_albums_search")),
+            .any(|line| line.contains("idx_local_albums_ownership")),
         "a filtered album page still walks the title index: {plan:?}"
     );
 
     let plan = explain(db, sql::ALBUM_FORMAT_COUNTS.text(), &[]).await;
     assert!(
-        by_key(&plan, &["t2"]) && !plan.iter().any(|line| line.contains("SCAN local_tracks")),
-        "format counts probe each album's tracks by key: {plan:?}"
+        !plan.iter().any(|line| line.contains("local_tracks")),
+        "format counts read the kept column, not the tracks: {plan:?}"
     );
 
     for (name, text) in [
@@ -1629,7 +1880,9 @@ async fn seed_small_plays(fixture: &Fixture) {
         ("u2", "'t8'", "al5", "2026-01-08T00:00:00+00:00"),
     ];
     let mut sql = String::from(
-        "INSERT INTO library_play_history (id, user_id, local_track_id, local_album_id, \
+        "INSERT INTO auth_users (id, display_name, role, created_at) VALUES \
+         ('u1', 'One', 'user', 0), ('u2', 'Two', 'user', 0); \
+         INSERT INTO library_play_history (id, user_id, local_track_id, local_album_id, \
          track_name, artist_name, played_at) VALUES ",
     );
     for (index, (user, track, album, at)) in plays.iter().enumerate() {
@@ -1674,7 +1927,7 @@ async fn seed_small_marks(fixture: &Fixture) {
     ];
     let mut sql = String::from(
         "INSERT INTO auth_users (id, display_name, role, created_at) VALUES \
-         ('u1', 'One', 'user', 0), ('u3', 'Three', 'user', 0); \
+         ('u3', 'Three', 'user', 0); \
          INSERT INTO library_play_history (id, user_id, local_track_id, local_album_id, \
          track_name, artist_name, played_at) VALUES \
          ('v2-1', 'u3', 't8', 'al5', 'x', 'x', CAST(round(unixepoch('2026-01-05 12:00:00', 'subsec') * 1000) AS INTEGER)), \
@@ -2153,6 +2406,211 @@ fn marked(user: &str, tracks: &str, played: bool, at: i64) -> String {
     )
 }
 
+/// Every album's kept `primary_format` equals `album_primary_format!`'s
+/// rule worked out from its tracks.
+async fn assert_primary_formats(db: &Db, step: &str) {
+    let wrong: Vec<String> = fetch(
+        db,
+        concat!(
+            "SELECT a.id FROM local_albums a WHERE a.primary_format IS NOT ",
+            sql::album_primary_format!("a")
+        ),
+        Vec::new(),
+        |row| row.get(0),
+    )
+    .await;
+    assert!(
+        wrong.is_empty(),
+        "{step}: primary_format wrong on {wrong:?}"
+    );
+}
+
+/// The kept `primary_format` follows every kind of track write: an insert,
+/// a format change (ALAC and AAC apart), a track going missing and coming
+/// back, a move to another album, a delete, and a track added missing.
+#[tokio::test]
+async fn album_primary_format_follows_every_track_write() {
+    let fixture = seed_small().await;
+    let db = fixture.db();
+    assert_primary_formats(db, "seeded").await;
+    let added = ["f1", "f2", "f3", "f4"]
+        .map(|id| track_values(id, "al1", "indexed"))
+        .join(", ");
+    let steps: [(&'static str, String); 9] = [
+        ("insert", format!("{TRACK_INSERT}{added};")),
+        (
+            "format",
+            "UPDATE local_tracks SET file_format = 'mp3' WHERE id LIKE 'f%'".into(),
+        ),
+        (
+            "alac",
+            "UPDATE local_tracks SET file_format = 'm4a', bit_depth = 24 \
+             WHERE id LIKE 'f%'"
+                .into(),
+        ),
+        (
+            "aac",
+            "UPDATE local_tracks SET bit_depth = NULL WHERE id = 'f1'".into(),
+        ),
+        (
+            "missing",
+            "UPDATE local_tracks SET availability = 'missing', missing_at = 1 \
+             WHERE local_album_id = 'al1' AND id <> 'f3'"
+                .into(),
+        ),
+        (
+            "back",
+            "UPDATE local_tracks SET availability = 'indexed', missing_at = NULL \
+             WHERE local_album_id = 'al1'"
+                .into(),
+        ),
+        (
+            "move",
+            "UPDATE local_tracks SET local_album_id = 'al2' WHERE id IN ('f2', 'f3')".into(),
+        ),
+        (
+            "delete",
+            "DELETE FROM local_tracks WHERE id LIKE 'f%'".into(),
+        ),
+        (
+            "added missing",
+            format!("{TRACK_INSERT}{};", track_values("g1", "al3", "missing")),
+        ),
+    ];
+    let mut seen = std::collections::HashSet::new();
+    for (step, sql) in steps {
+        write_batch(&fixture, step, sql).await;
+        assert_primary_formats(db, step).await;
+        let formats: Vec<Option<String>> = fetch(
+            db,
+            "SELECT primary_format FROM local_albums",
+            Vec::new(),
+            |row| row.get(0),
+        )
+        .await;
+        seen.extend(formats.into_iter().flatten());
+    }
+    for format in ["flac", "mp3", "alac"] {
+        assert!(
+            seen.contains(format),
+            "{format} was kept at some step: {seen:?}"
+        );
+    }
+}
+
+/// `count` more tracks on album `album`, all in one state.
+fn more_tracks(prefix: &str, album: &str, availability: &str, count: usize) -> String {
+    let values = (0..count)
+        .map(|at| track_values(&format!("{prefix}{at}"), album, availability))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{TRACK_INSERT}{values};")
+}
+
+/// A deep natural page started from a checkpoint answers the same ids, in
+/// the same order, as the walk from the first track, at every offset,
+/// past the end included, with missing tracks between the streamable ones
+/// and a streamable track that once went missing.
+#[tokio::test]
+async fn a_natural_page_from_a_checkpoint_matches_the_walk() {
+    let fixture = seed_small().await;
+    let sql = more_tracks("n", "al1", "indexed", 12)
+        + &more_tracks("m", "al1", "missing", 4)
+        + &more_tracks("o", "al1", "indexed", 5)
+        + "UPDATE local_tracks SET missing_at = 5 WHERE id = 'n3';";
+    write_batch(&fixture, "natural tracks", sql).await;
+    let total: i64 = fetch_one(
+        fixture.db(),
+        "SELECT COUNT(*) FROM local_tracks WHERE availability = 'indexed'",
+        Vec::new(),
+        |row| row.get(0),
+    )
+    .await;
+    for offset in 0..=(total as u64 + 2) {
+        for limit in [1, 4, 50] {
+            let walked: Vec<String> = fetch(
+                fixture.db(),
+                sql::PLAYER_NATURAL_PAGE,
+                vec![Value::Integer(limit as i64), Value::Integer(offset as i64)],
+                |row| row.get(0),
+            )
+            .await;
+            let sought = fixture
+                .catalog
+                .natural_page_from(limit, offset, 3)
+                .await
+                .expect("deep page");
+            assert_eq!(sought, walked, "limit {limit}, offset {offset}");
+        }
+    }
+}
+
+/// How many of `ids` are streamable tracks.
+async fn live_tracks(db: &Db, ids: &[String]) -> i64 {
+    let list = serde_json::to_string(ids).expect("ids");
+    fetch_one(
+        db,
+        "SELECT COUNT(*) FROM local_tracks WHERE availability = 'indexed' \
+         AND id IN (SELECT value FROM json_each(?))",
+        vec![Value::Text(list)],
+        |row| row.get(0),
+    )
+    .await
+}
+
+/// Random tracks drawn by search key are streamable and distinct; a
+/// library too small to draw from, or with too few streamable tracks
+/// between its keys, falls back to the sorted pick, which still answers
+/// only streamable tracks.
+#[tokio::test]
+async fn random_tracks_draw_only_streamable_ones_and_fall_back() {
+    use local::player::{TrackOrder, TrackQuery};
+    let fixture = seed_small().await;
+    let catalog = &fixture.catalog;
+    assert_eq!(catalog.drawn_tracks(5).await.expect("draw"), None);
+
+    let sql = more_tracks("r", "al1", "indexed", 300) + &more_tracks("x", "al1", "missing", 300);
+    write_batch(&fixture, "random tracks", sql).await;
+    // A test write moves no catalog revision; forget what was counted
+    // before it, as a real catalog write does.
+    catalog.forget_totals();
+    for _ in 0..20 {
+        let drawn = catalog
+            .drawn_tracks(20)
+            .await
+            .expect("draw")
+            .expect("enough to draw from");
+        assert_eq!(drawn.len(), 20);
+        assert_eq!(
+            live_tracks(fixture.db(), &drawn).await,
+            20,
+            "only streamable tracks: {drawn:?}"
+        );
+    }
+
+    write_batch(
+        &fixture,
+        "random gaps",
+        "UPDATE local_tracks SET availability = 'missing', missing_at = 1 \
+         WHERE id LIKE 'r%' AND id NOT IN ('r1', 'r2')"
+            .to_owned(),
+    )
+    .await;
+    catalog.forget_totals();
+    assert_eq!(catalog.drawn_tracks(50).await.expect("draw"), None);
+    let page = catalog
+        .track_page(&TrackQuery::default(), TrackOrder::Random, 50, 0)
+        .await
+        .expect("random page");
+    let ids: Vec<String> = page.iter().map(|track| track.id.clone()).collect();
+    assert!(!ids.is_empty());
+    assert_eq!(
+        live_tracks(fixture.db(), &ids).await,
+        ids.len() as i64,
+        "{ids:?}"
+    );
+}
+
 /// The album play summary and `has_indexed_track` equal the rule worked
 /// out from the plays, marks and tracks after every kind of write that
 /// changes them, each in the shape of the statement that makes it.
@@ -2413,7 +2871,7 @@ async fn album_play_summary_follows_every_write() {
     .await;
     assert_album_summary(db, "album deleted").await;
 
-    // Deleted listeners take their marks and keep their plays.
+    // Deleted listeners take their marks and their plays.
     write_batch(
         &fixture,
         "summary users deleted",
@@ -2428,12 +2886,23 @@ async fn album_play_summary_follows_every_write() {
         |row| row.get(0),
     )
     .await;
-    assert_eq!(left, ["u1", "u2", "u3"], "u4 had marks alone");
+    assert_eq!(left, ["u1", "u2"], "u3 had plays and marks, u4 marks alone");
 }
 
 /// One kept artist and album pair: artist, album, indexed tracks, live,
 /// appearance.
 type ArtistAlbumPair = (String, String, i64, bool, bool);
+
+/// A bitrate fixture track: album id, file format, bit rate, bit depth and
+/// availability.
+type BitrateTrack = (
+    &'static str,
+    &'static str,
+    Option<i64>,
+    Option<i64>,
+    &'static str,
+);
+
 /// One kept artist row: artist, folded name, album count, appearance
 /// count, and each negated count added to its count.
 type ArtistCountRow = (String, String, i64, i64, i64, i64);
@@ -3077,8 +3546,16 @@ async fn history_plans_read_the_listeners_plays_first() {
     // Statistics over a history shared by many listeners. A connection
     // loads them when the schema changes, so the plans are read after a
     // change.
-    let mut plays = String::from(
-        "INSERT INTO library_play_history (id, user_id, local_track_id, local_album_id, \
+    let mut plays =
+        String::from("INSERT INTO auth_users (id, display_name, role, created_at) VALUES ");
+    for user in 0..200 {
+        if user > 0 {
+            plays.push_str(", ");
+        }
+        plays.push_str(&format!("('u{user}', 'U', 'user', 0)"));
+    }
+    plays.push_str(
+        "; INSERT INTO library_play_history (id, user_id, local_track_id, local_album_id, \
          track_name, artist_name, played_at) VALUES ",
     );
     for user in 0..200 {
@@ -3120,16 +3597,8 @@ async fn history_plans_read_the_listeners_plays_first() {
     write_batch(&fixture, "plan plays with no track", trackless).await;
     // Marks for a quarter of the listeners, so the statistics cover the
     // marks table too.
-    let mut marks =
-        String::from("INSERT INTO auth_users (id, display_name, role, created_at) VALUES ");
-    for user in 0..50 {
-        if user > 0 {
-            marks.push_str(", ");
-        }
-        marks.push_str(&format!("('u{user}', 'U', 'user', 0)"));
-    }
-    marks.push_str(
-        "; INSERT INTO catalog_user_play_marks (user_id, local_track_id, marked_played_at, \
+    let mut marks = String::from(
+        "INSERT INTO catalog_user_play_marks (user_id, local_track_id, marked_played_at, \
          marked_unplayed_at) VALUES ",
     );
     for user in 0..50 {
@@ -3348,7 +3817,7 @@ async fn owned_plans_probe_by_key() {
 /// whole owned set is timed and reported. Ignored by default, as the other
 /// timings are.
 #[tokio::test]
-#[ignore = "100k acceptance timing; run explicitly with --release on reference hardware"]
+#[ignore = "100k acceptance timing; run explicitly with --profile local on reference hardware"]
 async fn perf_100k_owned_reads_hold_p95() {
     let fixture = seed_small().await;
     seed_100k(&fixture).await;
@@ -3439,7 +3908,7 @@ async fn perf_100k_owned_reads_hold_p95() {
 /// tags), hold the 100 ms page budget. Ignored by default, as the other
 /// timings are.
 #[tokio::test]
-#[ignore = "100k acceptance timing; run explicitly with --release: cargo test --release -p droppedneedle-catalog --lib perf_100k_artist_songs -- --ignored --nocapture"]
+#[ignore = "100k acceptance timing; run explicitly with --profile local: cargo test --profile local -p droppedneedle-catalog --lib perf_100k_artist_songs -- --ignored --nocapture"]
 async fn perf_100k_artist_songs_hold_the_page_budget() {
     const ARTIST: &str = "0a0b0c0d-1111-4000-8000-000000000000";
     let fixture = seed_small().await;
@@ -3492,6 +3961,14 @@ const PLAY_ROWS: usize = 1000;
 /// also has 40,000 plays that name no track, one in eight of them filed
 /// under an album: what an upgrade leaves when plays fit no single song.
 async fn seed_100k_plays(fixture: &Fixture) {
+    let mut listeners = String::from(
+        "INSERT INTO auth_users (id, display_name, role, created_at) \
+         VALUES ('p-u1', 'P', 'user', 0)",
+    );
+    for user in 0..20 {
+        listeners.push_str(&format!(", ('p-o{user:02}', 'O', 'user', 0)"));
+    }
+    write_batch(fixture, "perf listeners", listeners).await;
     for chunk in 0..8 {
         for start in (0..5000).step_by(PLAY_ROWS) {
             let mut sql = String::from(
@@ -3570,9 +4047,7 @@ async fn seed_100k_plays(fixture: &Fixture) {
 /// played there) and one on each of 50 more.
 async fn seed_100k_marks(fixture: &Fixture) {
     let mut sql = String::from(
-        "INSERT INTO auth_users (id, display_name, role, created_at) \
-         VALUES ('p-u1', 'P', 'user', 0); \
-         INSERT INTO catalog_user_play_marks (user_id, local_track_id, marked_played_at, \
+        "INSERT INTO catalog_user_play_marks (user_id, local_track_id, marked_played_at, \
          marked_unplayed_at) VALUES ",
     );
     let mut marks = Vec::new();
@@ -3637,11 +4112,11 @@ fn percentile(sorted: &mut [f64], pct: f64) -> f64 {
 /// 100k catalog, 50 samples after 3 warmup per endpoint. Ignored by
 /// default: timing is machine-dependent, so CI guards the mechanisms
 /// (fixture pages, totals, and plan tests above) while the weekly perf job
-/// runs this with --release, matching the HTTP bench shape (checkpointed
+/// runs this with --profile local, matching the HTTP bench shape (checkpointed
 /// store, optimized build). Debug runs only report timings: an unoptimized
 /// build adds milliseconds per call there.
 #[tokio::test]
-#[ignore = "100k acceptance timing; run explicitly with --release: cargo test --release -p droppedneedle-catalog --lib perf_100k_endpoints -- --ignored --nocapture"]
+#[ignore = "100k acceptance timing; run explicitly with --profile local: cargo test --profile local -p droppedneedle-catalog --lib perf_100k_endpoints -- --ignored --nocapture"]
 async fn perf_100k_endpoints_hold_p95() {
     let fixture = seed_small().await;
     seed_100k(&fixture).await;
@@ -3680,6 +4155,7 @@ async fn perf_100k_endpoints_hold_p95() {
             .await
             .remove(0),
         ),
+        offset: 0,
     };
     let deep_tracks = After {
         seed: 0,
@@ -3694,6 +4170,7 @@ async fn perf_100k_endpoints_hold_p95() {
             .await
             .remove(0),
         ),
+        offset: 0,
     };
     let deep_by_artist = After {
         seed: 0,
@@ -3709,6 +4186,7 @@ async fn perf_100k_endpoints_hold_p95() {
             .await
             .remove(0),
         ),
+        offset: 0,
     };
     let deep = (deep_albums, deep_tracks, deep_by_artist);
     // (name, samples). Every row holds the budget.
@@ -3723,6 +4201,14 @@ async fn perf_100k_endpoints_hold_p95() {
         "library_tracks_deep_99500",
         "library_tracks_by_artist",
         "library_tracks_by_artist_deep_99500",
+        "library_albums_at_6000",
+        "library_artists_at_300",
+        "library_tracks_at_60000",
+        "library_tracks_by_artist_at_60000",
+        "library_albums_letters",
+        "library_artists_letters",
+        "library_tracks_letters",
+        "library_tracks_by_artist_letters",
         "library_recently_added",
         "library_contributors_by_appearances",
         "library_artists_by_appearances",
@@ -3780,6 +4266,9 @@ async fn perf_100k_endpoints_hold_p95() {
         "library_artists_min_tracks_cold",
         "library_album_artists_min_tracks_by_album_count_cold",
         "library_contributors_min_tracks_cold",
+        "library_albums_letters_cold",
+        "library_artists_letters_cold",
+        "library_tracks_letters_cold",
     ]
     .into_iter()
     .map(|name| (name, Vec::new()))
@@ -3804,17 +4293,22 @@ async fn perf_100k_endpoints_hold_p95() {
         .iter_mut()
         .map(|endpoint| (endpoint, 10.0))
         .chain(cold.iter_mut().map(|endpoint| (endpoint, 100.0)));
+    let mut over = Vec::new();
     for ((name, samples), budget) in budgets {
         let p95 = percentile(samples, 95.0);
-        // The budget binds release runs; debug runs report only, since
-        // an unoptimized build adds milliseconds per call there.
-        if !cfg!(debug_assertions) {
-            assert!(
-                p95 < budget,
-                "{name} p95 {p95:.2} ms exceeds the {budget} ms budget:\n{}",
-                report.join("\n")
-            );
+        if p95 >= budget {
+            over.push(format!("{name}: p95 {p95:.2} ms, budget {budget} ms"));
         }
+    }
+    // The budget binds release runs; debug runs report only, since an
+    // unoptimized build adds milliseconds per call there.
+    if !cfg!(debug_assertions) {
+        assert!(
+            over.is_empty(),
+            "over budget:\n{}\n\nall rows:\n{}",
+            over.join("\n"),
+            report.join("\n")
+        );
     }
 }
 
@@ -3857,7 +4351,7 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
     let first = After::default();
     let random = After {
         seed: 42,
-        key: None,
+        ..After::default()
     };
     let albums = AlbumFilter::default();
     let tracks = TrackFilter::default();
@@ -3944,6 +4438,74 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
                 .list_tracks(&tracks, TrackSort::Random, false, 48, &random)
                 .await
                 .expect("lists");
+        }
+        "library_albums_at_6000" => {
+            let at = After {
+                offset: 6000,
+                ..After::default()
+            };
+            let page = catalog
+                .list_albums(&albums, AlbumSort::Name, false, 50, &at)
+                .await
+                .expect("lists");
+            assert_eq!(page.items.len(), 50, "{name}");
+        }
+        "library_artists_at_300" => {
+            let at = After {
+                offset: 300,
+                ..After::default()
+            };
+            let (page, ..) = catalog
+                .artist_list(
+                    ArtistScope::All,
+                    None,
+                    None,
+                    ArtistSort::Name,
+                    false,
+                    48,
+                    &at,
+                    &unbounded,
+                )
+                .await
+                .expect("lists");
+            assert_eq!(page.items.len(), 48, "{name}");
+        }
+        "library_tracks_at_60000" | "library_tracks_by_artist_at_60000" => {
+            let sort = if name == "library_tracks_at_60000" {
+                TrackSort::Title
+            } else {
+                TrackSort::Artist
+            };
+            let at = After {
+                offset: 60000,
+                ..After::default()
+            };
+            let page = catalog
+                .list_tracks(&tracks, sort, false, 48, &at)
+                .await
+                .expect("lists");
+            assert_eq!(page.items.len(), 48, "{name}");
+        }
+        "library_albums_letters" => {
+            catalog
+                .album_letters(&albums, AlbumSort::Name)
+                .await
+                .expect("letters");
+        }
+        "library_artists_letters" => {
+            catalog
+                .artist_letters(ArtistScope::All, None, None, &unbounded)
+                .await
+                .expect("letters");
+        }
+        "library_tracks_letters" | "library_tracks_by_artist_letters" => {
+            let sort = if name == "library_tracks_letters" {
+                TrackSort::Title
+            } else {
+                TrackSort::Artist
+            };
+            let letters = catalog.track_letters(&tracks, sort).await.expect("letters");
+            assert_eq!(letters.iter().sum::<u64>(), 100007, "{name}");
         }
         "library_stats" => {
             catalog.stats().await.expect("stats read");
@@ -4063,7 +4625,7 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
 /// albums) hold the same 10 ms p95 budget on the seeded 100k catalog, and
 /// the common-word search page and the 1000-row search3 page 100 ms.
 #[tokio::test]
-#[ignore = "100k acceptance timing; run explicitly with --release: cargo test --release -p droppedneedle-catalog --lib perf_100k_player -- --ignored --nocapture"]
+#[ignore = "100k acceptance timing; run explicitly with --profile local: cargo test --profile local -p droppedneedle-catalog --lib perf_100k_player -- --ignored --nocapture"]
 async fn perf_100k_player_pages_hold_p95() {
     use local::player::{AlbumOrder, AlbumQuery, OrderKey, TrackOrder, TrackQuery};
 
@@ -4310,18 +4872,26 @@ async fn perf_100k_player_pages_hold_p95() {
         // The common-word search matches every track: its search read alone
         // is about 25 ms, and no path that keeps its results reached 10 ms.
         // The 1000-row search3 page, the largest count search3 takes, gets
-        // the same 100 ms.
+        // the same 100 ms. A new shuffle sorts every track by design, like
+        // `library_tracks_random`, so it is held to a whole page's 100 ms.
         let budget = match name {
-            "search3_songs_common_page" | "search3_sync_page_1000_offset_99000" => 100.0,
+            "search3_songs_common_page"
+            | "search3_sync_page_1000_offset_99000"
+            | "player_tracks_shuffle_page" => 100.0,
             _ => 10.0,
         };
         if p95 >= budget {
-            over.push(name);
+            over.push(format!("{name}: p95 {p95:.2} ms, budget {budget} ms"));
         }
     }
     eprintln!("100k player pages:\n{}", report.join("\n"));
     // The budget binds release runs; debug runs report only.
     if !cfg!(debug_assertions) {
-        assert!(over.is_empty(), "over budget:\n{}", report.join("\n"));
+        assert!(
+            over.is_empty(),
+            "over budget:\n{}\n\nall rows:\n{}",
+            over.join("\n"),
+            report.join("\n")
+        );
     }
 }

@@ -301,7 +301,7 @@ fn top_genres(lists: impl Iterator<Item = Vec<String>>) -> Vec<String> {
             }
         }
     }
-    counts.sort_by(|a, b| b.2.cmp(&a.2));
+    counts.sort_by_key(|count| std::cmp::Reverse(count.2));
     counts
         .into_iter()
         .take(MAX_GENRES)

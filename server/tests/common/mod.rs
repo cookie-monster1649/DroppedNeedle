@@ -17,6 +17,7 @@ pub mod logs;
 pub mod platform;
 pub mod plugin_fakes;
 pub mod probe;
+pub mod replay;
 pub mod sources;
 
 pub use app::{Login, TestApp};
@@ -221,37 +222,72 @@ pub async fn scratch_supervisor(
 ) {
     let dir = ScratchDir::new(tag);
     let runtime = scratch_runtime(&dir.join("app.db")).await;
-    let supervisor = droppedneedle_kernel::jobs::Supervisor::start(
-        runtime.db().clone(),
+    let supervisor = droppedneedle_kernel::jobs::Supervisor::new(
         Arc::new(droppedneedle_kernel::clock::SystemClock),
         droppedneedle_kernel::jobs::CancellationToken::new(),
-    )
-    .await
-    .expect("loop supervisor starts");
+    );
     (supervisor, runtime, dir)
 }
 
-/// Wait for the row of loop `name` to satisfy `check`, and return it. The
-/// rows are written on the lane's own thread, so the bound is wall-clock
-/// time; the wait yields instead of sleeping, so a paused clock does not
-/// move while it waits.
+/// Wait for the entry of loop `name` to satisfy `check`, and return it.
+/// Ticks may run on blocking threads, so the bound is wall-clock time; the
+/// wait yields instead of sleeping, so a paused clock does not move while
+/// it waits.
 pub async fn loop_row(
-    db: &droppedneedle_kernel::db::Db,
+    supervisor: &droppedneedle_kernel::jobs::Supervisor,
     name: &str,
-    check: impl Fn(&droppedneedle_kernel::db::LoopRecord) -> bool,
-) -> droppedneedle_kernel::db::LoopRecord {
+    check: impl Fn(&droppedneedle_kernel::jobs::LoopRecord) -> bool,
+) -> droppedneedle_kernel::jobs::LoopRecord {
     let deadline = Instant::now() + PATIENCE;
     loop {
-        let rows = droppedneedle_kernel::db::list_loops(db)
-            .await
-            .expect("loop rows read");
+        let rows = supervisor.loops();
         if let Some(row) = rows.into_iter().find(|row| row.name == name && check(row)) {
             return row;
         }
-        assert!(Instant::now() < deadline, "loop row {name} never matched");
+        assert!(Instant::now() < deadline, "loop {name} never matched");
         tokio::task::yield_now().await;
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// The playback store over `platform`, as bootstrap builds it once for the
+/// catalog and the media bundle to share.
+pub fn playback_store(
+    platform: &droppedneedle_kernel::platform::Platform,
+) -> std::sync::Arc<droppedneedle_media::playback::sqlite::PlaybackStore> {
+    std::sync::Arc::new(droppedneedle_media::playback::sqlite::PlaybackStore::new(
+        platform.db.clone(),
+        platform.ids.clone(),
+        listening_store(platform),
+        droppedneedle_kernel::jobs::queue::JobQueue::new(
+            platform.db.clone(),
+            platform.clock.clone(),
+        ),
+    ))
+}
+
+/// The listening history store over `platform`, as bootstrap builds it,
+/// with every provider closed. Its rows are in the database, so two built
+/// over one platform agree.
+pub fn history_store(
+    platform: &droppedneedle_kernel::platform::Platform,
+) -> std::sync::Arc<droppedneedle_media::history::HistoryStore> {
+    std::sync::Arc::new(droppedneedle_media::history::HistoryStore::new(
+        platform,
+        droppedneedle_media::history::HistoryParts {
+            jobs: droppedneedle_kernel::jobs::queue::JobQueue::new(
+                platform.db.clone(),
+                platform.clock.clone(),
+            ),
+            job_clock: platform.clock.clone(),
+            listening: listening_store(platform),
+            listenbrainz: droppedneedle_providers::Providers::closed().listenbrainz,
+            budget: std::sync::Arc::new(droppedneedle_catalog::discover::facts::KeptFacts::new(
+                platform.db.clone(),
+                platform.clock.clone(),
+            )),
+        },
+    ))
 }
 
 /// The listening store over `platform`, as bootstrap builds it.
@@ -275,7 +311,7 @@ pub fn catalog_inputs(
     let dir = &platform.config.root_app_dir;
     droppedneedle_catalog::wiring::CatalogInputs {
         covers_dir: dir.join("covers"),
-        cover_cache_max_bytes: 16 * 1024 * 1024,
+        cover_cache_max_bytes: Some(16 * 1024 * 1024),
         http: http.shared().clone(),
         providers: Arc::new(droppedneedle_providers::Providers::closed()),
         listening: listening_store(platform),
@@ -296,6 +332,7 @@ pub fn outbound_at(origin: &str) -> droppedneedle::bootstrap::Outbound {
     let at = |path: &str| format!("{origin}/{path}");
     droppedneedle::bootstrap::Outbound {
         listenbrainz: at("listenbrainz"),
+        listenbrainz_labs: at("listenbrainz-labs"),
         lastfm: at("lastfm/"),
         audiodb: at("audiodb"),
         wikidata: at("wikidata"),
@@ -303,6 +340,7 @@ pub fn outbound_at(origin: &str) -> droppedneedle::bootstrap::Outbound {
         commons: at("commons"),
         itunes: at("itunes/search"),
         deezer: at("deezer"),
+        deezer_links: at("deezer-links"),
         // Its own closed origin: pictures are allowed by origin, so the
         // mock's origin must not count as Deezer's.
         deezer_images: "http://127.0.0.1:9".to_owned(),
@@ -313,6 +351,7 @@ pub fn outbound_at(origin: &str) -> droppedneedle::bootstrap::Outbound {
         github_api: at("github"),
         github_codeload: at("codeload"),
         youtube: at("youtube"),
+        youtube_oembed: at("youtube-oembed"),
         acoustid: at("acoustid"),
         pwned_passwords: at("pwned/range/"),
         plex_tv: at("plex"),
@@ -327,6 +366,9 @@ pub fn outbound_at(origin: &str) -> droppedneedle::bootstrap::Outbound {
         identify_providers: droppedneedle::bootstrap::Port::live(),
         contribution_providers: droppedneedle::bootstrap::Port::live(),
         ffmpeg: None,
+        // Closed: the discard port answers nothing.
+        setup_candidates: droppedneedle::setup::SetupCandidates::all_at("http://127.0.0.1:9"),
+        setup_mounts: Vec::new(),
     }
 }
 

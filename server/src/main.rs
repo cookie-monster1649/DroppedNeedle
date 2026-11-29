@@ -5,14 +5,25 @@
 //! server is made of is wired in `droppedneedle::bootstrap`.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+mod health_check;
 
 use droppedneedle::{bootstrap, docs::ApiDoc, upgrade_mode::ToolCommand};
-use droppedneedle_kernel::{config::AppConfig, observability::init_tracing};
+use droppedneedle_kernel::problems_ring::RecentProblems;
+use droppedneedle_kernel::{
+    config::AppConfig,
+    observability::{LogSetup, init_tracing},
+};
 use utoipa::OpenApi as _;
 
 /// `--print-openapi` dumps the contract document to stdout for the
 /// TypeScript pipeline and CI drift gate.
 const PRINT_OPENAPI_ARG: &str = "--print-openapi";
+
+/// `--health-check` asks the running server's `/health` and exits 0 when
+/// it answers 2xx: the image's health check.
+const HEALTH_CHECK_ARG: &str = "--health-check";
 
 /// `--tooling-routes` mounts the dev-only tooling routes (covers-debug).
 /// Debug builds only: a release binary rejects it as unknown.
@@ -46,7 +57,7 @@ fn tune_allocator() {
 /// True for the arguments this binary accepts. The tooling flag only
 /// exists in debug builds.
 fn is_known_arg(arg: &str) -> bool {
-    if arg == PRINT_OPENAPI_ARG {
+    if arg == PRINT_OPENAPI_ARG || arg == HEALTH_CHECK_ARG {
         return true;
     }
     #[cfg(debug_assertions)]
@@ -63,8 +74,14 @@ fn main() {
         print_openapi();
         return;
     }
+    // Before tracing starts, so no log line lands in Docker's health log.
+    if args.iter().any(|arg| arg == HEALTH_CHECK_ARG) {
+        health_check::run();
+    }
     if let Some(unknown) = args.iter().find(|arg| !is_known_arg(arg)) {
-        eprintln!("unknown argument {unknown:?}: expected {PRINT_OPENAPI_ARG}");
+        eprintln!(
+            "unknown argument {unknown:?}: expected {PRINT_OPENAPI_ARG} or {HEALTH_CHECK_ARG}"
+        );
         std::process::exit(2);
     }
     let config = match AppConfig::load() {
@@ -80,7 +97,10 @@ fn main() {
         tooling_routes: args.iter().any(|arg| arg == TOOLING_ROUTES_ARG),
         ..config
     };
-    init_tracing(&config.log_filter);
+    // The one ring of recent warnings and errors: fed by the subscriber,
+    // read by the admin's recent problems.
+    let recent = RecentProblems::new();
+    init_tracing(&LogSetup::from_config(&config), vec![recent.layer()]);
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -92,7 +112,7 @@ fn main() {
         }
     };
     let grace = config.shutdown_grace;
-    let stopped = match runtime.block_on(run(config)) {
+    let stopped = match runtime.block_on(run(config, recent)) {
         Ok(stopped) => stopped,
         Err(message) => {
             // Nothing was serving, so no shutdown spent the grace.
@@ -132,7 +152,7 @@ fn print_openapi() {
 /// a taken port fails before recovery runs or any loop starts; clients
 /// that connect during boot wait in the listen backlog. On v2 data the
 /// upgrade page is served first, then the app.
-async fn run(config: AppConfig) -> Result<bootstrap::Stopped, String> {
+async fn run(config: AppConfig, recent: RecentProblems) -> Result<bootstrap::Stopped, String> {
     let listener = bootstrap::bind(config.bind_host, config.port)
         .await
         .map_err(|error| error.to_string())?;
@@ -144,6 +164,7 @@ async fn run(config: AppConfig) -> Result<bootstrap::Stopped, String> {
         config,
         bootstrap::Outbound::live(),
         ToolCommand::installed(),
+        recent,
         shutdown_signal(),
     )
     .await

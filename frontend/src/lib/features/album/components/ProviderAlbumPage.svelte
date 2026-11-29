@@ -13,11 +13,12 @@
 	import AlbumHeader from './AlbumHeader.svelte';
 	import AlbumHeroSkeleton from './AlbumHeroSkeleton.svelte';
 	import PaperPanel from '$lib/ui/PaperPanel.svelte';
+	import LazySection from '$lib/ui/LazySection.svelte';
 	import UnmatchedFilesSection from './UnmatchedFilesSection.svelte';
 	import { authStore } from '$lib/stores/authStore.svelte';
 	import AlbumSourceBars from './AlbumSourceBars.svelte';
 	import AlbumTrackList from './AlbumTrackList.svelte';
-	import { trackIdNote } from './albumEdition';
+	import { editionNote as noteOver } from './albumEdition';
 	import AlbumDiscovery from './AlbumDiscovery.svelte';
 	import WhereToBuy from './WhereToBuy.svelte';
 	import AlbumPluginDetails from './AlbumPluginDetails.svelte';
@@ -40,6 +41,12 @@
 		createSetRatingMutation
 	} from '$lib/features/library/queries/ratings.svelte';
 	import { createSetFavoriteMutation } from '$lib/features/library/queries/FavoriteMutations.svelte';
+	import {
+		createMarkLaterMutation,
+		createRemoveLaterMutation,
+		getLaterAlbumQuery
+	} from '$lib/features/discover/queries/later.svelte';
+	import type { AlbumBasicInfo } from '../queries/types';
 
 	const integrations = useIntegrationStatus();
 
@@ -55,8 +62,8 @@
 	const state = createAlbumPageState(() => data.albumId);
 	// The page is keyed by release group, but the library reads take local
 	// album ids: the album status names the local album holding the group,
-	// and its copies are the group's other local albums. A status that echoes
-	// the asked id back found no local album.
+	// and its copies are the group's other local albums. A status that names
+	// no album found no local album.
 	const libraryStatusQuery = getLibraryAlbumStatusQuery(() => data.albumId);
 	const localAlbumId = $derived.by(() => {
 		if (localAlbum) return localAlbum.id;
@@ -81,11 +88,34 @@
 	);
 	const rate = createSetRatingMutation();
 	const heart = createSetFavoriteMutation();
-	const editionNote = $derived(
-		trackIdNote(
-			[...(state.editionRows?.values() ?? [])].filter((row) => row.trackIdCorrected).length
-		)
+	// Whether the album is on the Later pile, read only while the library
+	// does not hold it.
+	const owned = $derived(state.inLibrary || state.libraryInLibrary);
+	const laterAlbum = getLaterAlbumQuery(() =>
+		owned ? null : (state.album?.musicbrainz_id ?? null)
 	);
+	const markLater = createMarkLaterMutation();
+	const removeLater = createRemoveLaterMutation();
+	const onLaterPile = $derived((laterAlbum.data?.items.length ?? 0) > 0);
+	function setLater(album: AlbumBasicInfo, later: boolean) {
+		if (later) {
+			markLater.mutate({
+				mbid: album.musicbrainz_id,
+				title: album.title,
+				artist_name: album.artist_name,
+				artist_mbid: album.artist_id || null
+			});
+		} else {
+			removeLater.mutate(album.musicbrainz_id);
+		}
+	}
+	const editionNote = $derived.by(() => {
+		const rows = [...(state.editionRows?.values() ?? [])];
+		return noteOver(
+			rows.filter((row) => row.trackIdCorrected).length,
+			rows.filter((row) => row.isrcCorrected).length
+		);
+	});
 	const primaryError = $derived(state.primaryError);
 	const albumNotFound = $derived(primaryError instanceof ApiError && primaryError.status === 404);
 	const providerUnavailable = $derived.by(() => {
@@ -141,10 +171,10 @@
 	{:else if providerUnavailable && fallbackAlbum}
 		<div class="dn-album-page pb-0">
 			<div class="alert alert-info text-sm">
-				<span
-					>MusicBrainz is unreachable right now, so this page is built from your local files. Some
-					extras are hidden until it returns.</span
-				>
+				<span>
+					MusicBrainz is unreachable right now, so this page is built from your local files. Some
+					extras are hidden until it returns.
+				</span>
 			</div>
 		</div>
 		<LocalAlbumPage albumId={fallbackAlbum.id} />
@@ -184,6 +214,7 @@
 			heldFiles={state.headerHeldFiles}
 			downloadClientConfigured={integrations.current.download_client}
 			libraryInLibrary={state.libraryInLibrary}
+			libraryStatusKnown={libraryStatusQuery.isSuccess}
 			libraryTrackCount={state.libraryTrackCount}
 			libraryBelowCutoff={state.libraryBelowCutoff}
 			editionCounts={state.editionCounts}
@@ -201,6 +232,9 @@
 				? (favorited) => heart.mutate({ kind: 'album', itemId: localAlbumId, favorited })
 				: undefined}
 			onplay={heroPlay}
+			later={onLaterPile}
+			onlater={(later) => setLater(album, later)}
+			laterPending={markLater.isPending || removeLater.isPending || laterAlbum.isFetching}
 			formats={state.libraryInLibrary
 				? (state.localMatch?.primary_format?.toUpperCase() ?? null)
 				: null}
@@ -239,7 +273,9 @@
 				</Card>
 			{/if}
 
-			<WhereToBuy releaseGroupMbid={album.musicbrainz_id} enabled={!state.loadingTracks} />
+			<LazySection minHeight="5rem">
+				<WhereToBuy releaseGroupMbid={album.musicbrainz_id} enabled={!state.loadingTracks} />
+			</LazySection>
 
 			<section class="space-y-3" aria-labelledby="album-tracks-title">
 				<div class="flex flex-wrap items-center justify-between gap-2">
@@ -380,40 +416,52 @@
 			{/if}
 
 			{#if authStore.isTrusted && localAlbumId}
-				<RecycledRemovals
-					albumId={localAlbumId}
-					releaseGroupMbid={album.musicbrainz_id}
-					onputback={() => void state.refreshAll()}
-				/>
+				<LazySection>
+					<RecycledRemovals
+						albumId={localAlbumId}
+						releaseGroupMbid={album.musicbrainz_id}
+						onputback={() => void state.refreshAll()}
+					/>
+				</LazySection>
 			{/if}
 
 			{#if authStore.isAdmin && localAlbumId}
-				<AlbumRetagPairs albumId={localAlbumId} />
+				<LazySection>
+					<AlbumRetagPairs albumId={localAlbumId} />
+				</LazySection>
 			{/if}
 
 			{#if localAlbumId && state.tracksInfo && state.tracksInfo.tracks.length > 0}
-				<AlbumHistory albumId={localAlbumId} />
+				<LazySection>
+					<AlbumHistory albumId={localAlbumId} />
+				</LazySection>
 			{/if}
 
 			{#if state.loadingLastfm || state.lastfmEnrichment}
-				<LastFmAlbumEnrichmentComponent
-					enrichment={state.lastfmEnrichment}
-					loading={state.loadingLastfm}
-				/>
+				<LazySection key={data.albumId} onshow={state.showLastfm}>
+					<LastFmAlbumEnrichmentComponent
+						enrichment={state.lastfmEnrichment}
+						loading={state.loadingLastfm}
+					/>
+				</LazySection>
 			{/if}
 
-			<AlbumPluginDetails
-				releaseGroupMbid={album.musicbrainz_id}
-				hasNotes={!!state.lastfmEnrichment?.summary}
-				knownTags={(state.lastfmEnrichment?.tags ?? []).map((tag) => tag.name)}
-			/>
+			<LazySection>
+				<AlbumPluginDetails
+					releaseGroupMbid={album.musicbrainz_id}
+					hasNotes={!!state.lastfmEnrichment?.summary}
+					knownTags={(state.lastfmEnrichment?.tags ?? []).map((tag) => tag.name)}
+				/>
+			</LazySection>
 
-			<AlbumDiscovery
-				moreByArtist={state.moreByArtist}
-				similarAlbums={state.similarAlbums}
-				loadingDiscovery={state.loadingDiscovery}
-				artistName={album.artist_name}
-			/>
+			<LazySection minHeight="24rem" key={data.albumId} onshow={state.showDiscovery}>
+				<AlbumDiscovery
+					moreByArtist={state.moreByArtist}
+					similarAlbums={state.similarAlbums}
+					loadingDiscovery={state.loadingDiscovery}
+					artistName={album.artist_name}
+				/>
+			</LazySection>
 		</div>
 	{:else}
 		<div class="dn-album-page flex min-h-[50vh] items-center justify-center">

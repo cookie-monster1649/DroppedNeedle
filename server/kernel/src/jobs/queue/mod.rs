@@ -45,7 +45,8 @@ pub mod lease;
 pub mod runner;
 pub(crate) mod sql;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rusqlite::{OptionalExtension, Transaction, named_params};
@@ -393,13 +394,14 @@ impl JobCtx {
 }
 
 /// The jobs table. Cloneable; clones share the clock, the owner minter and
-/// the wake channel.
+/// the wake channels.
 #[derive(Clone)]
 pub struct JobQueue {
     pub(crate) db: Db,
     clock: Arc<dyn Clock>,
     pub(crate) owners: Owner,
     wake: Arc<watch::Sender<u64>>,
+    kind_wakes: Arc<Mutex<HashMap<&'static str, watch::Sender<u64>>>>,
 }
 
 impl std::fmt::Debug for JobQueue {
@@ -408,15 +410,35 @@ impl std::fmt::Debug for JobQueue {
     }
 }
 
+fn wake_kind_map(map: &Mutex<HashMap<&'static str, watch::Sender<u64>>>, kind: JobKind) {
+    let wakes = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(sender) = wakes.get(kind.name()) {
+        sender.send_modify(|count| *count = count.wrapping_add(1));
+    }
+}
+
 impl JobQueue {
     /// The jobs table on `db`, stamped by `clock`.
     pub fn new(db: Db, clock: Arc<dyn Clock>) -> Self {
+        let kind_wakes = db.job_wakes();
         Self {
             db,
             clock,
             owners: Owner::new(),
             wake: Arc::new(watch::channel(0).0),
+            kind_wakes,
         }
+    }
+
+    pub(crate) fn subscribe_kind(&self, kind: JobKind) -> watch::Receiver<u64> {
+        let mut wakes = self
+            .kind_wakes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        wakes
+            .entry(kind.name())
+            .or_insert_with(|| watch::channel(0).0)
+            .subscribe()
     }
 
     pub(crate) fn now(&self) -> i64 {
@@ -465,6 +487,10 @@ impl JobQueue {
             )
             .optional()?;
         if let Some(id) = added {
+            let wakes = Arc::clone(&self.kind_wakes);
+            crate::db::scope::on_commit(self.db.lane_id(), move || {
+                wake_kind_map(&wakes, kind);
+            });
             return Ok(Enqueued { id, joined: false });
         }
         let id = tx
@@ -679,6 +705,19 @@ impl JobQueue {
             })
             .await
     }
+}
+
+/// How many rows of each kind failed for good at or after `since_ms`
+/// (unix milliseconds), by kind; kinds with none are left out.
+pub async fn failed_since(db: &Db, since_ms: i64) -> Result<Vec<(String, u64)>, DbError> {
+    db.read("jobs-failed-since", move |conn| {
+        let mut statement = conn.prepare_cached(sql::FAILED_SINCE.text())?;
+        let rows = statement.query_map(rusqlite::named_params! {":since": since_ms}, |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    })
+    .await
 }
 
 /// Queued, running and kept failed rows per kind, for the admin view.

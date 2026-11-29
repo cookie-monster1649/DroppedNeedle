@@ -174,6 +174,7 @@ impl Fixtures {
             Arc::new(droppedneedle_providers::ReqwestWire::new(http)),
             droppedneedle_providers::ProviderEndpoints {
                 listenbrainz: format!("{}/lb", self.base),
+                listenbrainz_labs: format!("{}/labs", self.base),
                 lastfm: format!("{}/lastfm/2.0/", self.base),
                 audiodb: format!("{}/audiodb", self.base),
                 wikidata: format!("{}/wikidata", self.base),
@@ -212,9 +213,10 @@ fn routes() -> Vec<Route> {
             json!({"release-group-count": 0, "release-group-offset": 0, "release-groups": []})
                 .to_string(),
         ),
+        // Only the band's releases: every other artist browses as missing.
         route(
             "/mb/ws/2/release".to_owned(),
-            Some(("inc", "artist-credits")),
+            Some(("artist", BAND)),
             fixture("mb_artist_releases_band.json"),
         ),
         route(
@@ -263,9 +265,14 @@ fn routes() -> Vec<Route> {
             wikidata_fixture("commons_imageinfo_credit.json"),
         ),
         route(
-            format!("/lb/1/lb-radio/artist/{ARTIST}"),
+            "/labs/similar-artists/json".to_owned(),
+            Some(("artist_mbids", ARTIST)),
+            upstream_fixture("labs_similar_artists"),
+        ),
+        route(
+            "/lb/1/popularity/artist".to_owned(),
             None,
-            upstream_fixture("lb_radio_artist"),
+            upstream_fixture("lb_artist_popularity"),
         ),
         route(
             format!("/lb/1/popularity/top-release-groups-for-artist/{ARTIST}"),
@@ -362,15 +369,11 @@ impl CatalogSettings for TestSettings {
 fn catalog_on(upstream: Upstream, dir: &crate::common::ScratchDir) -> Catalog {
     let db =
         droppedneedle_kernel::db::Db::open_for_tests(&dir.join("app.db")).expect("database opens");
-    let warm = crate::common::bundles::cover_warm_at(
+    let sources = crate::common::bundles::quiet_page_sources(
         &db,
         Arc::new(droppedneedle_kernel::clock::SystemClock),
     );
-    Catalog::new(
-        upstream,
-        LocalCatalog::new(db),
-        crate::common::bundles::quiet_page_sources(warm),
-    )
+    Catalog::new(upstream, LocalCatalog::new(db), sources)
 }
 
 /// The library: Radiohead with OK Computer (identified as the CD edition,
@@ -955,7 +958,7 @@ async fn artist_sections_use_listenbrainz_then_lastfm() {
     assert_eq!(
         names,
         ["Lana Del Rey", "Portishead"],
-        "seed artist dropped, most listened first"
+        "co-listening first, with fame divided out"
     );
     assert_eq!(similar["similar_artists"][1]["listen_count"], 7500);
 
@@ -1014,7 +1017,7 @@ async fn artist_sections_use_listenbrainz_then_lastfm() {
             "requested": false,
             "cover_url": format!("/api/v3/covers/release-group/{DUMMY_GROUP}?size=500")
         }]),
-        "no ListenBrainz albums for the similar artists, so Last.fm's fill in"
+        "no MusicBrainz albums for the similar artists, so Last.fm's fill in"
     );
     assert_eq!(similar_albums["source"], "lastfm", "{similar_albums}");
 
@@ -1031,12 +1034,26 @@ async fn artist_sections_use_listenbrainz_then_lastfm() {
     assert_eq!(lastfm["listeners"], 6_000_000);
     assert_eq!(lastfm["similar_artists"][0]["name"], "Thom Yorke");
 
+    // Similar artists are ListenBrainz's for everyone, a person asking for
+    // Last.fm included.
+    let one_answer = get(
+        &app,
+        &format!("/api/v3/artists/{ARTIST}/similar?count=5&source=lastfm"),
+    )
+    .await;
+    assert_eq!(
+        (&one_answer["source"], &one_answer["asked_source"]),
+        (&json!("listenbrainz"), &json!("listenbrainz")),
+        "{one_answer}"
+    );
+    assert_eq!(one_answer["similar_artists"][0]["name"], "Lana Del Rey");
+
     // Asked for Last.fm with no Last.fm key to read with, ListenBrainz
     // stands in.
     rig.deps.lastfm.delete(USER).await.unwrap();
     let stood_in = get(
         &app,
-        &format!("/api/v3/artists/{ARTIST}/similar?count=5&source=lastfm"),
+        &format!("/api/v3/artists/{ARTIST}/top-albums?source=lastfm"),
     )
     .await;
     assert_eq!(
@@ -1048,7 +1065,78 @@ async fn artist_sections_use_listenbrainz_then_lastfm() {
         (&json!("listenbrainz"), &json!("lastfm"), &json!(["lastfm"])),
         "{stood_in}"
     );
-    assert_eq!(stood_in["similar_artists"][0]["name"], "Lana Del Rey");
+    assert_eq!(titles(&stood_in["albums"]), ["OK Computer", "Kid A"]);
+}
+
+#[tokio::test]
+async fn album_lastfm_skips_release_group_mbid_lookup() {
+    let mut routes = routes();
+    routes.push(Route {
+        path: "/lastfm/2.0/".to_owned(),
+        param: Some(("mbid", OK_COMPUTER)),
+        status: 200,
+        body: json!({"error": 6, "message": "Album not found"}).to_string(),
+    });
+    routes.push(Route {
+        path: "/lastfm/2.0/".to_owned(),
+        param: Some(("method", "album.getInfo")),
+        status: 200,
+        body: json!({
+            "album": {
+                "name": "OK Computer",
+                "artist": "Radiohead",
+                "url": "https://www.last.fm/music/Radiohead/OK+Computer",
+                "listeners": "2000000",
+                "playcount": "50000000",
+                "tags": { "tag": [{ "name": "alternative rock", "url": "https://www.last.fm/tag/alternative+rock" }] },
+                "wiki": { "summary": "Third studio album by Radiohead." }
+            }
+        })
+        .to_string(),
+    });
+    let fixtures = Fixtures::start_with(routes).await;
+    let (app, _rig) = app(&fixtures).await;
+
+    let body = get(
+        &app,
+        &format!(
+            "/api/v3/albums/{OK_COMPUTER}/lastfm?artist_name=Radiohead&album_name=OK%20Computer"
+        ),
+    )
+    .await;
+    assert_eq!(body["listeners"], 2_000_000);
+    assert_eq!(body["playcount"], 50_000_000);
+    assert_eq!(
+        fixtures.hits("/lastfm/2.0/"),
+        1,
+        "album Last.fm lookup must go straight to artist + album name without a release-group mbid miss"
+    );
+}
+
+#[tokio::test]
+async fn listenbrainz_top_albums_shares_cache_across_counts() {
+    let fixtures = Fixtures::start().await;
+    let (app, _rig) = app(&fixtures).await;
+
+    let first = get(
+        &app,
+        &format!("/api/v3/artists/{ARTIST}/top-albums?count=1"),
+    )
+    .await;
+    let second = get(
+        &app,
+        &format!("/api/v3/artists/{ARTIST}/top-albums?count=5"),
+    )
+    .await;
+    assert_eq!(titles(&first["albums"]), ["OK Computer"]);
+    assert_eq!(titles(&second["albums"]), ["OK Computer", "Kid A"]);
+    assert_eq!(
+        fixtures.hits(&format!(
+            "/lb/1/popularity/top-release-groups-for-artist/{ARTIST}"
+        )),
+        1,
+        "different count values must share one ListenBrainz top-release-groups cache entry"
+    );
 }
 
 #[tokio::test]
@@ -1672,10 +1760,10 @@ async fn a_commons_portrait_answers_its_credit_as_plain_text() {
     );
 }
 
-/// A section built past a failed ListenBrainz read is not cached as the
-/// answer: once ListenBrainz is back, the next read gets the whole one.
-/// Top songs lose their album links and similar albums lose an artist
-/// while the read behind them fails.
+/// A section built past a failed read is not cached as the answer: once
+/// the service is back, the next read gets the whole one. Top songs lose
+/// their album links while ListenBrainz fails, and similar albums lose an
+/// artist while its MusicBrainz discography fails.
 #[tokio::test]
 async fn a_passing_failure_is_not_cached_as_a_short_section() {
     use droppedneedle_catalog::metadata::models::AlbumRef;
@@ -1692,15 +1780,15 @@ async fn a_passing_failure_is_not_cached_as_a_short_section() {
     const BORN_TO_DIE: &str = "5e6f7a8b-2222-4c2d-8e3f-4a5b6c7d8e9f";
     let lb = |path: &str| format!("{}/1/{path}", listenbrainz::DEFAULT_BASE_URL);
     let down = Scripted::Transport(TransportKind::Connect);
-    let group = |id: &str, name: &str, artist: &str| {
-        json!([{
-            "artist_mbids": [],
-            "artist_name": artist,
-            "release_group_mbid": id,
-            "release_group": {"name": name},
-            "total_listen_count": 100
-        }])
+    let discography = |id: &str, name: &str, (artist, mbid): (&str, &str)| Scripted::Answer {
+        status: 200,
+        headers: Vec::new(),
+        body: json!({"release-group-count": 1, "release-group-offset": 0,
+            "release-groups": [{"id": id, "title": name, "primary-type": "Album",
+                "secondary-types": [], "artist-credit": [{"name": artist,
+                    "joinphrase": "", "artist": {"id": mbid, "name": artist}}]}]})
         .to_string()
+        .into_bytes(),
     };
 
     // Each failing read fails both of its attempts, then answers.
@@ -1728,33 +1816,49 @@ async fn a_passing_failure_is_not_cached_as_a_short_section() {
         },
     );
     wire.answer(
-        &lb(&format!("lb-radio/artist/{ARTIST}")),
+        &format!("{}/similar-artists/json", listenbrainz::LABS_BASE_URL),
         200,
         &[],
-        upstream_fixture("lb_radio_artist"),
+        upstream_fixture("labs_similar_artists"),
     );
-    let lana = lb(&format!("popularity/top-release-groups-for-artist/{LANA}"));
-    wire.on(Method::Get, &lana, down.clone());
-    wire.on(Method::Get, &lana, down);
-    wire.answer(
-        &lana,
-        200,
-        &[],
-        group(BORN_TO_DIE, "Born to Die", "Lana Del Rey"),
+    wire.on(
+        Method::Post,
+        &lb("popularity/artist"),
+        Scripted::Answer {
+            status: 200,
+            headers: Vec::new(),
+            body: upstream_fixture("lb_artist_popularity").into_bytes(),
+        },
     );
-    wire.answer(
-        &lb(&format!(
-            "popularity/top-release-groups-for-artist/{PORTISHEAD}"
-        )),
-        200,
-        &[],
-        group(DUMMY_GROUP, "Dummy", "Portishead"),
+    // One browse address serves both artists' discographies, in the order
+    // they are read: Lana Del Rey's fails both attempts, Portishead's
+    // answers, and the next read of Lana Del Rey's answers.
+    let browse = "http://127.0.0.1:9/ws/2/release-group";
+    let portishead = discography(DUMMY_GROUP, "Dummy", ("Portishead", PORTISHEAD));
+    for answer in [
+        down.clone(),
+        down,
+        portishead.clone(),
+        discography(BORN_TO_DIE, "Born to Die", ("Lana Del Rey", LANA)),
+        portishead,
+    ] {
+        wire.on(Method::Get, browse, answer);
+    }
+    wire.on(
+        Method::Post,
+        &lb("popularity/release-group"),
+        Scripted::Answer {
+            status: 200,
+            headers: Vec::new(),
+            body: b"[]".to_vec(),
+        },
     );
     let providers = Arc::new(Providers::over_wire(
         wire,
         Arc::new(droppedneedle_kernel::clock::SystemClock),
         ProviderEndpoints {
             listenbrainz: listenbrainz::DEFAULT_BASE_URL.to_owned(),
+            listenbrainz_labs: listenbrainz::LABS_BASE_URL.to_owned(),
             ..ProviderEndpoints::closed()
         },
     ));
@@ -1817,7 +1921,7 @@ async fn a_passing_failure_is_not_cached_as_a_short_section() {
     assert_eq!(
         ids(&second.albums),
         [BORN_TO_DIE, DUMMY_GROUP],
-        "both artists once ListenBrainz answers"
+        "both artists once MusicBrainz answers"
     );
 }
 
@@ -1846,9 +1950,10 @@ impl CatalogSettings for ListenBrainzOff {
     }
 }
 
-/// "You Might Also Like" asks the service the person prefers first, and
-/// the other one when that is switched off; with neither usable it says
-/// it is not set up.
+/// "You Might Also Like" takes its similar artists from the one answer,
+/// a Last.fm-first person's too, and their albums from the service the
+/// person prefers first, the other one when that is switched off; with
+/// neither usable it says it is not set up.
 #[tokio::test]
 async fn similar_albums_follow_the_persons_service() {
     use droppedneedle_kernel::runtime_config::sections::ListenSource;
@@ -1900,7 +2005,7 @@ async fn similar_albums_follow_the_persons_service() {
             .filter_map(|album| album.musicbrainz_id.clone())
             .collect::<Vec<_>>()
     };
-    let radio = format!("/lb/1/lb-radio/artist/{ARTIST}");
+    let labs = "/labs/similar-artists/json";
 
     listening
         .update_prefs(USER, &prefer(ListenSource::Lastfm))
@@ -1915,7 +2020,11 @@ async fn similar_albums_follow_the_persons_service() {
         (ListenSource::Lastfm, true)
     );
     assert_eq!(ids(&lastfm_first.albums), [DUMMY_GROUP]);
-    assert_eq!(fixtures.hits(&radio), 0, "ListenBrainz was not asked");
+    assert_eq!(
+        fixtures.hits(labs),
+        1,
+        "the similar artists are ListenBrainz's one answer"
+    );
 
     listening
         .update_prefs(USER, &prefer(ListenSource::Listenbrainz))
@@ -1941,7 +2050,11 @@ async fn similar_albums_follow_the_persons_service() {
         (ListenSource::Listenbrainz, false, 0),
         "ListenBrainz off and no Last.fm key: nothing can be asked"
     );
-    assert_eq!(fixtures.hits(&radio), 0, "ListenBrainz was never asked");
+    assert_eq!(
+        fixtures.hits(labs),
+        1,
+        "ListenBrainz is not asked while it is off"
+    );
 }
 
 /// Provider answers outlive a restart: an album header read once from
@@ -2149,6 +2262,575 @@ async fn a_song_nothing_places_is_asked_again_after_a_day() {
     page().await.unwrap();
     searched(2).await;
     assert_eq!(searches(), 2, "a miss older than a day is asked again");
+}
+
+#[tokio::test]
+async fn fill_artist_images_skips_mb_when_audiodb_off_or_name_fallback_off() {
+    use droppedneedle_providers::test_support::ScriptedWire;
+    use droppedneedle_providers::{ProviderEndpoints, audiodb};
+
+    struct AudioDbSettings {
+        inner: TestSettings,
+        enabled: bool,
+        name_fallback: bool,
+    }
+    impl CatalogSettings for AudioDbSettings {
+        fn musicbrainz(&self) -> Option<MusicBrainzSettings> {
+            self.inner.musicbrainz()
+        }
+        fn preferences(&self) -> UserPreferences {
+            self.inner.preferences()
+        }
+        fn advanced(&self) -> AdvancedSettings {
+            AdvancedSettings {
+                audiodb_enabled: self.enabled,
+                audiodb_name_search_fallback: self.name_fallback,
+                ..self.inner.advanced()
+            }
+        }
+        fn listenbrainz_enabled(&self) -> bool {
+            self.inner.listenbrainz_enabled()
+        }
+        fn store_region(&self) -> Option<String> {
+            self.inner.store_region()
+        }
+    }
+
+    let mb = "http://127.0.0.1:9/ws/2";
+    let wire = Arc::new(ScriptedWire::new());
+    let audiodb_url = format!("{}/123/artist-mb.php", audiodb::DEFAULT_BASE_URL);
+    wire.answer(
+        &audiodb_url,
+        200,
+        &[],
+        audiodb_fixture("artist_mb_found.json"),
+    );
+    let providers = Arc::new(Providers::over_wire(
+        wire.clone(),
+        Arc::new(droppedneedle_kernel::clock::SystemClock),
+        ProviderEndpoints {
+            audiodb: audiodb::DEFAULT_BASE_URL.to_owned(),
+            ..ProviderEndpoints::closed()
+        },
+    ));
+    let dir = crate::common::ScratchDir::new("reads-catalog-audiodb-fill");
+    crate::common::migrated_db(&dir.join("app.db"));
+    let rig = AuthRig::new("reads-catalog-audiodb-fill").await;
+
+    let off = catalog_on(
+        Upstream::new(
+            providers.clone(),
+            Arc::new(AudioDbSettings {
+                inner: TestSettings {
+                    mb_url: mb.to_owned(),
+                },
+                enabled: false,
+                name_fallback: false,
+            }),
+            rig.deps.clone(),
+            crate::common::listening_store(&rig.platform),
+        ),
+        &dir,
+    );
+    assert!(!off.fill_artist_images(ARTIST).await);
+    assert!(
+        wire.sent().is_empty(),
+        "audiodb_enabled = false must send 0 MB and 0 AudioDB calls"
+    );
+
+    let on_mbid_only = catalog_on(
+        Upstream::new(
+            providers,
+            Arc::new(AudioDbSettings {
+                inner: TestSettings {
+                    mb_url: mb.to_owned(),
+                },
+                enabled: true,
+                name_fallback: false,
+            }),
+            rig.deps.clone(),
+            crate::common::listening_store(&rig.platform),
+        ),
+        &dir,
+    );
+    assert!(on_mbid_only.fill_artist_images(ARTIST).await);
+    let sent = wire.sent();
+    assert_eq!(sent.len(), 1, "only AudioDB artist-mb lookup should fire");
+    assert!(
+        sent[0].url.path().ends_with("/artist-mb.php"),
+        "expected AudioDB artist-mb.php, got {}",
+        sent[0].url
+    );
+}
+
+#[tokio::test]
+async fn owned_top_songs_skip_mb_and_keep_owned_track_numbers() {
+    use droppedneedle_kernel::db::Lane;
+    use droppedneedle_kernel::runtime_config::sections::ListenSource;
+    use droppedneedle_providers::test_support::ScriptedWire;
+    use droppedneedle_providers::{ProviderEndpoints, listenbrainz};
+
+    const REC_OWNED: &str = "11111111-2222-4333-8444-555555555555";
+    const REC_UNOWNED: &str = "22222222-3333-4444-8555-666666666666";
+    const SHARED_REL: &str = "33333333-4444-4555-8666-777777777777";
+    const LOCAL_RG: &str = "44444444-5555-4666-8777-888888888888";
+
+    let mb = "http://127.0.0.1:9/ws/2";
+    let wire = Arc::new(ScriptedWire::new());
+    wire.answer(
+        &format!(
+            "{}/1/popularity/top-recordings-for-artist/{ARTIST}",
+            listenbrainz::DEFAULT_BASE_URL
+        ),
+        200,
+        &[],
+        json!([
+            {
+                "recording_mbid": REC_OWNED,
+                "recording_name": "Owned Song",
+                "artist_name": "Radiohead",
+                "release_mbid": SHARED_REL,
+                "total_listen_count": 500
+            },
+            {
+                "recording_mbid": REC_UNOWNED,
+                "recording_name": "Unowned Song",
+                "artist_name": "Radiohead",
+                "release_mbid": SHARED_REL,
+                "total_listen_count": 400
+            }
+        ])
+        .to_string(),
+    );
+    // Shared release returns disc 1 track 9 for REC_OWNED and disc 1 track 3 for REC_UNOWNED.
+    wire.answer(
+        &format!("{mb}/release/{SHARED_REL}"),
+        200,
+        &[],
+        json!({
+            "id": SHARED_REL,
+            "title": "Shared Release",
+            "media": [{
+                "position": 1,
+                "tracks": [
+                    {"id": "rt-1", "position": 9, "title": "Owned Song", "recording": {"id": REC_OWNED, "title": "Owned Song"}},
+                    {"id": "rt-2", "position": 3, "title": "Unowned Song", "recording": {"id": REC_UNOWNED, "title": "Unowned Song"}}
+                ]
+            }]
+        })
+        .to_string(),
+    );
+    // Unowned song recording lookup returns an official studio album (no search needed!).
+    wire.answer(
+        &format!("{mb}/recording/{REC_UNOWNED}"),
+        200,
+        &[],
+        json!({
+            "id": REC_UNOWNED,
+            "title": "Unowned Song",
+            "releases": [{
+                "id": SHARED_REL,
+                "title": "Shared Release",
+                "status": "Official",
+                "date": "2000-01-01",
+                "release-group": {"id": OK_COMPUTER, "primary-type": "Album", "secondary-types": []}
+            }]
+        })
+        .to_string(),
+    );
+
+    let providers = Arc::new(Providers::over_wire(
+        wire.clone(),
+        Arc::new(droppedneedle_kernel::clock::SystemClock),
+        ProviderEndpoints {
+            listenbrainz: listenbrainz::DEFAULT_BASE_URL.to_owned(),
+            ..ProviderEndpoints::closed()
+        },
+    ));
+    let dir = crate::common::ScratchDir::new("reads-catalog-owned-top-songs");
+    let db_path = dir.join("app.db");
+    crate::common::migrated_db(&db_path);
+    let db = droppedneedle_kernel::db::Db::open_for_tests(&db_path).unwrap();
+    db.write(Lane::Foreground, "seed owned track", move |tx| {
+        tx.execute_batch(&format!(
+            "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at) \
+             VALUES ('a1', 'Radiohead', 'radiohead', 'group', 1, 1); \
+             INSERT INTO local_artist_external_identities (local_artist_id, provider, provider_artist_id, decision_source, selected_at) \
+             VALUES ('a1', 'musicbrainz', '{ARTIST}', 'manual', 1); \
+             INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, album_artist_name, album_artist_name_folded, album_artist_id, grouping_source, created_at, updated_at, has_indexed_track) \
+             VALUES ('al1', 'r1', 'g1', 'My Edition', 'my edition', 'Radiohead', 'radiohead', 'a1', 'automatic', 1, 1, 1); \
+             INSERT INTO local_album_external_identities (local_album_id, provider, release_group_mbid, decision_source, selected_at) \
+             VALUES ('al1', 'musicbrainz', '{LOCAL_RG}', 'manual', 1); \
+             INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, album_title, album_title_folded, disc_number, track_number, file_format, availability, ingest_source, imported_at, membership_source) \
+             VALUES ('t1', 'al1', 'r1', '/music/owned.flac', 'owned.flac', 'h1', 1, 1, 's1', 'Owned Song', 'owned song', 'My Edition', 'my edition', 2, 5, 'flac', 'indexed', 'scan', 1, 'automatic'); \
+             INSERT INTO local_track_artists (local_track_id, position, local_artist_id, role, credited_name) \
+             VALUES ('t1', 0, 'a1', 'main', 'Radiohead'); \
+             INSERT INTO local_track_external_identities (local_track_id, provider, recording_mbid, decision_source, selected_at) \
+             VALUES ('t1', 'musicbrainz', '{REC_OWNED}', 'manual', 1);"
+        ))?;
+        Ok::<_, droppedneedle_kernel::db::DbError>(())
+    })
+    .await
+    .unwrap();
+
+    let rig = AuthRig::new("reads-catalog-owned-top-songs").await;
+    rig.seed_user("ada", Role::User).await;
+    link_listenbrainz(&rig).await;
+    let catalog = catalog_on(
+        Upstream::new(
+            providers.clone(),
+            Arc::new(TestSettings {
+                mb_url: mb.to_owned(),
+            }),
+            rig.deps.clone(),
+            crate::common::listening_store(&rig.platform),
+        ),
+        &dir,
+    );
+
+    // First call triggers background warming for the unowned song only.
+    let first = catalog
+        .artist_page_top_songs(USER, ARTIST, 5, Some(ListenSource::Listenbrainz))
+        .await
+        .unwrap();
+    assert_eq!(first.songs[0].disc_number, Some(2));
+    assert_eq!(first.songs[0].track_number, Some(5));
+    assert_eq!(first.songs[0].release_group_mbid.as_deref(), Some(LOCAL_RG));
+
+    // Wait for background release & recording warming to commit to cache.
+    for _ in 0..200 {
+        providers.cache.forget(&[]).await;
+        let mb_rows = providers
+            .cache
+            .stats()
+            .await
+            .iter()
+            .find(|stats| stats.source == droppedneedle_providers::Source::MusicBrainz)
+            .map_or(0, |stats| stats.rows);
+        let sent = wire.sent();
+        if mb_rows >= 2
+            && sent.iter().any(|s| s.url.path().ends_with(SHARED_REL))
+            && sent.iter().any(|s| s.url.path().ends_with(REC_UNOWNED))
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Second call reads the now-cached shared release: owned song must keep disc 2 track 5!
+    let second = catalog
+        .artist_page_top_songs(USER, ARTIST, 5, Some(ListenSource::Listenbrainz))
+        .await
+        .unwrap();
+    assert_eq!(
+        second.songs[0].disc_number,
+        Some(2),
+        "owned song disc_number must not be clobbered by shared release"
+    );
+    assert_eq!(
+        second.songs[0].track_number,
+        Some(5),
+        "owned song track_number must not be clobbered by shared release"
+    );
+    assert_eq!(second.songs[1].disc_number, Some(1));
+    assert_eq!(second.songs[1].track_number, Some(3));
+    assert_eq!(
+        second.songs[1].release_group_mbid.as_deref(),
+        Some(OK_COMPUTER)
+    );
+
+    let sent = wire.sent();
+    assert!(
+        !sent.iter().any(|s| s.url.path().ends_with(REC_OWNED)),
+        "owned song must not trigger lookup_recording"
+    );
+    assert!(
+        !sent
+            .iter()
+            .any(|s| s.url.path().ends_with("/ws/2/recording")),
+        "unowned song with official album release must skip search_recordings_query: {sent:?}"
+    );
+}
+
+#[tokio::test]
+async fn warm_song_group_falls_back_to_search_for_compilation_only_recording() {
+    use droppedneedle_kernel::runtime_config::sections::ListenSource;
+    use droppedneedle_providers::test_support::ScriptedWire;
+    use droppedneedle_providers::{ProviderEndpoints, listenbrainz};
+
+    const REC_COMP: &str = "55555555-6666-4777-8888-999999999999";
+    const COMP_RG: &str = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+    const COMP_REL: &str = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+
+    let mb = "http://127.0.0.1:9/ws/2";
+    let wire = Arc::new(ScriptedWire::new());
+    wire.answer(
+        &format!(
+            "{}/1/popularity/top-recordings-for-artist/{ARTIST}",
+            listenbrainz::DEFAULT_BASE_URL
+        ),
+        200,
+        &[],
+        json!([{
+            "recording_mbid": REC_COMP,
+            "recording_name": "Karma Police",
+            "artist_name": "Radiohead",
+            "total_listen_count": 300
+        }])
+        .to_string(),
+    );
+    wire.answer(
+        &format!("{mb}/recording/{REC_COMP}"),
+        200,
+        &[],
+        json!({
+            "id": REC_COMP,
+            "title": "Karma Police",
+            "releases": [{
+                "id": COMP_REL,
+                "title": "Greatest Hits",
+                "status": "Official",
+                "date": "2008-01-01",
+                "release-group": {"id": COMP_RG, "primary-type": "Album", "secondary-types": ["Compilation"]}
+            }]
+        })
+        .to_string(),
+    );
+    wire.answer(
+        &format!("{mb}/recording"),
+        200,
+        &[],
+        json!({
+            "count": 1,
+            "offset": 0,
+            "recordings": [{
+                "id": REC_COMP,
+                "title": "Karma Police",
+                "releases": [{
+                    "id": RELEASE_CD,
+                    "title": "OK Computer",
+                    "status": "Official",
+                    "date": "1997-06-16",
+                    "release-group": {"id": OK_COMPUTER, "primary-type": "Album", "secondary-types": []}
+                }]
+            }]
+        })
+        .to_string(),
+    );
+    let providers = Arc::new(Providers::over_wire(
+        wire.clone(),
+        Arc::new(droppedneedle_kernel::clock::SystemClock),
+        ProviderEndpoints {
+            listenbrainz: listenbrainz::DEFAULT_BASE_URL.to_owned(),
+            ..ProviderEndpoints::closed()
+        },
+    ));
+    let dir = crate::common::ScratchDir::new("reads-catalog-comp-fallback");
+    crate::common::migrated_db(&dir.join("app.db"));
+    let rig = AuthRig::new("reads-catalog-comp-fallback").await;
+    rig.seed_user("ada", Role::User).await;
+    link_listenbrainz(&rig).await;
+    let catalog = catalog_on(
+        Upstream::new(
+            providers,
+            Arc::new(TestSettings {
+                mb_url: mb.to_owned(),
+            }),
+            rig.deps.clone(),
+            crate::common::listening_store(&rig.platform),
+        ),
+        &dir,
+    );
+
+    catalog
+        .artist_page_top_songs(USER, ARTIST, 5, Some(ListenSource::Listenbrainz))
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if wire
+            .sent()
+            .iter()
+            .any(|s| s.url.path().ends_with("/ws/2/recording"))
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let sent = wire.sent();
+    assert!(
+        sent.iter().any(|s| s.url.path().ends_with(REC_COMP)),
+        "lookup_recording must run first"
+    );
+    assert!(
+        sent.iter()
+            .any(|s| s.url.path().ends_with("/ws/2/recording")),
+        "compilation-only lookup_recording must fall back to search_recordings_query"
+    );
+}
+
+#[tokio::test]
+async fn precache_library_since_filters_by_watermark() {
+    use droppedneedle_kernel::db::Lane;
+
+    let dir = crate::common::ScratchDir::new("reads-catalog-precache-since");
+    let db_path = dir.join("app.db");
+    crate::common::migrated_db(&db_path);
+    let db = droppedneedle_kernel::db::Db::open_for_tests(&db_path).unwrap();
+    db.write(Lane::Foreground, "seed old and new albums", move |tx| {
+        tx.execute_batch(&format!(
+            "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at) VALUES \
+               ('a-old', 'Old Band', 'old band', 'group', 1000, 1000), \
+               ('a-new', 'New Band', 'new band', 'group', 5000, 5000); \
+             INSERT INTO local_artist_external_identities (local_artist_id, provider, provider_artist_id, decision_source, selected_at) VALUES \
+               ('a-old', 'musicbrainz', '{ARTIST}', 'manual', 1000), \
+               ('a-new', 'musicbrainz', '{PORTISHEAD_ID}', 'manual', 5000); \
+             INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, album_artist_name, album_artist_name_folded, album_artist_id, grouping_source, created_at, updated_at, has_indexed_track) VALUES \
+               ('al-old', 'r1', 'g-old', 'Old Album', 'old album', 'Old Band', 'old band', 'a-old', 'automatic', 1000, 1000, 1), \
+               ('al-new', 'r1', 'g-new', 'New Album', 'new album', 'New Band', 'new band', 'a-new', 'automatic', 5000, 5000, 1); \
+             INSERT INTO local_album_artists (local_album_id, position, local_artist_id, role, credited_name) VALUES \
+               ('al-old', 0, 'a-old', 'main', 'Old Band'), \
+               ('al-new', 0, 'a-new', 'main', 'New Band'); \
+             INSERT INTO local_album_external_identities (local_album_id, provider, release_group_mbid, decision_source, selected_at) VALUES \
+               ('al-old', 'musicbrainz', '{OK_COMPUTER}', 'manual', 1000), \
+               ('al-new', 'musicbrainz', '{KID_A}', 'manual', 5000);"
+        ))?;
+        Ok::<_, droppedneedle_kernel::db::DbError>(())
+    })
+    .await
+    .unwrap();
+
+    let rig = AuthRig::new("reads-catalog-precache-since").await;
+    let catalog = catalog_on(
+        Upstream::new(
+            Arc::new(Providers::closed()),
+            Arc::new(TestSettings {
+                mb_url: "http://127.0.0.1:9/ws/2".to_owned(),
+            }),
+            rig.deps.clone(),
+            crate::common::listening_store(&rig.platform),
+        ),
+        &dir,
+    );
+
+    let full = catalog.precache_library().await.unwrap();
+    assert_eq!(full.artists.len(), 2);
+    assert_eq!(full.albums.len(), 2);
+
+    let incremental = catalog.precache_library_since(3000).await.unwrap();
+    assert_eq!(incremental.artists.len(), 1);
+    assert_eq!(incremental.artists[0].mbid, PORTISHEAD_ID);
+    assert_eq!(incremental.albums.len(), 1);
+    assert_eq!(incremental.albums[0].release_group_mbid, KID_A);
+}
+
+#[tokio::test]
+async fn background_artist_images_skips_live_audiodb_on_shared_key() {
+    use droppedneedle_providers::test_support::ScriptedWire;
+    use droppedneedle_providers::{
+        ProviderEndpoints, RequestPriority, audiodb, musicbrainz, wikidata,
+    };
+
+    let wire = Arc::new(ScriptedWire::new());
+    wire.answer(
+        &format!("{}/123/artist-mb.php", audiodb::DEFAULT_BASE_URL),
+        200,
+        &[],
+        audiodb_fixture("artist_mb_found.json"),
+    );
+    wire.answer(
+        &format!(
+            "{}/custom-paid-key/artist-mb.php",
+            audiodb::DEFAULT_BASE_URL
+        ),
+        200,
+        &[],
+        audiodb_fixture("artist_mb_found.json"),
+    );
+    wire.answer(
+        &format!("{}/w/api.php", wikidata::WIKIDATA_BASE),
+        200,
+        &[],
+        include_str!("../fixtures/wikidata/search_p434_no_hits.json"),
+    );
+    wire.answer(
+        &format!("{}/artist/{ARTIST}", musicbrainz::MB_API_BASE),
+        200,
+        &[],
+        fixture("mb_artist.json"),
+    );
+    wire.answer(
+        &format!("{}/w/api.php", wikidata::WIKIDATA_BASE),
+        200,
+        &[],
+        wikidata_fixture("claims_p18_found.json"),
+    );
+    wire.answer(
+        &format!("{}/w/api.php", wikidata::COMMONS_BASE),
+        200,
+        &[],
+        wikidata_fixture("commons_imageinfo_credit.json"),
+    );
+    let providers = Arc::new(Providers::over_wire(
+        wire.clone(),
+        Arc::new(droppedneedle_kernel::clock::SystemClock),
+        ProviderEndpoints {
+            musicbrainz: musicbrainz::MB_API_BASE.to_owned(),
+            audiodb: audiodb::DEFAULT_BASE_URL.to_owned(),
+            wikidata: wikidata::WIKIDATA_BASE.to_owned(),
+            commons: wikidata::COMMONS_BASE.to_owned(),
+            ..ProviderEndpoints::closed()
+        },
+    ));
+    let dir = crate::common::ScratchDir::new("reads-catalog-bg-audiodb-key");
+    crate::common::migrated_db(&dir.join("app.db"));
+    let rig = AuthRig::new("reads-catalog-bg-audiodb-key").await;
+    let settings = Arc::new(KeyedSettings {
+        inner: TestSettings {
+            mb_url: musicbrainz::MB_API_BASE.to_owned(),
+        },
+        audiodb_key: Mutex::new("123".to_owned()),
+    });
+    let catalog = catalog_on(
+        Upstream::new(
+            providers,
+            settings.clone(),
+            rig.deps.clone(),
+            crate::common::listening_store(&rig.platform),
+        ),
+        &dir,
+    );
+
+    let shared = catalog
+        .artist_image_candidates(ARTIST, RequestPriority::BackgroundSync)
+        .await;
+    assert!(
+        !shared.images.is_empty(),
+        "still resolves Wikidata/Commons fallback"
+    );
+    let audiodb_hits_shared = wire
+        .sent()
+        .iter()
+        .filter(|s| s.url.as_str().contains("theaudiodb.com"))
+        .count();
+    assert_eq!(
+        audiodb_hits_shared, 0,
+        "background warming must not dial AudioDB on the shared free key"
+    );
+
+    *settings.audiodb_key.lock().unwrap() = "custom-paid-key".to_owned();
+    let custom = catalog
+        .artist_image_candidates(ARTIST, RequestPriority::BackgroundSync)
+        .await;
+    assert!(!custom.images.is_empty());
+    let audiodb_hits_custom = wire
+        .sent()
+        .iter()
+        .filter(|s| s.url.as_str().contains("custom-paid-key"))
+        .count();
+    assert_eq!(
+        audiodb_hits_custom, 1,
+        "background warming dials AudioDB when a custom key is configured"
+    );
 }
 
 /// Now, by the system clock the cache under test runs on.

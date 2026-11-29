@@ -9,8 +9,8 @@
 //! `fields` lists what it writes (Picard's tag set) and `picard` fills
 //! that set from an identified release.
 //!
-//! `lyrics` reads the lyrics a file carries (a `.lrc` beside it, or its
-//! lyrics tag) and holds the one lyrics parser.
+//! `lyrics` reads the lyrics a file carries (a `.ttml` or `.lrc` beside
+//! it, or its lyrics tag) and holds the lyrics parsers.
 //!
 //! WMA is unrecognized everywhere here: there is no ASF code,
 //! and every entry point rejects `.wma` before touching the file.
@@ -163,7 +163,7 @@ pub fn format_for_path(path: &Path) -> Result<AudioFormat, TagsError> {
 
 /// The container a lowercase extension, without its dot, is read as, or
 /// `None` when no reader takes it. Soulseek folders count a file as audio
-/// exactly when this returns a container.
+/// exactly when this returns a container; the scan does too, except `.mp4`.
 #[must_use]
 pub fn format_for_extension(extension: &str) -> Option<AudioFormat> {
     match extension {

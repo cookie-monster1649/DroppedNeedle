@@ -16,13 +16,19 @@
 	import SaveBar from '$lib/ui/SaveBar.svelte';
 	import SecretField from '$lib/ui/SecretField.svelte';
 	import TextField from '$lib/ui/TextField.svelte';
+	import { docsUrl } from '$lib/ui/docsUrl';
+	import { outsideLink } from '$lib/ui/outsideLink';
 	import { SECRET_MASK } from '$lib/ui/secretMask';
 	import { createSettingsSection } from '$lib/ui/settingsSection.svelte';
+	import { fillConnection, useSuggestion } from './setup/suggest.svelte';
 
 	import DownloadClientCard from './DownloadClientCard.svelte';
 
 	const statusQuery = getDownloadClientStatusQuery();
 	const test = createTestDownloadClientMutation();
+
+	// An address the setup guide found, filled in while none is set.
+	let { suggested }: { suggested?: string } = $props();
 
 	const section = createSettingsSection(
 		getDownloadClientConfigQuery(),
@@ -39,6 +45,11 @@
 				};
 			}
 		}
+	);
+	useSuggestion(
+		section,
+		() => suggested,
+		(draft, url) => fillConnection(draft, url, true)
 	);
 
 	const status = $derived(statusQuery.data);
@@ -106,6 +117,7 @@
 	{/snippet}
 	{#snippet children(draft)}
 		<DownloadClientCard
+			open={suggested !== undefined}
 			title="slskd"
 			sourceLabel="Soulseek"
 			icon={HardDriveDownload}
@@ -154,10 +166,10 @@
 					{#if mount?.path}
 						<p class="text-xs text-muted">
 							DroppedNeedle looks in
-							<code class="text-muted" data-testid="effective-downloads-path"
-								>{joinSubpath(mount.path, draft.downloads_subpath ?? '')}</code
-							>. The mount itself comes from <code>SLSKD_DOWNLOADS_PATH</code> in docker-compose. Recreate
-							the container after changing it.
+							<code class="text-muted" data-testid="effective-downloads-path">
+								{joinSubpath(mount.path, draft.downloads_subpath ?? '')}
+							</code>. The mount itself comes from <code>SLSKD_DOWNLOADS_PATH</code> in docker-compose.
+							Recreate the container after changing it.
 						</p>
 					{/if}
 					<!-- The subpath editor also renders before the first mount probe has
@@ -176,9 +188,9 @@
 							<div class="space-y-1.5">
 								<label class="text-sm font-bold" for="downloads-subpath">
 									Downloads subfolder
-									<span class="badge badge-ghost badge-xs ml-1 align-middle"
-										>relative to the mount</span
-									>
+									<span class="badge badge-ghost badge-xs ml-1 align-middle">
+										relative to the mount
+									</span>
 								</label>
 								<p class="text-xs text-muted">
 									The folder inside your mount where slskd saves completed downloads.
@@ -200,9 +212,9 @@
 												This looks like a full path. Type only the part after the mount, or leave it
 												empty.
 											</p>
-											<Button size="xs" onclick={() => trimSubpathToRelative(draft)}
-												>Trim to relative</Button
-											>
+											<Button size="xs" onclick={() => trimSubpathToRelative(draft)}>
+												Trim to relative
+											</Button>
 										</div>
 									</div>
 								{/if}
@@ -278,7 +290,15 @@
 									<p class="mt-1 text-muted">
 										Expose slskd's completed-downloads directory to DroppedNeedle
 										<strong>read-write</strong>. For fast moves, keep it and the library inside one
-										common-parent container mount. See the slskd setup section in the README.
+										common-parent container mount. See
+										<a
+											class="link"
+											href={outsideLink(docsUrl('connect-slskd'))}
+											target="_blank"
+											rel="noopener noreferrer"
+										>
+											Connect slskd
+										</a>.
 									</p>
 								</details>
 							</div>

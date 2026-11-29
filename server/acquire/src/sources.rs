@@ -94,7 +94,8 @@ fn sab_error(error: SabnzbdError) -> SourceError {
         SabnzbdError::Api(_)
         | SabnzbdError::NzbRefused { .. }
         | SabnzbdError::NzbPaced { .. }
-        | SabnzbdError::AmbiguousIdentity => SourceError::Unavailable(error.to_string()),
+        | SabnzbdError::AmbiguousIdentity
+        | SabnzbdError::HostNotWhitelisted => SourceError::Unavailable(error.to_string()),
     }
 }
 
@@ -263,10 +264,11 @@ impl SlskdSource {
             single_track: false,
             release_preferred: target.release_preferred,
         };
-        Ok(rank_listing(&hits, request, self.repo.policy())
+        let policy = self.repo.policy();
+        Ok(rank_listing(&hits, request, policy)
             .into_iter()
             .take(MAX_PER_SOURCE)
-            .map(Candidate::from_folder)
+            .map(|pick| Candidate::from_listed_folder(pick, policy))
             .collect())
     }
 }
@@ -438,6 +440,7 @@ impl SlskdSource {
             files_total: u32::try_from(status.files_total).unwrap_or(u32::MAX),
             files_completed: u32::try_from(status.files_completed).unwrap_or(u32::MAX),
             files_failed: u32::try_from(status.files_failed).unwrap_or(u32::MAX),
+            queued_at_client: false,
         })
     }
 
@@ -909,6 +912,7 @@ impl UsenetSource {
             files_total: status.files_total,
             files_completed: status.files_completed,
             files_failed: u32::from(status.status == "failed"),
+            queued_at_client: false,
         })
     }
 

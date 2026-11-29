@@ -91,6 +91,7 @@ impl Corrections {
     }
 
     /// The first administrator, whom automatic merges are recorded under.
+    #[allow(dead_code)] // Unused since the fork; kept for automatic merges.
     pub(super) fn merge_actor(&self) -> Result<Option<String>, CorrectionError> {
         self.db().read_blocking(
             "corrections.merge_actor",

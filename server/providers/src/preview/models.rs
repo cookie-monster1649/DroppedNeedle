@@ -1,4 +1,5 @@
-//! Deezer wire shapes for the preview legs and the artist picture.
+//! Deezer wire shapes for the preview legs, the artist picture and the barcode
+//! lookup.
 //!
 //! Tolerant of unknown fields. A track's, an album's and an artist's id is the
 //! identity of the answer and is required: one without it fails decoding. A
@@ -33,13 +34,48 @@ pub struct Track {
     /// Short title, shown in preference to `title` when it is set.
     #[serde(default)]
     pub title_short: String,
-    /// Position within the album.
+    /// Position within its disc.
     #[serde(default)]
     pub track_position: Option<i64>,
+    /// The disc it is on, counting from 1. The album track list carries it
+    /// (tests/fixtures/deezer/album_tracks.json, 2026-10-20); a row without
+    /// it reads as none.
+    #[serde(default)]
+    pub disk_number: Option<i64>,
     /// 30-second MP3 URL. It is signed and expires, so it is resolved just in
     /// time. Anything but an http or https address reads as none.
     #[serde(default, deserialize_with = "web_address::or_none")]
     pub preview: Option<WebAddress>,
+    /// The track's artist.
+    #[serde(default)]
+    pub artist: Option<Artist>,
+    /// Deezer's popularity score for the track, higher is better known. The
+    /// album track list carries it (tests/fixtures/deezer/album_tracks.json,
+    /// 2026-10-20); a row without it reads as none.
+    #[serde(default)]
+    pub rank: Option<i64>,
+}
+
+/// One track by id, `GET /track/{id}`, which a song link is read through.
+///
+/// Verified against api.deezer.com/track/13791930 on 2026-11-19: tests/fixtures/deezer/track.json.
+/// An id Deezer does not hold is the error object, code 800: tests/fixtures/deezer/track_not_found.json.
+#[derive(Debug, Deserialize)]
+pub struct SongLookup {
+    /// Deezer track id, compared with the id asked for.
+    pub id: i64,
+    /// Full title.
+    #[serde(default)]
+    pub title: String,
+    /// Short title, without the version in brackets.
+    #[serde(default)]
+    pub title_short: String,
+    /// International Standard Recording Code.
+    #[serde(default)]
+    pub isrc: Option<String>,
+    /// Length in seconds.
+    #[serde(default)]
+    pub duration: Option<i64>,
     /// The track's artist.
     #[serde(default)]
     pub artist: Option<Artist>,
@@ -80,6 +116,23 @@ pub struct Album {
 pub struct AlbumTracks {
     /// The tracks, in album order.
     pub data: Vec<Track>,
+}
+
+/// One album by barcode, `GET /album/upc:{barcode}`. The id is the answer; the
+/// barcode is compared with the one asked for, so both fields are required.
+///
+/// Verified against api.deezer.com/album/upc:{barcode} on 2026-11-21 (the
+/// leading-zero form on 2026-11-22): In Rainbows (12 digits) is
+/// tests/fixtures/deezer/album_upc_12.json and Mellon Collie (13 digits) is
+/// album_upc_13.json. The 14-digit form, the leading-zero GTIN-13 form and an
+/// unknown barcode answer the error object, code 800: album_upc_14.json,
+/// album_upc_13_leading_zero.json and album_upc_unknown.json.
+#[derive(Debug, Deserialize)]
+pub struct AlbumByUpc {
+    /// Deezer album id. Decoding requires it.
+    pub id: u64,
+    /// The album's barcode as Deezer holds it, digits as text.
+    pub upc: String,
 }
 
 /// One artist, `GET /artist/{id}`. Its picture is read by exact id.

@@ -22,7 +22,6 @@ use crate::catalog_actions::ActionKind;
 use crate::catalog_actions::CatalogAction;
 use crate::catalog_actions::record_action;
 use crate::catalog_revision::bump_catalog;
-use crate::clock::LibraryClock as _;
 use crate::publish::record::changed_since_written;
 use droppedneedle_kernel::db::Lane;
 
@@ -369,6 +368,7 @@ pub(crate) fn stamp_all(tx: &Transaction<'_>, actor: &str, now: f64) -> rusqlite
     }
     if !albums.is_empty() {
         bump_catalog(tx)?;
+        droppedneedle_kernel::db::notify_on_commit(crate::jobs::MANAGEMENT_WAKEUP);
     }
     Ok(albums.len())
 }

@@ -34,7 +34,7 @@
 //!
 //! Inside the router, matching does not follow registration order (an
 //! overlap panics at build). Every route is registered through the kernel's
-//! mount API (`route_gate` in the server tests refuses any other). What is
+//! mount API (`route_gate` in the gates crate refuses any other). What is
 //! load-bearing is which layers wrap which routes:
 //! - Areas declare their routes as [`Routes`], in posture groups (public,
 //!   user, curator, admin, own credential), and [`mount`] lists them once.
@@ -197,8 +197,13 @@ fn answer(
 /// Every area mounted through [`Routes`], listed once. Serving and the API
 /// document both read this list.
 fn mount(m: Mount<'_>) -> Mount<'_> {
-    m.area(server_routes(), |_| handlers::HealthStatus::Ok)
+    m.area(server_routes(), handlers::HealthState::serving)
         .area(crate::admin::routes(), |state| state.admin.clone())
+        .area(
+            crate::admin::problems::routes(),
+            crate::admin::problems::Problems::from_state,
+        )
+        .area(crate::setup::routes(), |state| state.setup.clone())
         .area(crate::settings::wiring::routes(), |state| {
             state.settings.clone()
         })
@@ -250,6 +255,9 @@ fn mount(m: Mount<'_>) -> Mount<'_> {
         .area(version::routes(), |state| state.catalog.version.clone())
         .area(wrapped::routes(), |state| state.catalog.wrapped.clone())
         .area(youtube::routes(), |state| state.catalog.youtube.clone())
+        .area(droppedneedle_catalog::year::routes(), |state| {
+            state.catalog.year.clone()
+        })
         .area(search::routes(), |state| state.catalog.search.clone())
         .area(metadata::routes(), |state| state.catalog.metadata.clone())
         .area(
@@ -262,6 +270,10 @@ fn mount(m: Mount<'_>) -> Mount<'_> {
         .area(droppedneedle_acquire::requests::mix_routes(), |state| {
             state.acquire.mix_routes()
         })
+        .area(
+            droppedneedle_acquire::playlist_requests::http::routes(),
+            |state| state.acquire.playlist_requests.clone(),
+        )
         .area(droppedneedle_acquire::follows::routes(), |state| {
             state.acquire.requests.follows.clone()
         })
@@ -289,7 +301,7 @@ fn mount(m: Mount<'_>) -> Mount<'_> {
 }
 
 /// The server crate's own routes.
-fn server_routes() -> Routes<handlers::HealthStatus> {
+fn server_routes() -> Routes<handlers::HealthState> {
     Routes::new()
         .public(routes!(handlers::health))
         .public(routes!(handlers::openapi_json))

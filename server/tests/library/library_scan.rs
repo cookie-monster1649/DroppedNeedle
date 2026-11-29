@@ -246,6 +246,97 @@ async fn a_rescan_of_unchanged_files_offers_nothing() {
     );
 }
 
+/// Rows stored before ISRCs were kept hold none. An album whose files' ids
+/// ruled every candidate out has its files' ISRCs read by the next scan,
+/// once, and is looked at again once. Any other album's ISRCs wait for its
+/// files' next read, and a Rescan files reading them offers nothing.
+#[tokio::test]
+async fn a_stuck_album_has_its_isrcs_read_and_looked_at_once() {
+    let scratch = ScratchDir::new("scan-isrc-fill");
+    plant(
+        &scratch.join("music"),
+        "Album/01.flac",
+        "management_full.flac",
+    );
+    let library = bundle(&scratch).await;
+    scan(&library).await;
+    let db = library.scan_store.db();
+    let historical = || {
+        query(
+            &library,
+            "SELECT COUNT(*) FROM library_identify_jobs WHERE kind = 'historical'",
+        )
+    };
+    let stored = || {
+        query(
+            &library,
+            "SELECT COUNT(*) FROM local_track_edition_tags WHERE isrcs = 'GBABC2400001'",
+        )
+    };
+
+    db.run_sql(
+        "UPDATE local_track_edition_tags SET isrcs = NULL; DELETE FROM library_identify_jobs",
+    )
+    .expect("rows from before ISRCs were kept");
+    let run = scan_as(&library, ScanKind::RescanFiles).await;
+    assert_eq!(count(&run, Counter::Unchanged), 1);
+    assert_eq!(stored(), 1, "a full read stores the ISRCs");
+    assert_eq!(
+        query(&library, "SELECT COUNT(*) FROM library_identify_jobs"),
+        0,
+        "reading ISRCs into a row that had none is no change"
+    );
+
+    db.run_sql(
+        "UPDATE local_track_edition_tags SET isrcs = NULL; \
+         INSERT INTO library_album_match_state (local_album_id, state, reason_code, \
+         updated_at) SELECT local_album_id, 'unmatched', 'CONFLICTING_TRACK_EVIDENCE', 0 \
+         FROM local_tracks",
+    )
+    .expect("a stuck album");
+    let run = scan(&library).await;
+    assert_eq!(count(&run, Counter::Unchanged), 1);
+    assert_eq!(stored(), 1, "the stuck album's ISRCs are read");
+    assert_eq!(historical(), 1, "the stuck album is looked at again");
+
+    db.run_sql("UPDATE library_identify_jobs SET state = 'succeeded'")
+        .expect("the look ran");
+    scan(&library).await;
+    assert_eq!(
+        historical(),
+        1,
+        "a filled file is not read or offered again"
+    );
+
+    // Jobs already done keep keys of their own, so only the rule below
+    // can keep a new look from being queued.
+    let rekey = "UPDATE local_track_edition_tags SET isrcs = NULL; \
+                 UPDATE library_identify_jobs SET state = 'succeeded', \
+                 idempotency_key = 'done-' || id";
+    db.run_sql(rekey).expect("ISRCs unread again");
+    let run = scan_as(&library, ScanKind::RescanFiles).await;
+    assert_eq!(count(&run, Counter::IdentificationEnqueued), 1);
+    assert_eq!(historical(), 2, "a Rescan files reading them offers it too");
+
+    // A day that has had its 20 backlog looks queues no more.
+    db.run_sql(
+        "UPDATE library_identify_jobs SET created_at = 4102444800000; \
+         INSERT INTO library_identify_jobs (id, local_album_id, kind, priority, state, \
+         input_revision, idempotency_key, created_at, updated_at) \
+         SELECT 'filler-' || n.value, j.local_album_id, 'historical', j.priority, \
+         'succeeded', j.input_revision, 'filler-' || n.value, 4102444800000, 0 \
+         FROM library_identify_jobs j, \
+         json_each('[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18]') n \
+         WHERE j.id = (SELECT min(id) FROM library_identify_jobs)",
+    )
+    .expect("the day's looks taken");
+    assert_eq!(historical(), 20);
+    db.run_sql(rekey).expect("ISRCs unread again");
+    scan(&library).await;
+    assert_eq!(stored(), 1, "the ISRCs are still read");
+    assert_eq!(historical(), 20, "past the day's limit nothing is queued");
+}
+
 /// A carried file's first full read after the upgrade may be a Rescan
 /// files: an unsettled album whose files carry edition hints is still
 /// looked up again, as the scan's fill of those hints would.
@@ -1198,13 +1289,10 @@ async fn a_shutdown_mid_index_keeps_what_landed_and_resumes_once() {
 
     let hub = EventHub::new();
     let mut listener = hub.subscribe("listener");
-    let supervisor = droppedneedle_kernel::jobs::Supervisor::start(
-        db.clone(),
+    let supervisor = droppedneedle_kernel::jobs::Supervisor::new(
         Arc::new(SystemClock),
         CancellationToken::new(),
-    )
-    .await
-    .expect("supervisor starts");
+    );
     revisions::start(&supervisor, hub.clone(), db.clone()).expect("event loop starts");
 
     let signal = CancellationToken::new();
@@ -2507,9 +2595,11 @@ async fn symlinks_never_escape_a_root() {
 }
 
 /// The lyrics sweep marks the tracks whose files carry lyrics, a tag or a
-/// `.lrc` named like the track (its extension in any case), and only reads:
-/// no audio or lyrics file changes, a `.lrc` that is a link is not
-/// followed, and a `.lrc` deleted before the next scan takes its mark.
+/// `.lrc` or `.ttml` named like the track (its extension in any case), and
+/// only reads: no audio or lyrics file changes, a `.lrc` that is a link is
+/// not followed, and a `.lrc` deleted before the next scan takes its mark.
+/// A `.ttml` is marked as a lyrics file and is read before a `.lrc` of the
+/// same name.
 #[tokio::test]
 async fn lyrics_sweep_marks_what_files_carry_and_only_reads() {
     use std::os::unix::fs::symlink;
@@ -2519,11 +2609,17 @@ async fn lyrics_sweep_marks_what_files_carry_and_only_reads() {
     plant(&music, "Tagged/01 Words.flac", "flac_lyrics_tag.flac");
     plant(&music, "Album/01 Airbag.flac", "flac_full_01.flac");
     let sidecar = plant(&music, "Album/01 Airbag.LRC", "lyrics_airbag.lrc");
-    plant(
+    let paranoid = plant(
         &music,
         "Album/02 Paranoid Android.flac",
         "flac_full_02.flac",
     );
+    plant(
+        &music,
+        "Album/02 Paranoid Android.ttml",
+        "lyrics_words.ttml",
+    );
+    plant(&music, "Album/02 Paranoid Android.lrc", "lyrics_airbag.lrc");
     plant(&music, "Linked/01 Song A.flac", "flac_compilation_01.flac");
     let elsewhere = plant(&scratch.join("elsewhere"), "song.lrc", "lyrics_airbag.lrc");
     symlink(&elsewhere, music.join("Linked/01 Song A.lrc")).expect("lyrics link");
@@ -2551,7 +2647,19 @@ async fn lyrics_sweep_marks_what_files_carry_and_only_reads() {
     );
     assert_eq!(mark(&library, "Tagged/01 Words.flac", "tag"), 1);
     assert_eq!(mark(&library, "Album/01 Airbag.flac", "sidecar"), 1);
-    assert_eq!(marks(&library), 2, "no plain file and no linked .lrc");
+    assert_eq!(
+        mark(&library, "Album/02 Paranoid Android.flac", "sidecar"),
+        1
+    );
+    assert_eq!(marks(&library), 3, "no plain file and no linked .lrc");
+    let (_, words) =
+        droppedneedle_library::tags::lyrics::read_file_lyrics(TrackFile::new(&music, &paranoid))
+            .expect("lyrics read");
+    assert_eq!(
+        words.main.lines()[0].text(),
+        "Wörding two (echo)",
+        "the .ttml, not the .lrc"
+    );
     assert_eq!(snapshot(&music), before, "the sweep never writes a file");
 
     std::fs::remove_file(&sidecar).expect("lyrics file removes");
@@ -2570,7 +2678,7 @@ async fn lyrics_sweep_marks_what_files_carry_and_only_reads() {
             .complete
     );
     assert_eq!(mark(&library, "Tagged/01 Words.flac", "tag"), 1);
-    assert_eq!(marks(&library), 1, "the deleted .lrc took its mark");
+    assert_eq!(marks(&library), 2, "the deleted .lrc took its mark");
     let mut kept = before;
     kept.remove("Album/01 Airbag.LRC");
     assert_eq!(snapshot(&music), kept);
@@ -2968,10 +3076,10 @@ fn listener_acts(album: &str) -> String {
         "FROM local_tracks WHERE relative_path = 'a/t000.flac' AND local_album_id != '{album}'"
     );
     format!(
-        "INSERT INTO library_play_history (id, user_id, local_track_id, local_album_id, \
+        "INSERT OR IGNORE INTO auth_users (id, display_name, role, created_at) VALUES ('listener', 'Person', 'user', 1); \
+         INSERT INTO library_play_history (id, user_id, local_track_id, local_album_id, \
          track_name, artist_name, played_at) SELECT 'play-1', 'listener', id, local_album_id, \
          'Song', 'Artist', 1767225600000 {moved}; \
-         INSERT OR IGNORE INTO auth_users (id, display_name, role, created_at) VALUES ('listener', 'Person', 'user', 1); \
          INSERT INTO catalog_user_favorites (user_id, item_kind, item_id, created_at) \
          SELECT 'listener', 'album', local_album_id, 0 {moved}; \
          INSERT INTO catalog_playlists (id, name, created_at, updated_at) VALUES ('list', 'List', 0, 0); \
@@ -5857,7 +5965,7 @@ async fn retag_across_a_cancelled_scan_is_joined_at_the_next() {
             ""
         };
         rig.run(&format!(
-            "{play} INSERT OR IGNORE INTO auth_users (id, display_name, role, created_at) VALUES ('listener', 'Person', 'user', 1); \
+            "INSERT OR IGNORE INTO auth_users (id, display_name, role, created_at) VALUES ('listener', 'Person', 'user', 1); {play} \
              INSERT INTO catalog_user_favorites (user_id, item_kind, item_id, created_at) \
              VALUES ('listener', 'album', '{album}', 0); \
              INSERT INTO catalog_playlists (id, name, created_at, updated_at) \
@@ -12423,7 +12531,8 @@ fn waiting_scopes(library: &LibrarySetup) -> Vec<(String, String)> {
 /// window has passed, for one scan of that folder alone, however many
 /// changes the burst held. What the watcher saw outlives a restart: with
 /// nothing changed the first poll asks for no scan, and a change made while
-/// the server was down is still found.
+/// the server was down is still found. Each change adds a file: a file
+/// rewritten in place moves no folder's times, so only a full read sees it.
 #[tokio::test]
 async fn the_folder_watcher_scans_the_changed_folder_across_a_restart() {
     {
@@ -12444,7 +12553,7 @@ async fn the_folder_watcher_scans_the_changed_folder_across_a_restart() {
             "one folder: {first:?}"
         );
 
-        std::fs::write(music.join("Artist/0537/cover.jpg"), b"changed").expect("change");
+        std::fs::write(music.join("Artist/0537/back.jpg"), b"new").expect("change");
         let batching = library.scans.watcher_tick().await;
         assert!(
             matches!(batching, WatcherAction::Batching { .. }),
@@ -12473,7 +12582,7 @@ async fn the_folder_watcher_scans_the_changed_folder_across_a_restart() {
     ));
     let (platform, library) = watched(&scratch, clock.clone()).await;
     library.scans.watcher_tick().await;
-    std::fs::write(music.join("A/notes.txt"), b"changed").expect("change");
+    std::fs::write(music.join("A/added.txt"), b"new").expect("change");
     library.scans.watcher_tick().await;
     clock.advance(61_000);
     assert_eq!(library.scans.watcher_tick().await, WatcherAction::Due);
@@ -12508,6 +12617,282 @@ async fn the_folder_watcher_scans_the_changed_folder_across_a_restart() {
         waiting_scopes(&library),
         [("music".to_owned(), "A".to_owned())]
     );
+}
+
+/// A clock `by_ms` after `path` was last modified. Ten seconds after the
+/// last file of a tree is made, its folders are old enough for a quick
+/// pass to trust their times.
+fn clock_past(path: &Path, by_ms: i64) -> Arc<droppedneedle_kernel::test_support::ManualClock> {
+    let modified = std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .expect("mtime");
+    let ms = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after the epoch")
+        .as_millis();
+    Arc::new(droppedneedle_kernel::test_support::ManualClock::at(
+        i64::try_from(ms).expect("fits") + by_ms,
+    ))
+}
+
+/// Date `folder` a second later, as a change made after the last read
+/// does once the filesystem's clock has moved on: a test can run faster
+/// than its timestamps tick.
+fn later(folder: &Path) {
+    let modified = std::fs::metadata(folder)
+        .and_then(|meta| meta.modified())
+        .expect("mtime");
+    std::fs::File::open(folder)
+        .and_then(|dir| dir.set_modified(modified + Duration::from_secs(1)))
+        .expect("date");
+}
+
+/// Write into `path` without moving its folder's times, as a tagger saving
+/// in place does, and date it later.
+fn rewrite_in_place(path: &Path) {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open");
+    file.write_all(b"Y").expect("write");
+    let modified = file
+        .metadata()
+        .and_then(|meta| meta.modified())
+        .expect("mtime");
+    file.set_modified(modified + Duration::from_secs(5))
+        .expect("date");
+}
+
+/// Ask the watcher once the batching window has passed and expect a scan.
+async fn watcher_asks(
+    library: &LibrarySetup,
+    clock: &droppedneedle_kernel::test_support::ManualClock,
+) -> Vec<(String, String)> {
+    clock.advance(1_000);
+    let batching = library.scans.watcher_tick().await;
+    assert!(
+        matches!(batching, WatcherAction::Batching { .. }),
+        "{batching:?}"
+    );
+    clock.advance(61_000);
+    assert_eq!(library.scans.watcher_tick().await, WatcherAction::Due);
+    waiting_scopes(library)
+}
+
+/// Drive the scan waiting or running to its end, then let the watcher put
+/// what it asked for on record.
+async fn settle_watched(library: &LibrarySetup) {
+    for _ in 0..50 {
+        library.scans.supervisor_tick().await;
+        if library.coordinator.current().is_empty() {
+            break;
+        }
+    }
+    assert!(library.coordinator.current().is_empty(), "the scan settles");
+    library.scans.watcher_tick().await;
+}
+
+fn music_scope(folder: &str) -> [(String, String); 1] {
+    [("music".to_owned(), folder.to_owned())]
+}
+
+/// Between full reads a pass lists only the folders whose own times moved:
+/// a file in a new nested folder is asked for at once, while a file
+/// rewritten in place, which moves no folder's times, waits for the full
+/// read 6 hours on, which asks for its folder.
+#[tokio::test]
+async fn a_quick_pass_finds_a_new_folder_and_a_full_read_an_edit_in_place() {
+    let scratch = ScratchDir::new("watch-quick-pass");
+    let music = scratch.join("music");
+    for folder in ["X", "P"] {
+        std::fs::create_dir_all(music.join(folder)).expect("mkdir");
+        std::fs::write(music.join(folder).join("notes.txt"), b"x").expect("write");
+    }
+    let clock = clock_past(&music.join("P/notes.txt"), 10_000);
+    let (_platform, library) = watched(&scratch, clock.clone()).await;
+    let first = library.scans.watcher_tick().await;
+    assert!(matches!(first, WatcherAction::Idle { .. }), "{first:?}");
+
+    rewrite_in_place(&music.join("X/notes.txt"));
+    std::fs::create_dir_all(music.join("P/New/CD1")).expect("mkdir");
+    std::fs::write(music.join("P/New/CD1/notes.txt"), b"new").expect("write");
+    later(&music.join("P"));
+    assert_eq!(watcher_asks(&library, &clock).await, music_scope("P/New"));
+    settle_watched(&library).await;
+
+    clock.advance(6 * 3_600_000);
+    assert_eq!(watcher_asks(&library, &clock).await, music_scope("X"));
+}
+
+/// A folder read within 2 seconds of its last change is read again at the
+/// next pass, so a file rewritten in place just after that read is found.
+#[tokio::test]
+async fn a_folder_read_just_after_it_changed_is_read_again() {
+    let scratch = ScratchDir::new("watch-racy");
+    let music = scratch.join("music");
+    std::fs::create_dir_all(music.join("A")).expect("mkdir");
+    std::fs::write(music.join("A/notes.txt"), b"x").expect("write");
+    let clock = clock_past(&music.join("A"), 1_000);
+    let (_platform, library) = watched(&scratch, clock.clone()).await;
+    let first = library.scans.watcher_tick().await;
+    assert!(matches!(first, WatcherAction::Idle { .. }), "{first:?}");
+
+    rewrite_in_place(&music.join("A/notes.txt"));
+    assert_eq!(watcher_asks(&library, &clock).await, music_scope("A"));
+}
+
+/// A change inside a folder whose name is not UTF-8 moves only that
+/// folder's times. A quick pass still reads it and asks for the folder
+/// above, which its files count toward.
+#[tokio::test]
+async fn a_quick_pass_sees_a_change_below_a_name_that_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let scratch = ScratchDir::new("watch-not-utf8");
+    let music = scratch.join("music");
+    let odd = music
+        .join("P")
+        .join(std::ffi::OsStr::from_bytes(b"Disc \xff"));
+    std::fs::create_dir_all(&odd).expect("mkdir");
+    std::fs::write(odd.join("notes.txt"), b"x").expect("write");
+    let clock = clock_past(&odd.join("notes.txt"), 10_000);
+    let (_platform, library) = watched(&scratch, clock.clone()).await;
+    let first = library.scans.watcher_tick().await;
+    assert!(matches!(first, WatcherAction::Idle { .. }), "{first:?}");
+
+    std::fs::write(odd.join("more.txt"), b"y").expect("write");
+    later(&odd);
+    assert_eq!(watcher_asks(&library, &clock).await, music_scope("P"));
+}
+
+/// A folder removed, or replaced by a link, between full reads asks for a
+/// scan of the whole library folder. That scan keeps every track it still
+/// finds and the tracks under the link, and reads nothing behind it.
+#[tokio::test]
+async fn a_folder_gone_or_turned_into_a_link_asks_for_the_whole_library_folder() {
+    let scratch = ScratchDir::new("watch-losses");
+    let music = scratch.join("music");
+    plant(&music, "Gone/a.flac", "flac_full_01.flac");
+    for n in 0..12 {
+        plant(&music, &format!("Stay/{n:02}.flac"), "flac_full_02.flac");
+    }
+    plant(&music, "C/Door/kept.flac", "flac_no_tags.flac");
+    let clock = clock_past(&music.join("C/Door/kept.flac"), 10_000);
+    let (_platform, library) = watched(&scratch, clock.clone()).await;
+    scan(&library).await;
+    let indexed = |path: &str| {
+        query(
+            &library,
+            &format!(
+                "SELECT COUNT(*) FROM local_tracks WHERE relative_path = '{path}' \
+                 AND availability = 'indexed'"
+            ),
+        ) == 1
+    };
+    assert!(indexed("C/Door/kept.flac"));
+    let first = library.scans.watcher_tick().await;
+    assert!(matches!(first, WatcherAction::Idle { .. }), "{first:?}");
+
+    std::fs::remove_dir_all(music.join("Gone")).expect("remove");
+    later(&music);
+    assert_eq!(watcher_asks(&library, &clock).await, music_scope("."));
+    settle_watched(&library).await;
+
+    plant(&scratch, "elsewhere/behind.flac", "flac_full_01.flac");
+    std::fs::remove_dir_all(music.join("C/Door")).expect("remove");
+    std::os::unix::fs::symlink(scratch.join("elsewhere"), music.join("C/Door")).expect("link");
+    later(&music.join("C"));
+    assert_eq!(watcher_asks(&library, &clock).await, music_scope("."));
+    settle_watched(&library).await;
+    for n in 0..12 {
+        assert!(indexed(&format!("Stay/{n:02}.flac")), "Stay/{n:02}.flac");
+    }
+    assert!(indexed("C/Door/kept.flac"), "the link's tracks stay");
+    assert_eq!(
+        query(
+            &library,
+            "SELECT COUNT(*) FROM local_tracks WHERE relative_path LIKE '%behind.flac'"
+        ),
+        0,
+        "nothing behind the link is read"
+    );
+}
+
+/// A library folder that cannot be read between full reads, such as a
+/// share that dropped out, keeps what is on record and asks for nothing.
+/// Back as it was, neither a quick pass nor the next full read asks.
+#[tokio::test]
+async fn an_unreadable_library_folder_asks_for_nothing() {
+    let scratch = ScratchDir::new("watch-unreadable");
+    let music = scratch.join("music");
+    std::fs::create_dir_all(music.join("A")).expect("mkdir");
+    std::fs::write(music.join("A/notes.txt"), b"x").expect("write");
+    let clock = clock_past(&music.join("A/notes.txt"), 10_000);
+    let (_platform, library) = watched(&scratch, clock.clone()).await;
+    let first = library.scans.watcher_tick().await;
+    assert!(matches!(first, WatcherAction::Idle { .. }), "{first:?}");
+
+    std::fs::rename(&music, scratch.join("away")).expect("away");
+    for _ in 0..2 {
+        clock.advance(61_000);
+        let away = library.scans.watcher_tick().await;
+        assert!(matches!(away, WatcherAction::Idle { .. }), "{away:?}");
+    }
+    std::fs::rename(scratch.join("away"), &music).expect("back");
+    clock.advance(61_000);
+    let back = library.scans.watcher_tick().await;
+    assert!(matches!(back, WatcherAction::Idle { .. }), "{back:?}");
+    clock.advance(6 * 3_600_000);
+    let full = library.scans.watcher_tick().await;
+    assert!(matches!(full, WatcherAction::Idle { .. }), "{full:?}");
+    assert!(
+        library.coordinator.current().is_empty(),
+        "no scan asked for"
+    );
+}
+
+/// No pass walks a library folder while a scan of it waits or runs; the
+/// first pass after it ends sees what changed meanwhile.
+#[tokio::test]
+async fn the_watcher_walks_no_library_folder_while_it_is_scanned() {
+    let scratch = ScratchDir::new("watch-while-scanning");
+    let music = scratch.join("music");
+    std::fs::create_dir_all(music.join("A")).expect("mkdir");
+    std::fs::write(music.join("A/notes.txt"), b"x").expect("write");
+    let clock = clock_past(&music.join("A/notes.txt"), 10_000);
+    let (_platform, library) = watched(&scratch, clock.clone()).await;
+    let first = library.scans.watcher_tick().await;
+    assert!(matches!(first, WatcherAction::Idle { .. }), "{first:?}");
+
+    let registry = library.core.live_registry();
+    library
+        .coordinator
+        .request_run(&ScanRequest {
+            kind: ScanKind::Incremental,
+            trigger: ScanTrigger::Manual,
+            scopes: registry.scheduled_root_scopes(),
+            requested_by_user_id: None,
+            policy_revision: registry.fingerprint().to_owned(),
+        })
+        .expect("scan requested");
+    std::fs::write(music.join("A/added.txt"), b"y").expect("write");
+    later(&music.join("A"));
+    clock.advance(1_000);
+    let waiting = library.scans.watcher_tick().await;
+    assert!(
+        matches!(waiting, WatcherAction::Idle { .. }),
+        "not walked while its scan waits: {waiting:?}"
+    );
+    for _ in 0..50 {
+        library.scans.supervisor_tick().await;
+        if library.coordinator.current().is_empty() {
+            break;
+        }
+    }
+    assert!(library.coordinator.current().is_empty(), "the scan ends");
+    let after = library.scans.watcher_tick().await;
+    assert!(matches!(after, WatcherAction::Batching { .. }), "{after:?}");
 }
 
 /// Each track's id and album, and each album's id, key and name.
@@ -12816,6 +13201,672 @@ async fn same_folder_editions_of_one_release_group_merge() {
             .expect("editions");
         let corrections = crate::common::library::services(&library).corrections;
         corrections.merge_same_folder_albums().expect("merge pass");
-        assert_eq!(albums(&library), expected, "second edition on {second_group}");
+        assert_eq!(
+            albums(&library),
+            expected,
+            "second edition on {second_group}"
+        );
     }
+}
+
+/// Drive the library scan supervisor until no active, queued, or finishing run remains.
+async fn drive_scans(library: &LibrarySetup) {
+    for _ in 0..80 {
+        library.scans.supervisor_tick().await;
+        if library.coordinator.current().is_empty() {
+            break;
+        }
+    }
+}
+
+/// Mass-deleting >=20 files trips the guard, exposes structured counts via
+/// `held_scopes`, and confirming marks the vanished tracks missing, updates
+/// `has_indexed_track`, preserves play history, and lifts the hold on the same run.
+#[tokio::test]
+async fn confirm_held_scope_marks_vanished_tracks_missing_and_lifts_hold() {
+    use droppedneedle_library::scans::HeldScopeKind;
+
+    let scratch = ScratchDir::new("scan-confirm-mass-missing");
+    let music = scratch.join("music");
+    for n in 0..30 {
+        plant(&music, &format!("Album/{n:02}.flac"), "flac_full_01.flac");
+    }
+    let library = bundle(&scratch).await;
+    assert_eq!(count(&scan(&library).await, Counter::Indexed), 30);
+
+    // Record a play on one of the soon-to-be-deleted tracks and an admin user.
+    let db = library.scan_store.db();
+    db.run_sql(
+        "INSERT INTO auth_users (id, display_name, created_at) VALUES ('admin-1', 'Admin', 1);
+         INSERT INTO library_play_history (id, user_id, local_track_id, local_album_id,
+             artist_name, track_name, played_at)
+         SELECT 'play-1', 'admin-1', id, local_album_id, 'Artist', 'Track', 100
+         FROM local_tracks WHERE relative_path = 'Album/00.flac';",
+    )
+    .expect("seed play history");
+
+    // Delete 25 of 30 files (>50% on >=20 tracks -> trips mass-missing guard).
+    for n in 0..25 {
+        std::fs::remove_file(music.join(format!("Album/{n:02}.flac"))).expect("remove");
+    }
+    let guarded = scan(&library).await;
+    assert_eq!(count(&guarded, Counter::Missing), 0);
+    assert_eq!(
+        query(
+            &library,
+            "SELECT COUNT(*) FROM local_tracks WHERE availability = 'indexed'"
+        ),
+        30
+    );
+
+    let (policy_rev, held) = library.scans.held_scopes().expect("held scopes read");
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].root_id, "music");
+    assert_eq!(held[0].relative_path, ".");
+    assert_eq!(held[0].kind, HeldScopeKind::Root);
+    assert_eq!(held[0].missing_count, Some(25));
+    assert_eq!(held[0].guard_total_count, Some(30));
+    assert_eq!(held[0].indexed_count, 30);
+
+    let requested = library
+        .scans
+        .confirm_held_scopes(
+            &[("music".to_owned(), ".".to_owned())],
+            &policy_rev,
+            "admin-1",
+        )
+        .expect("confirm accepted");
+    drive_scans(&library).await;
+
+    let (confirmed_run, _, _) = library
+        .coordinator
+        .snapshot(&requested.run_id)
+        .expect("run exists");
+    assert_eq!(confirmed_run.state.scan_state(), ScanState::Completed);
+    assert_eq!(count(&confirmed_run, Counter::Missing), 25);
+    assert_eq!(
+        query(
+            &library,
+            "SELECT COUNT(*) FROM local_tracks WHERE availability = 'missing'"
+        ),
+        25
+    );
+    assert_eq!(
+        query(
+            &library,
+            "SELECT COUNT(*) FROM local_tracks WHERE availability = 'indexed'"
+        ),
+        5
+    );
+    // Hold clears on that same run without needing an extra scan.
+    let (_, after_held) = library.scans.held_scopes().expect("held scopes after");
+    assert!(after_held.is_empty(), "hold lifted: {after_held:?}");
+    // Play history and surviving files on disk are intact.
+    assert_eq!(
+        query(&library, "SELECT COUNT(*) FROM library_play_history"),
+        1
+    );
+    assert_eq!(snapshot(&music).len(), 5);
+
+    // Delete the remaining 5 files and confirm so the album's has_indexed_track flips to 0.
+    for n in 25..30 {
+        std::fs::remove_file(music.join(format!("Album/{n:02}.flac"))).expect("remove rest");
+    }
+    let _ = scan(&library).await;
+    let (policy_rev, held) = library.scans.held_scopes().expect("held scopes 2");
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].missing_count, Some(5));
+    assert_eq!(held[0].guard_total_count, Some(5));
+    library
+        .scans
+        .confirm_held_scopes(
+            &[("music".to_owned(), ".".to_owned())],
+            &policy_rev,
+            "admin-1",
+        )
+        .expect("confirm remaining");
+    drive_scans(&library).await;
+    assert_eq!(
+        query(
+            &library,
+            "SELECT COUNT(*) FROM local_albums WHERE has_indexed_track = 1"
+        ),
+        0,
+        "has_indexed_track trigger updates to 0 once all tracks are missing"
+    );
+    assert!(library.scans.held_scopes().expect("empty").1.is_empty());
+}
+
+/// Selective confirmation with two held sub-mounts (even when coalesced onto
+/// a queued full-root `.` scan) marks only the confirmed mount missing while
+/// keeping the unconfirmed sibling indexed and held back.
+#[tokio::test]
+async fn selective_confirm_with_coalesced_full_root_scan_keeps_unconfirmed_sibling_held() {
+    use droppedneedle_library::scans::HeldScopeKind;
+
+    let scratch = ScratchDir::new("scan-confirm-selective");
+    let music = scratch.join("music");
+    // 60 tracks in Keep + 15 in MountA + 15 in MountB (90 total): emptying
+    // both mounts removes 30/90 (33% < 50%), so root `.` stays clear and the
+    // empty-mount guard holds back MountA and MountB individually.
+    for n in 0..60 {
+        plant(&music, &format!("Keep/{n:02}.flac"), "flac_full_01.flac");
+    }
+    for n in 0..15 {
+        plant(&music, &format!("MountA/{n:02}.flac"), "flac_full_02.flac");
+        plant(&music, &format!("MountB/{n:02}.flac"), "flac_no_tags.flac");
+    }
+    let library = bundle(&scratch).await;
+    assert_eq!(count(&scan(&library).await, Counter::Indexed), 90);
+
+    let db = library.scan_store.db();
+    db.run_sql(
+        "INSERT INTO auth_users (id, display_name, created_at) VALUES ('admin-1', 'Admin', 1);
+         INSERT INTO library_scan_mounts (root_id, relative_path) VALUES
+           ('music', 'MountA'), ('music', 'MountB');",
+    )
+    .expect("seed mounts");
+
+    // Empty both mount directories (simulating unmounted/deleted shares).
+    for n in 0..15 {
+        std::fs::remove_file(music.join(format!("MountA/{n:02}.flac"))).expect("rm A");
+        std::fs::remove_file(music.join(format!("MountB/{n:02}.flac"))).expect("rm B");
+    }
+    let guarded = scan(&library).await;
+    assert_eq!(count(&guarded, Counter::Missing), 0);
+
+    let (policy_rev, held) = library.scans.held_scopes().expect("held mounts");
+    assert_eq!(held.len(), 2);
+    assert!(held.iter().all(|item| item.kind == HeldScopeKind::Mount));
+    assert_eq!(held[0].relative_path, "MountA");
+    assert_eq!(held[0].missing_count, Some(15));
+    assert_eq!(held[1].relative_path, "MountB");
+    assert_eq!(held[1].missing_count, Some(15));
+
+    // Queue a full-root incremental scan first, then confirm ONLY MountA so
+    // the confirmation coalesces onto that full-root queued run.
+    let queued_full = library
+        .scans
+        .request_scan_run(ScanKind::Incremental, &[], &policy_rev, "admin-1")
+        .expect("queue full root");
+    let confirmed = library
+        .scans
+        .confirm_held_scopes(
+            &[("music".to_owned(), "MountA".to_owned())],
+            &policy_rev,
+            "admin-1",
+        )
+        .expect("confirm MountA coalesces");
+    assert_eq!(confirmed.run_id, queued_full.run_id);
+    assert_eq!(
+        confirmed.disposition,
+        droppedneedle_library::scan::Disposition::Coalesced
+    );
+
+    drive_scans(&library).await;
+
+    assert_eq!(
+        query(
+            &library,
+            "SELECT COUNT(*) FROM local_tracks WHERE relative_path LIKE 'MountA/%' \
+             AND availability = 'missing'"
+        ),
+        15,
+        "confirmed MountA tracks are marked missing"
+    );
+    assert_eq!(
+        query(
+            &library,
+            "SELECT COUNT(*) FROM local_tracks WHERE relative_path LIKE 'MountB/%' \
+             AND availability = 'indexed'"
+        ),
+        15,
+        "unconfirmed sibling MountB stays indexed"
+    );
+    assert_eq!(
+        query(
+            &library,
+            "SELECT COUNT(*) FROM local_tracks WHERE relative_path LIKE 'Keep/%' \
+             AND availability = 'indexed'"
+        ),
+        60
+    );
+    let (_, remaining_held) = library.scans.held_scopes().expect("remaining holds");
+    assert_eq!(remaining_held.len(), 1);
+    assert_eq!(remaining_held[0].relative_path, "MountB");
+}
+
+/// Confirming a sub-mount whose directory was deleted from disk falls back to
+/// walking the parent root `.` without raising `ROOT_UNAVAILABLE`, while
+/// confirming only that sub-mount.
+#[tokio::test]
+async fn confirm_deleted_sub_mount_directory_uses_root_fallback_without_root_unavailable() {
+    let scratch = ScratchDir::new("scan-confirm-deleted-submount");
+    let music = scratch.join("music");
+    // 40 tracks in Keep + 15 in GoneShare (55 total): deleting GoneShare
+    // removes 15/55 (27% < 50%), so the empty-mount guard holds back GoneShare
+    // specifically.
+    for n in 0..40 {
+        plant(&music, &format!("Keep/{n:02}.flac"), "flac_full_01.flac");
+    }
+    for n in 0..15 {
+        plant(
+            &music,
+            &format!("GoneShare/{n:02}.flac"),
+            "flac_full_02.flac",
+        );
+    }
+    let library = bundle(&scratch).await;
+    assert_eq!(count(&scan(&library).await, Counter::Indexed), 55);
+
+    let db = library.scan_store.db();
+    db.run_sql(
+        "INSERT INTO auth_users (id, display_name, created_at) VALUES ('admin-1', 'Admin', 1);
+         INSERT INTO library_scan_mounts (root_id, relative_path) VALUES ('music', 'GoneShare');",
+    )
+    .expect("seed mount");
+
+    std::fs::remove_dir_all(music.join("GoneShare")).expect("delete sub-mount dir");
+    let _ = scan(&library).await;
+    let (policy_rev, held) = library.scans.held_scopes().expect("held");
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].relative_path, "GoneShare");
+
+    let confirmed = library
+        .scans
+        .confirm_held_scopes(
+            &[("music".to_owned(), "GoneShare".to_owned())],
+            &policy_rev,
+            "admin-1",
+        )
+        .expect("confirm deleted sub-mount");
+    drive_scans(&library).await;
+
+    let failures = library
+        .scan_store
+        .failures(&confirmed.run_id)
+        .expect("failures");
+    assert!(
+        failures
+            .iter()
+            .all(|failure| failure.failure_code != FailureCode::RootUnavailable),
+        "no false RootUnavailable: {failures:?}"
+    );
+    assert_eq!(
+        query(
+            &library,
+            "SELECT COUNT(*) FROM local_tracks WHERE relative_path LIKE 'GoneShare/%' \
+             AND availability = 'missing'"
+        ),
+        15
+    );
+    assert_eq!(
+        query(
+            &library,
+            "SELECT COUNT(*) FROM local_tracks WHERE relative_path LIKE 'Keep/%' \
+             AND availability = 'indexed'"
+        ),
+        40
+    );
+    assert!(library.scans.held_scopes().expect("lifted").1.is_empty());
+}
+
+/// Confirmation never bypasses `ROOT_UNAVAILABLE` on an unmounted root,
+/// `SCOPE_THROUGH_LINK` on a symlinked folder, or `walked_past!` fencing for
+/// tracks with an open publish journal row.
+#[tokio::test]
+async fn confirm_never_bypasses_unmounted_root_symlink_or_publish_fence() {
+    let scratch = ScratchDir::new("scan-confirm-invariants");
+    let music = scratch.join("music");
+    for n in 0..25 {
+        plant(&music, &format!("Album/{n:02}.flac"), "flac_full_01.flac");
+    }
+    let library = bundle(&scratch).await;
+    assert_eq!(count(&scan(&library).await, Counter::Indexed), 25);
+
+    let db = library.scan_store.db();
+    db.run_sql(
+        "INSERT INTO auth_users (id, display_name, created_at) VALUES ('admin-1', 'Admin', 1);
+         INSERT INTO library_scan_held_scopes (root_id, relative_path, held_at, missing_count, indexed_count)
+         VALUES ('music', '.', 1000, 25, 25);",
+    )
+    .expect("seed hold");
+
+    // 1. Unmounted / absent root directory -> ROOT_UNAVAILABLE, nothing marked missing, hold stays.
+    let parked = scratch.join("parked-music");
+    std::fs::rename(&music, &parked).expect("unmount root");
+    let (policy_rev, _) = library.scans.held_scopes().expect("held");
+    let unmounted = library
+        .scans
+        .confirm_held_scopes(
+            &[("music".to_owned(), ".".to_owned())],
+            &policy_rev,
+            "admin-1",
+        )
+        .expect("confirm queues");
+    drive_scans(&library).await;
+    assert!(
+        library
+            .scan_store
+            .failures(&unmounted.run_id)
+            .expect("failures")
+            .iter()
+            .any(|failure| failure.failure_code == FailureCode::RootUnavailable),
+        "unmounted root must still fail with ROOT_UNAVAILABLE"
+    );
+    assert_eq!(
+        query(
+            &library,
+            "SELECT COUNT(*) FROM local_tracks WHERE availability = 'indexed'"
+        ),
+        25
+    );
+    assert_eq!(library.scans.held_scopes().expect("still held").1.len(), 1);
+    std::fs::rename(&parked, &music).expect("remount root");
+
+    // 2. Folder replaced by symlink -> SCOPE_THROUGH_LINK, tracks stay indexed, hold stays.
+    let outside = scratch.join("elsewhere");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    std::fs::remove_dir_all(music.join("Album")).expect("remove Album");
+    std::os::unix::fs::symlink(&outside, music.join("Album")).expect("symlink Album");
+    let linked = library
+        .scans
+        .confirm_held_scopes(
+            &[("music".to_owned(), ".".to_owned())],
+            &policy_rev,
+            "admin-1",
+        )
+        .expect("confirm symlinked");
+    drive_scans(&library).await;
+    assert_eq!(
+        query(
+            &library,
+            "SELECT COUNT(*) FROM local_tracks WHERE availability = 'indexed'"
+        ),
+        25,
+        "tracks under symlinked folder must stay indexed"
+    );
+    assert_eq!(
+        library
+            .scans
+            .held_scopes()
+            .expect("hold stays on link")
+            .1
+            .len(),
+        1
+    );
+    // Clean up the symlink and leave Album deleted.
+    std::fs::remove_file(music.join("Album")).expect("remove symlink");
+    let _ = linked;
+
+    // 3. Open publish journal row fences Album/00.flac -> unfenced 24 tracks go missing, fenced stays indexed.
+    db.run_sql(
+        "INSERT INTO library_publish_journal (id, bundle_id, kind, state, track_id,
+             source_root, source_rel, dest_root, dest_rel, staged, staged_sha256, fence_revision)
+         SELECT 'j-1', 'b-1', 'audio', 'staged', id, 'music', relative_path, 'music', relative_path,
+                '/tmp/staged.flac', 'deadbeef', 1
+         FROM local_tracks WHERE relative_path = 'Album/00.flac';",
+    )
+    .expect("seed open publish journal");
+    let _fenced = library
+        .scans
+        .confirm_held_scopes(
+            &[("music".to_owned(), ".".to_owned())],
+            &policy_rev,
+            "admin-1",
+        )
+        .expect("confirm with fence");
+    drive_scans(&library).await;
+    assert_eq!(
+        query(
+            &library,
+            "SELECT COUNT(*) FROM local_tracks WHERE relative_path = 'Album/00.flac' \
+             AND availability = 'indexed'"
+        ),
+        1,
+        "publish-fenced track must never be marked missing"
+    );
+    assert_eq!(
+        query(
+            &library,
+            "SELECT COUNT(*) FROM local_tracks WHERE availability = 'missing'"
+        ),
+        24,
+        "unfenced deleted tracks are marked missing"
+    );
+}
+
+/// Confirmation rejects a conflicting queued `RescanFiles` run with 409 and
+/// writes no confirmed row; survives a server restart (fresh coordinator on
+/// the same SQLite DB); and if files return before confirmation runs, marks 0
+/// tracks missing and still lifts the hold.
+#[tokio::test]
+async fn confirm_survives_restart_rejects_conflicting_queued_scan_and_lifts_if_files_return() {
+    let scratch = ScratchDir::new("scan-confirm-restart-conflict");
+    let music = scratch.join("music");
+    for n in 0..25 {
+        plant(&music, &format!("Album/{n:02}.flac"), "flac_full_01.flac");
+    }
+    let db_path = scratch.join("app.db");
+    let library = bundle(&scratch).await;
+    assert_eq!(count(&scan(&library).await, Counter::Indexed), 25);
+
+    let db = library.scan_store.db();
+    db.run_sql(
+        "INSERT INTO auth_users (id, display_name, created_at) VALUES ('admin-1', 'Admin', 1);",
+    )
+    .expect("seed admin");
+
+    // Delete all 25 files -> guard trips.
+    let backup = scratch.join("backup-album");
+    std::fs::rename(music.join("Album"), &backup).expect("move album away");
+    let _ = scan(&library).await;
+    let (policy_rev, held) = library.scans.held_scopes().expect("held");
+    assert_eq!(held.len(), 1);
+
+    // 1. Conflicting queued `RescanFiles` run -> 409 Conflict and 0 confirmed rows inserted.
+    let _queued_rescan = library
+        .scans
+        .request_scan_run(ScanKind::RescanFiles, &[], &policy_rev, "admin-1")
+        .expect("queue rescan");
+    let conflict = library
+        .scans
+        .confirm_held_scopes(
+            &[("music".to_owned(), ".".to_owned())],
+            &policy_rev,
+            "admin-1",
+        )
+        .expect_err("conflicting queued rescan must refuse confirm");
+    assert!(
+        matches!(
+            conflict,
+            droppedneedle_library::service::ServiceError::Conflict { .. }
+        ),
+        "expected Conflict, got {conflict:?}"
+    );
+    assert_eq!(
+        query(
+            &library,
+            "SELECT COUNT(*) FROM library_scan_confirmed_scopes"
+        ),
+        0,
+        "conflict must not insert confirmed scopes"
+    );
+
+    // Cancel the queued rescan so the slot is free.
+    let (_, queued) = library.scans.current_scan_runs().expect("current");
+    let queued = queued.expect("queued rescan");
+    library
+        .scans
+        .control_scan_run(
+            &queued.id,
+            droppedneedle_library::scans::RunControl::Stop,
+            queued.row_revision,
+        )
+        .expect("stop queued rescan");
+    drive_scans(&library).await;
+
+    // 2. Restart durability: enqueue confirmed scan, drop the bundle, open a fresh
+    // bundle on the same DB/settings, and drive it to completion.
+    let confirmed = library
+        .scans
+        .confirm_held_scopes(
+            &[("music".to_owned(), ".".to_owned())],
+            &policy_rev,
+            "admin-1",
+        )
+        .expect("enqueue confirm");
+    assert_eq!(
+        query(
+            &library,
+            "SELECT COUNT(*) FROM library_scan_confirmed_scopes"
+        ),
+        1
+    );
+    drop(library);
+
+    let db2 = droppedneedle_kernel::db::Db::open_for_tests(&db_path).expect("reopen db");
+    let platform2 = TestPlatform::on(&db2, &scratch)
+        .settings(config_store(&scratch))
+        .build()
+        .await;
+    let (library2, _) = library_at(&platform2);
+    drive_scans(&library2).await;
+    let (run_after, _, _) = library2
+        .coordinator
+        .snapshot(&confirmed.run_id)
+        .expect("run after restart");
+    assert_eq!(run_after.state.scan_state(), ScanState::Completed);
+    assert_eq!(count(&run_after, Counter::Missing), 25);
+    assert!(
+        library2
+            .scans
+            .held_scopes()
+            .expect("lifted after restart")
+            .1
+            .is_empty()
+    );
+
+    // 3. Files restored on disk before confirmation runs -> 0 missing and hold lifts cleanly.
+    std::fs::rename(&backup, music.join("Album")).expect("restore files");
+    assert_eq!(count(&scan(&library2).await, Counter::Indexed), 25);
+    // Simulate a held scope while files are back on disk.
+    library2
+        .scan_store
+        .db()
+        .run_sql(
+            "INSERT INTO library_scan_held_scopes (root_id, relative_path, held_at, missing_count, indexed_count)
+             VALUES ('music', '.', 2000, 25, 25);",
+        )
+        .expect("re-seed hold");
+    let (policy_rev2, held2) = library2.scans.held_scopes().expect("held 2");
+    assert_eq!(held2.len(), 1);
+    let restored_run = library2
+        .scans
+        .confirm_held_scopes(
+            &[("music".to_owned(), ".".to_owned())],
+            &policy_rev2,
+            "admin-1",
+        )
+        .expect("confirm restored");
+    drive_scans(&library2).await;
+    let (run3, _, _) = library2
+        .coordinator
+        .snapshot(&restored_run.run_id)
+        .expect("run3");
+    assert_eq!(count(&run3, Counter::Missing), 0);
+    assert_eq!(
+        query(
+            &library2,
+            "SELECT COUNT(*) FROM local_tracks WHERE availability = 'indexed'"
+        ),
+        25
+    );
+    assert!(
+        library2
+            .scans
+            .held_scopes()
+            .expect("lifted cleanly")
+            .1
+            .is_empty()
+    );
+}
+
+/// Confirming a deleted sub-mount succeeds and lifts its hold even when the
+/// parent root (`.`) simultaneously trips the mass-missing guard for unrelated
+/// unconfirmed losses, while keeping those unconfirmed parent tracks protected.
+#[tokio::test]
+async fn confirm_deleted_sub_mount_succeeds_while_parent_root_trips_mass_missing() {
+    let scratch = ScratchDir::new("scan-confirm-submount-parent-guarded");
+    let music = scratch.join("music");
+    for n in 0..40 {
+        plant(&music, &format!("Keep/{n:02}.flac"), "flac_full_01.flac");
+    }
+    for n in 0..15 {
+        plant(
+            &music,
+            &format!("GoneShare/{n:02}.flac"),
+            "flac_full_02.flac",
+        );
+    }
+    let library = bundle(&scratch).await;
+    assert_eq!(count(&scan(&library).await, Counter::Indexed), 55);
+
+    let db = library.scan_store.db();
+    db.run_sql(
+        "INSERT INTO auth_users (id, display_name, created_at) VALUES ('admin-1', 'Admin', 1);
+         INSERT INTO library_scan_mounts (root_id, relative_path) VALUES ('music', 'GoneShare');",
+    )
+    .expect("seed mount");
+
+    // Step 1: Delete GoneShare (15/55 = 27% < 50%) so GoneShare is held back individually.
+    std::fs::remove_dir_all(music.join("GoneShare")).expect("delete sub-mount");
+    let _ = scan(&library).await;
+    let (policy_rev, held) = library.scans.held_scopes().expect("held before confirm");
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].relative_path, "GoneShare");
+
+    // Step 2: Before confirming GoneShare, 35 of 40 unconfirmed tracks in Keep vanish,
+    // so the walked parent root `.` trips mass_missing(35, 40) on the confirmation run.
+    for n in 0..35 {
+        std::fs::remove_file(music.join(format!("Keep/{n:02}.flac"))).expect("rm Keep");
+    }
+
+    let _confirmed = library
+        .scans
+        .confirm_held_scopes(
+            &[("music".to_owned(), "GoneShare".to_owned())],
+            &policy_rev,
+            "admin-1",
+        )
+        .expect("confirm GoneShare");
+    drive_scans(&library).await;
+
+    assert_eq!(
+        query(
+            &library,
+            "SELECT COUNT(*) FROM local_tracks WHERE relative_path LIKE 'GoneShare/%' \
+             AND availability = 'missing'"
+        ),
+        15,
+        "confirmed GoneShare tracks must be marked missing even when parent `.` trips guard"
+    );
+    assert_eq!(
+        query(
+            &library,
+            "SELECT COUNT(*) FROM local_tracks WHERE relative_path LIKE 'Keep/%' \
+             AND availability = 'indexed'"
+        ),
+        40,
+        "unconfirmed Keep tracks must remain protected and indexed"
+    );
+    let (_, remaining) = library.scans.held_scopes().expect("remaining holds");
+    assert_eq!(
+        remaining.len(),
+        1,
+        "GoneShare lifted, parent `.` held: {remaining:?}"
+    );
+    assert_eq!(remaining[0].relative_path, ".");
+    assert_eq!(remaining[0].missing_count, Some(35));
+    assert_eq!(remaining[0].guard_total_count, Some(40));
 }

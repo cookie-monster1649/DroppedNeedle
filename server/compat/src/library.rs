@@ -26,13 +26,21 @@ use droppedneedle_catalog::local::player::{
 };
 use droppedneedle_catalog::local::store::LocalCatalog;
 use droppedneedle_catalog::local::stores::{
-    ArtistRecord, ArtistScope, ArtistSort, GenreRecord, LyricDoc, LyricsPort, StoreError,
+    ArtistRecord, ArtistScope, ArtistSort, GenreRecord, LyricsPort, StoreError,
 };
 use droppedneedle_catalog::metadata::Catalog;
-use droppedneedle_kernel::db::{Db, DbError};
+use droppedneedle_catalog::metadata::song_links;
+use droppedneedle_kernel::db::DbError;
+use droppedneedle_library::tags::lyrics::Lyrics;
 
+use crate::sound::CompatSound;
 use crate::sql;
 use crate::user_settings::UserSettings;
+use droppedneedle_catalog::discover::facts::KeptFacts;
+use droppedneedle_catalog::discover::listening::kept_neighbours;
+use droppedneedle_kernel::platform::Platform;
+use droppedneedle_kernel::runtime_config::sections::SoundAnalysisSettings;
+use droppedneedle_library::sound::SoundAnalysis;
 
 /// A compat read or write failed. Client faults keep their kind so each
 /// protocol answers its own code (Subsonic 70/50/10/0, Jellyfin
@@ -169,6 +177,20 @@ impl From<CompatError> for crate::jellyfin::views::ReadFailed {
 /// Cover bytes plus content type.
 pub type ImageBytes = (Vec<u8>, String);
 
+/// What a sound search grows from, by library id.
+#[derive(Debug, Clone, Copy)]
+pub enum SoundSeed<'a> {
+    /// One track.
+    Track(&'a str),
+    /// An album's tracks.
+    Album(&'a str),
+    /// Some of an artist's tracks.
+    Artist(&'a str),
+}
+
+/// Most tracks of an artist a sound search grows from.
+pub const ARTIST_SEED_TRACKS: u64 = 20;
+
 /// Everything compat reads, behind one cheap clone.
 #[derive(Clone)]
 pub struct CompatLibrary {
@@ -189,10 +211,18 @@ pub struct CompatLibrary {
     pub shuffles: Arc<ShuffleSeeds>,
     /// Each person's choices for their apps.
     pub user_settings: UserSettings,
+    /// The library's similar-tracks search.
+    pub sound: CompatSound,
+    /// The provider facts Discover keeps, read for an artist's neighbours.
+    pub facts: KeptFacts,
 }
 
 /// Covers in a made playlist picture: a two by two grid.
 const TILE_COUNT: usize = 4;
+/// How long an app's search waits for a song link to be read and matched,
+/// as long as the web UI's search waits for MusicBrainz.
+const SONG_LINK_DEADLINE: std::time::Duration =
+    droppedneedle_catalog::search::service::FULL_SEARCH_DEADLINE;
 /// Side of one tile, pixels.
 const TILE_SIDE: u32 = 250;
 /// The cover size asked of each album, the smallest that fills a tile well.
@@ -267,12 +297,22 @@ pub fn whole(seconds: Option<f64>) -> Option<i64> {
 
 impl CompatLibrary {
     /// Everything compat reads, from the native catalog bundle: the same
-    /// catalog, collections, lyrics and cover art the web UI uses.
+    /// catalog, collections, lyrics and cover art the web UI uses, and the
+    /// sound analysis behind similar songs.
     pub fn from_catalog(
         catalog_setup: &droppedneedle_catalog::wiring::CatalogSetup,
-        db: Db,
+        platform: &Platform,
+        sound: SoundAnalysis,
     ) -> Self {
+        let db = platform.db.clone();
         Self {
+            sound: CompatSound::new(
+                sound,
+                platform.settings.live::<SoundAnalysisSettings>(),
+                db.clone(),
+                platform.clock.clone(),
+            ),
+            facts: KeptFacts::new(db.clone(), platform.clock.clone()),
             catalog: catalog_setup.local.catalog.clone(),
             collections: catalog_setup.collections.clone(),
             lyrics: catalog_setup.local.lyrics.clone(),
@@ -303,9 +343,94 @@ impl CompatLibrary {
         Ok((artists, total))
     }
 
+    /// The library tracks a sound search grows from for `seed`: a track
+    /// itself, an album's tracks, an artist's first [`ARTIST_SEED_TRACKS`]
+    /// in album order.
+    pub async fn sound_seeds(&self, seed: SoundSeed<'_>) -> Result<Vec<String>, CompatError> {
+        let tracks = match seed {
+            SoundSeed::Track(id) => return Ok(vec![id.to_owned()]),
+            SoundSeed::Album(id) => self.album_tracks(id).await?,
+            SoundSeed::Artist(id) => {
+                let query = TrackQuery {
+                    artist_ids: vec![id.to_owned()],
+                    ..TrackQuery::default()
+                };
+                self.track_page(&query, TrackOrder::Album, ARTIST_SEED_TRACKS, 0)
+                    .await?
+            }
+        };
+        Ok(tracks.into_iter().map(|track| track.id).collect())
+    }
+
+    /// Up to `count` library tracks that sound like `seed`, for `user_id`,
+    /// in a station's walking order; empty while the sound engine does not
+    /// answer apps, finds nothing near enough or its sounds fail to load
+    /// (a busy database stays an error).
+    pub async fn sound_similar(
+        &self,
+        user_id: &str,
+        seed: SoundSeed<'_>,
+        count: usize,
+    ) -> Result<Vec<String>, CompatError> {
+        if !self.sound.serves().await {
+            return Ok(Vec::new());
+        }
+        let seeds = self.sound_seeds(seed).await?;
+        match self.sound.similar(user_id, &seeds, count).await {
+            // The sounds did not load: the answer apps had before analysis.
+            Err(CompatError::Internal(cause)) => {
+                tracing::warn!(%cause, "track sounds unreadable; similar songs answer by artist");
+                Ok(Vec::new())
+            }
+            other => other,
+        }
+    }
+
+    /// Tracks by id, in the order asked; missing ids drop out.
+    pub async fn tracks_in_order(&self, ids: &[String]) -> Result<Vec<PlayerTrack>, CompatError> {
+        let mut by_id: HashMap<String, PlayerTrack> = self
+            .tracks_by_ids(ids)
+            .await?
+            .into_iter()
+            .map(|track| (track.id.clone(), track))
+            .collect();
+        Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
+    }
+
+    /// The library artists among the kept neighbours of the artist with
+    /// MusicBrainz id `artist_mbid`, in the one similar-artists order, at
+    /// most `count`. Kept rows only: an artist with none answers an empty
+    /// list, and nothing is asked of a provider or wanted for later.
+    pub async fn similar_artists(
+        &self,
+        artist_mbid: &str,
+        count: usize,
+    ) -> Result<Vec<ArtistRecord>, CompatError> {
+        let neighbours: Vec<String> = kept_neighbours(&self.facts, artist_mbid)
+            .await?
+            .into_iter()
+            .filter_map(|neighbour| neighbour.artist.mbid)
+            .map(|mbid| mbid.to_lowercase())
+            .collect();
+        let held = self.catalog.artists_for_mbids(&neighbours).await?;
+        let mut seen = HashSet::new();
+        let ids: Vec<String> = neighbours
+            .iter()
+            .filter_map(|mbid| held.get(mbid).cloned())
+            .filter(|id| seen.insert(id.clone()))
+            .take(count)
+            .collect();
+        Ok(self.catalog.artists_by_ids(&ids).await?)
+    }
+
     /// One artist.
     pub async fn artist(&self, id: &str) -> Result<Option<ArtistRecord>, CompatError> {
         Ok(self.catalog.get_artist(id).await?)
+    }
+
+    /// Artists by id, in no particular order.
+    pub async fn artists_by_ids(&self, ids: &[String]) -> Result<Vec<ArtistRecord>, CompatError> {
+        Ok(self.catalog.artists_by_ids(ids).await?)
     }
 
     /// One album.
@@ -361,6 +486,27 @@ impl CompatLibrary {
         offset: u64,
     ) -> Result<Vec<PlayerTrack>, CompatError> {
         Ok(self.catalog.track_page(query, order, limit, offset).await?)
+    }
+
+    /// The library's copies of the songs a song link names, `None` when
+    /// `query` is no song link. The link is read as the web UI's search
+    /// reads it; a link that cannot be read has no copies.
+    pub async fn song_link_tracks(
+        &self,
+        query: &str,
+    ) -> Result<Option<Vec<PlayerTrack>>, CompatError> {
+        let Some(link) = song_links::parse(query) else {
+            return Ok(None);
+        };
+        let Ok(songs) = self
+            .releases
+            .search_song_link(&link, SONG_LINK_DEADLINE)
+            .await
+        else {
+            return Ok(Some(Vec::new()));
+        };
+        let recordings: Vec<String> = songs.hits.into_iter().map(|hit| hit.mbid).collect();
+        Ok(Some(self.catalog.tracks_of_recordings(&recordings).await?))
     }
 
     /// The caller's shuffle seed for a random track page at `offset`.
@@ -432,8 +578,18 @@ impl CompatLibrary {
     }
 
     /// Stored lyrics for a track.
-    pub async fn lyrics(&self, track_id: &str) -> Result<Option<LyricDoc>, CompatError> {
+    pub async fn lyrics(&self, track_id: &str) -> Result<Option<Lyrics>, CompatError> {
         Ok(self.lyrics.get(track_id).await?)
+    }
+
+    /// Lyrics for a track as a player app signed in as `user_id` asks,
+    /// its online lookups capped per person.
+    pub async fn app_lyrics(
+        &self,
+        track_id: &str,
+        user_id: &str,
+    ) -> Result<Option<Lyrics>, CompatError> {
+        Ok(self.lyrics.get_for_app(track_id, user_id).await?)
     }
 
     /// Catalog revision.
@@ -657,19 +813,22 @@ impl CompatLibrary {
             .await?)
     }
 
-    /// Replace the entries of a playlist the user owns with the library
-    /// files `file_ids` and, when `name` is given, rename it, as one write.
+    /// Rewrite the `served` entries (those the app was shown) of a playlist
+    /// the user may edit as the library files `file_ids` and, when `name`
+    /// is given, rename it, as one write. Entries the app was not shown
+    /// stay where they are.
     pub async fn replace_playlist(
         &self,
         user_id: &str,
         playlist_id: &str,
         name: Option<&str>,
+        served: Vec<String>,
         file_ids: &[String],
     ) -> Result<SavedPlaylist, CompatError> {
         let entries = self.file_entries(file_ids).await?;
         Ok(self
             .service()
-            .replace_with_entries(user_id, playlist_id, name, entries)
+            .rewrite_served(user_id, playlist_id, name, served, entries)
             .await?)
     }
 

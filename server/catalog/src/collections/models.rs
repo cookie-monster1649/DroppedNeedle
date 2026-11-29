@@ -5,10 +5,61 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
+pub use super::rotation::RotationIdea;
 use super::state::AutoDownloadState;
 use super::store::ratings::RatedKind;
 
 // Playlists.
+
+/// What a playlist's source files a song's album as: the values of
+/// `catalog_playlist_source_songs.album_kind`. Any other value the source
+/// sends is stored as none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SourceAlbumKind {
+    /// An album.
+    Album,
+    /// A single or an EP.
+    Single,
+    /// A compilation: a greatest hits, a soundtrack, a various-artists set.
+    Compilation,
+}
+
+droppedneedle_kernel::spelled!(SourceAlbumKind {
+    Album => "album",
+    Single => "single",
+    Compilation => "compilation",
+});
+
+/// How a synced song's album was chosen when it is not the source's own
+/// filing: the values of `catalog_playlist_source_songs.album_pick`. No
+/// value is as the source files it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AlbumPick {
+    /// Moved to the artist's own album, where the same recording is.
+    OwnAlbum,
+    /// A person kept the source's album over the artist's own.
+    KeptSpotify,
+}
+
+droppedneedle_kernel::spelled!(AlbumPick {
+    OwnAlbum => "own_album",
+    KeptSpotify => "kept_spotify",
+});
+
+/// What a sync filed for a song: the values of
+/// `catalog_playlist_source_songs.filed_kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FiledKind {
+    /// The song's album.
+    Album,
+    /// The song alone.
+    Track,
+}
+
+droppedneedle_kernel::spelled!(FiledKind {
+    Album => "album",
+    Track => "track",
+});
 
 /// One track inside a playlist.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -62,6 +113,67 @@ pub struct PlaylistTrack {
     pub isrc: Option<String>,
 }
 
+/// Where a playlist came from, as the server tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaylistKind {
+    /// Made by a person.
+    Own,
+    /// Imported from another service or a file.
+    Imported,
+    /// The Weekly Mix the app makes.
+    WeeklyMix,
+    /// A list on rotation the app makes from the owner's library.
+    Rotation,
+    /// A list Discover keeps for its owner's apps: the library's tracks of
+    /// their weekly set, their own shelves or a Daily Mix. The web list
+    /// leaves these out.
+    Discover,
+}
+
+/// A list on rotation, as its owner reads it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RotationInfo {
+    /// The idea it is made from.
+    pub idea: RotationIdea,
+    /// The decade it shows, for the decade idea: 1990 for the 1990s.
+    pub decade: Option<i32>,
+    /// True when the owner keeps it on rotation past Monday.
+    pub pinned: bool,
+    /// True for the ideas that stay on whenever they have songs.
+    pub always_on: bool,
+    /// When the lists on rotation next change: Monday 00:00 UTC, epoch
+    /// seconds.
+    pub next_change_at: u64,
+}
+
+/// A person's lists on rotation, from their stored rows.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RotationStatus {
+    /// False when they turned lists on rotation off.
+    pub enabled: bool,
+    /// When the lists next change: Monday 00:00 UTC, epoch seconds.
+    pub next_change_at: u64,
+    /// Ideas with enough songs that are not live now, in idea order.
+    pub waiting: Vec<RotationIdea>,
+    /// Ideas with some songs but too few to go live, in idea order.
+    pub thin: Vec<RotationIdea>,
+}
+
+/// Body that turns lists on rotation on or off.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RotationSwitchBody {
+    /// True turns them on.
+    pub enabled: bool,
+}
+
+/// Body that keeps a list on rotation past Monday, or lets it go.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RotationPinBody {
+    /// True keeps it on rotation.
+    pub pinned: bool,
+}
+
 /// Playlist summary for lists and visibility answers.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct PlaylistSummary {
@@ -96,10 +208,15 @@ pub struct PlaylistSummary {
     /// True when the caller may delete it: its owner, or an admin when it
     /// has no owner.
     pub can_delete: bool,
-    /// Owner display name.
+    /// Owner display name. To anyone but the owner, only a name the owner
+    /// chose; None when they chose none or it has no owner.
     pub owner_name: Option<String>,
     /// Always false on a full summary; true on redacted rows.
     pub is_redacted: bool,
+    /// Where it came from.
+    pub kind: PlaylistKind,
+    /// The list on rotation it is, when it is one.
+    pub rotation: Option<RotationInfo>,
 }
 
 /// Full playlist detail: summary fields plus tracks.
@@ -138,10 +255,15 @@ pub struct PlaylistDetail {
     /// True when the caller may delete it: its owner, or an admin when it
     /// has no owner.
     pub can_delete: bool,
-    /// Owner display name.
+    /// Owner display name. To anyone but the owner, only a name the owner
+    /// chose; None when they chose none or it has no owner.
     pub owner_name: Option<String>,
     /// Always false on a full detail; true on redacted rows.
     pub is_redacted: bool,
+    /// Where it came from.
+    pub kind: PlaylistKind,
+    /// The list on rotation it is, when it is one.
+    pub rotation: Option<RotationInfo>,
 }
 
 /// A private playlist the caller may not read: existence, count, and owner
@@ -153,7 +275,8 @@ pub struct RedactedPlaylist {
     pub id: String,
     /// Track count.
     pub track_count: usize,
-    /// Owner display name. None when it has no owner.
+    /// Owner display name, only when the owner chose it. None when they
+    /// chose none or it has no owner.
     pub owner_name: Option<String>,
     /// True for an admin when it has no owner.
     pub can_delete: bool,
@@ -219,6 +342,10 @@ pub struct ImportPlaylistBody {
     pub format: ImportFormat,
     /// The file's text.
     pub content: String,
+    /// Leave out the rows the library lacks. Off by default, so an import
+    /// keeps them as entries to request.
+    #[serde(default)]
+    pub library_only: bool,
 }
 
 /// One entry an import could not match.
@@ -253,6 +380,8 @@ pub struct ImportPlaylistResponse {
     pub name: String,
     /// Entries that became playlist tracks.
     pub matched: usize,
+    /// Entries the library lacks, kept with no source to request.
+    pub kept: usize,
     /// Entries that did not, in file order.
     pub unmatched: Vec<ImportUnmatched>,
     /// Entries past the 10,000 an import reads, counted but not read.

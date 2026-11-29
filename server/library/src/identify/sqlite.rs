@@ -40,7 +40,6 @@ use super::queue::{
 pub use super::queue::{album_input_revision, offer_album};
 use super::sources::ArtistAnswer;
 use super::stores::{Approval, AttemptLanding, RELEASE_FRESH_SECS, StoreError, land_job};
-use crate::clock::LibraryClock as _;
 use crate::corrections::artist_convergence::{
     any_waiting, converge_ids, follow_moved, follow_waiting,
 };
@@ -236,6 +235,20 @@ impl SqliteIdentifyStore {
     ) -> Result<Option<TrackIdentity>, StoreError> {
         self.db.read_blocking("identify.track_identity", |conn| {
             Ok(read_track_identity(conn, local_track_id)?)
+        })
+    }
+
+    /// Track identities for `local_track_ids` in one read snapshot.
+    pub(crate) fn track_identities(
+        &self,
+        local_track_ids: &[String],
+    ) -> Result<Vec<Option<TrackIdentity>>, StoreError> {
+        self.db.read_blocking("identify.track_identities", |conn| {
+            let mut out = Vec::with_capacity(local_track_ids.len());
+            for track_id in local_track_ids {
+                out.push(read_track_identity(conn, track_id)?);
+            }
+            Ok(out)
         })
     }
 
@@ -581,7 +594,6 @@ impl SqliteIdentifyStore {
                         release_track_mbid: row.embedded_release_track_mbid,
                         release_mbid: row.embedded_release_mbid,
                         release_group_mbid: row.embedded_release_group_mbid,
-                        isrcs: Vec::new(),
                         root_id: row.root_id,
                         relative_path: row.relative_path,
                         stat_revision: row.stat_revision,
@@ -592,6 +604,14 @@ impl SqliteIdentifyStore {
                         catalog_number: row.catalog_number,
                         release_country: row.release_country,
                         total_discs: row.total_discs.and_then(|total| u32::try_from(total).ok()),
+                        isrcs: row
+                            .isrcs
+                            .as_deref()
+                            .unwrap_or_default()
+                            .split(',')
+                            .filter(|isrc| !isrc.is_empty())
+                            .map(str::to_owned)
+                            .collect(),
                     },
                     row.membership_locked,
                 ))

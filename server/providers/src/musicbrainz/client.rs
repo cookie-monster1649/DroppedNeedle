@@ -25,8 +25,9 @@ use super::redirects::{
 };
 use super::{
     BRAINZMASH_MAX_COOLDOWN, Criticality, LiveSource, MAX_BODY_BYTES, MAX_PAGE_LIMIT,
-    MAX_REDIRECT_HOPS, MbSource, SOURCE, SearchTerm, build_release_search_query,
-    escape_lucene_phrase, forgiving_term, is_valid_mbid, lucene_words, normalize_mb_id,
+    MAX_REDIRECT_HOPS, MbSource, SOURCE, SearchTerm, build_release_group_search_query,
+    build_release_search_query, escape_lucene_phrase, forgiving_term, is_valid_mbid, lucene_words,
+    normalize_mb_id,
 };
 use crate::RequestPriority;
 use crate::error::{PayloadKind, ProviderError};
@@ -235,6 +236,17 @@ impl MusicBrainzView {
         }
     }
 
+    /// What a cache key for answers from this view should carry: the live
+    /// source's id and generation, or a fixed source's base URL. `None` while
+    /// the settings do not read.
+    pub fn cache_namespace(&self) -> Option<String> {
+        match &self.source {
+            Choice::Live(live) => live.cache_namespace(),
+            Choice::Fixed(MbSource::Unreadable) => None,
+            Choice::Fixed(source) => Some(format!("fixed:{}", source.base_url())),
+        }
+    }
+
     /// Search artists by free text, the way v2's artist search asked:
     /// name and accent-folded name boosted, aliases next, then any field.
     /// The text is escaped, so quotes and Lucene operators match literally.
@@ -260,8 +272,8 @@ impl MusicBrainzView {
         self.search_text(text, query, page).await
     }
 
-    /// Search release groups by free text, the way v2's album search
-    /// asked: group title boosted, release title next, then any field.
+    /// Search release groups by free text, matching both titles and artist
+    /// credits across words via [`build_release_group_search_query`].
     pub async fn search_release_groups_text(
         &self,
         text: &str,
@@ -270,18 +282,22 @@ impl MusicBrainzView {
         term: SearchTerm,
         criticality: Criticality,
     ) -> Result<SearchPage<ReleaseGroupSearchHit>, ProviderError> {
-        let query = |term: &str, words: &str| {
-            format!(r#"releasegroup:{term}^3 OR release:{term}^2 OR {words}"#)
+        let Some(built) = build_release_group_search_query(text, term) else {
+            return Ok(SearchPage {
+                count: 0,
+                offset: u64::from(offset),
+                items: Vec::new(),
+            });
         };
-        let page = TextPage {
-            entity: "release-group",
-            array_key: "release-groups",
+        self.search_page(
+            "release-group",
+            &built,
             limit,
             offset,
-            term,
+            "release-groups",
             criticality,
-        };
-        self.search_text(text, query, page).await
+        )
+        .await
     }
 
     /// One page of a text search. `query` builds the Lucene query from the
@@ -571,19 +587,17 @@ impl MusicBrainzView {
     /// group. Exact-release identification must include `release-groups`
     /// (Clairo _Immunity_ omits the member without it, live 2026-08-10);
     /// absence after that request is a fail-closed contract break, never
-    /// an assumed group.
+    /// an assumed group. `release-groups` is added to the caller's
+    /// `includes` whether or not they name it.
     pub async fn lookup_exact_release(
         &self,
         mbid: &str,
+        includes: &[&str],
         criticality: Criticality,
     ) -> Result<Option<Lookup<MbRelease>>, ProviderError> {
-        let found = self
-            .lookup_release(
-                mbid,
-                &["artist-credits", "recordings", "release-groups"],
-                criticality,
-            )
-            .await?;
+        let mut includes = includes.to_vec();
+        includes.push("release-groups");
+        let found = self.lookup_release(mbid, &includes, criticality).await?;
         match found {
             Some(lookup) if lookup.entity.release_group.is_none() => Err(ProviderError::Payload {
                 provider: SOURCE,

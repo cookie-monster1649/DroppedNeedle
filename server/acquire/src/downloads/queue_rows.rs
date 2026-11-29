@@ -136,9 +136,10 @@ impl DownloadStore<'_> {
         })
     }
 
-    /// Whether a file of task `task_id` waits in the held list.
+    /// Whether task `task_id` waits on a file in the held list, its own or
+    /// another task's for the same ask ([`HeldRows::ask_holds`]).
     pub fn task_held(&self, task_id: &str) -> Result<bool, StoreError> {
-        Ok(HeldRows::new(self.conn).task_holds(task_id)?)
+        Ok(HeldRows::new(self.conn).ask_holds(task_id)?)
     }
 
     /// Store one poll's progress on a live task and stamp the poll.
@@ -339,10 +340,14 @@ impl DownloadStore<'_> {
     }
 
     /// Delete finished (completed and cancelled) tasks, for one owner or,
-    /// with `None`, for everyone. Attempt rows stay: their cleanup debt
-    /// outlives the queue row by design, and files still kept for a
-    /// removed task go to cleanup at the next hourly sweep.
+    /// with `None`, for everyone. Completed attempt rows belonging to those
+    /// tasks are deleted in the same transaction; attempts with open cleanup
+    /// debt stay until the cleanup sweep finishes them.
     pub fn clear_finished(&self, owner: Option<&str>) -> Result<i64, StoreError> {
+        self.conn.execute(
+            sql::DELETE_FINISHED_TASK_COMPLETE_ATTEMPTS.text(),
+            params![owner],
+        )?;
         let removed = self
             .conn
             .execute(sql::CLEAR_FINISHED.text(), params![owner])?;
@@ -356,6 +361,13 @@ impl DownloadStore<'_> {
             .conn
             .execute(sql::DELETE_QUARANTINE.text(), params![id])?;
         Ok(removed > 0)
+    }
+
+    /// Remove every quarantine entry, so every blocked release may be
+    /// tried again. Answers the entries removed.
+    pub fn clear_quarantine(&self) -> Result<i64, StoreError> {
+        let removed = self.conn.execute(sql::CLEAR_QUARANTINE.text(), [])?;
+        Ok(removed as i64)
     }
 }
 
@@ -439,7 +451,8 @@ pub struct TaskFacts {
     pub attempts: i64,
     /// The cleanup-state summary of the attempts.
     pub cleanup_state: Option<String>,
-    /// A file of this task waits in the held list.
+    /// The task waits on a file in the held list, its own or another
+    /// task's for the same ask.
     pub held_for_review: bool,
     /// The newest import decision.
     pub decision: Option<DecisionFacts>,
@@ -534,7 +547,7 @@ impl DownloadStore<'_> {
             }
         }
 
-        for task_id in HeldRows::new(self.conn).tasks_holding(task_ids)? {
+        for task_id in HeldRows::new(self.conn).asks_holding(task_ids)? {
             if let Some(entry) = facts.get_mut(&task_id) {
                 entry.held_for_review = true;
             }

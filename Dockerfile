@@ -2,8 +2,17 @@
 # binary is one tokio runtime and compose must never scale it past 1, because
 # durable-operation ownership lives in-process.
 
-# Base images name the exact versions in .github/node-version and
-# rust-toolchain.toml; CI fails when they drift apart.
+# The Cargo profile the binaries are built with (server/Cargo.toml). Shipping
+# images use release; CI's container boot test passes ci-e2e and `make image`
+# passes local, both quicker builds of the same code.
+ARG CARGO_PROFILE=release
+# `make image` sets SCCACHE=on for local builds (see the sccache stages
+# below); CI and release builds leave it off and build as before.
+ARG SCCACHE=off
+
+# The Node base image names the exact version in .github/node-version, and
+# the Rust build installs the one rust-toolchain.toml names; CI fails when
+# they drift apart.
 FROM node:22.23.4-bookworm-slim AS frontend
 
 WORKDIR /app/frontend
@@ -29,19 +38,41 @@ ENV DROPPEDNEEDLE_BASE_PATH_PLACEHOLDER=1
 RUN pnpm run build --sourcemap hidden \
     && node scripts/notices.mjs build /app/NOTICES-web-ui.txt
 
-FROM rust:1.89.0-bookworm AS chef
+# The binaries are built on AlmaLinux 8, so they need glibc 2.28 at most and
+# run on RHEL 8, Debian 10, Ubuntu 20.04 and later. The image, the release
+# files and the packages all ship this one build; glibc-floor.sh holds it.
+FROM almalinux:8.10@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342 AS chef
 
 # Audio decode: opusic-sys (via symphonia-adapter-libopus) builds a
 # bundled C library through the `cmake` crate, which shells out to the cmake
-# binary. The rust base image ships gcc but not cmake.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends cmake \
-    && rm -rf /var/lib/apt/lists/*
+# binary. gcc-toolset-13 is the C compiler and linker.
+RUN dnf install -y --setopt=install_weak_deps=False cmake gcc-toolset-13-gcc gcc-toolset-13-binutils make \
+    && dnf clean all
 
-RUN cargo install cargo-chef --version 0.1.78 --locked
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:/opt/rh/gcc-toolset-13/root/usr/bin:$PATH
+
+# rustup, pinned by version and checksum, installs the Rust version
+# rust-toolchain.toml names.
+ARG RUSTUP_VERSION=1.29.3
+RUN case "$(uname -m)" in \
+        x86_64) sha256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55 ;; \
+        aarch64) sha256=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282 ;; \
+        *) echo "no pinned rustup for $(uname -m)" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL --retry 3 -o /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/$(uname -m)-unknown-linux-gnu/rustup-init" \
+    && echo "${sha256}  /tmp/rustup-init" | sha256sum -c - \
+    && chmod 0755 /tmp/rustup-init \
+    && /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain none \
+    && rm /tmp/rustup-init
 
 WORKDIR /app
 COPY rust-toolchain.toml ./
+RUN rustup toolchain install && cargo --version
+
+RUN cargo install cargo-chef --version 0.1.78 --locked
+
 # The same SQLite the tests run: see .cargo/config.toml.
 ENV LIBSQLITE3_FLAGS=-DSQLITE_DEFAULT_MEMSTATUS=0
 
@@ -57,19 +88,33 @@ RUN cd server && cargo chef prepare --recipe-path /app/recipe.json
 FROM chef AS about
 RUN cargo install cargo-about --version 0.9.3 --locked --features cli
 
+# With SCCACHE=on, sccache keeps each compiled crate in a BuildKit cache that
+# outlives the build, keyed on a hash of everything that goes into it (not
+# file times, so checkouts with different timestamps never reuse a stale
+# crate). A rebuild then compiles only the crates whose inputs changed. Off,
+# /opt/sccache stays empty and the compile steps run without it.
+FROM chef AS sccache-off
+RUN mkdir -p /opt/sccache
+
+FROM chef AS sccache-on
+RUN cargo install sccache --version 0.20.1 --locked --no-default-features --root /opt/sccache
+
+FROM sccache-${SCCACHE} AS sccache
+
 FROM chef AS dependencies
+ARG CARGO_PROFILE
+COPY --from=sccache /opt/sccache /opt/sccache
+COPY server/scripts/with-sccache.sh /usr/local/bin/with-sccache
 COPY --from=planner /app/recipe.json ./recipe.json
-RUN mkdir -p server \
+RUN --mount=type=cache,id=droppedneedle-sccache,target=/sccache,sharing=locked \
+    mkdir -p server \
     && cd server \
-    && cargo chef cook --release --locked --recipe-path /app/recipe.json --bins -p droppedneedle -p droppedneedle-tool
+    && with-sccache cargo chef cook --profile "$CARGO_PROFILE" --locked --recipe-path /app/recipe.json --bins -p droppedneedle -p droppedneedle-tool
 
-FROM dependencies AS builder
+# The licence notices are written beside the compile, from the crates the
+# dependencies stage fetched.
+FROM dependencies AS notices
 COPY server/ ./server/
-# The Python plugin helper is compiled into the binary.
-COPY sdk/ ./sdk/
-# The custom CSS rules, which the server's check shares with the web UI's.
-COPY frontend/src/lib/stores/customCssRules.json ./frontend/src/lib/stores/customCssRules.json
-
 COPY --from=about /usr/local/cargo/bin/cargo-about /usr/local/cargo/bin/cargo-about
 # The tool links the server, so its graph holds every crate of both binaries.
 # A clarification in about.toml that cannot be fetched or checked only warns,
@@ -80,12 +125,33 @@ RUN mkdir /notices \
         --output-file /notices/NOTICES-server.txt server/about.hbs 2>/notices/log \
     && ! grep -q clarification /notices/log \
     || { cat /notices/log >&2; exit 1; }
+# The sound analysis model built into the server is no crate: its licence
+# goes at the end of the same notices, so it travels wherever they do.
+RUN printf '\n%s\nMSD_musicnn sound analysis model\n\n' \
+        '--------------------------------------------------------------------------------' \
+        >> /notices/NOTICES-server.txt \
+    && cat server/library/models/MSD_musicnn-LICENSE >> /notices/NOTICES-server.txt
 
-# Only the binaries stay in this layer, which keeps the build cache small.
-RUN cargo build --release --locked --manifest-path server/Cargo.toml --bins -p droppedneedle -p droppedneedle-tool \
+FROM dependencies AS builder
+ARG CARGO_PROFILE
+COPY server/ ./server/
+# The Python plugin helper is compiled into the binary.
+COPY sdk/ ./sdk/
+# The custom CSS rules, which the server's check shares with the web UI's.
+COPY frontend/src/lib/stores/customCssRules.json ./frontend/src/lib/stores/customCssRules.json
+
+# Only the binaries stay in this layer, which keeps the build cache small. A
+# profile's output folder is target/<profile name>. Each binary links the
+# whole server, and two LTO links at once can run the 16 GB arm64 runner out
+# of memory: the tool links first, then the second command, with the same
+# features as the first, only links the server.
+RUN --mount=type=cache,id=droppedneedle-sccache,target=/sccache,sharing=locked \
+    with-sccache cargo build --profile "$CARGO_PROFILE" --locked --manifest-path server/Cargo.toml --bins -p droppedneedle-tool \
+    && with-sccache cargo build --profile "$CARGO_PROFILE" --locked --manifest-path server/Cargo.toml --bins -p droppedneedle -p droppedneedle-tool \
     && mkdir /out \
-    && cp server/target/release/droppedneedle server/target/release/droppedneedle-tool /out/ \
-    && rm -rf server/target
+    && cp "server/target/$CARGO_PROFILE/droppedneedle" "server/target/$CARGO_PROFILE/droppedneedle-tool" /out/ \
+    && rm -rf server/target \
+    && server/scripts/glibc-floor.sh 2.28 /out/droppedneedle /out/droppedneedle-tool
 
 # A slim audio-only ffmpeg for transcoding, LGPL only: never --enable-gpl or
 # --enable-nonfree. libmp3lame and libopus come from Debian, linked dynamically.
@@ -165,6 +231,16 @@ RUN case "${TARGETARCH:-amd64}" in \
     && curl -fsSL --retry 3 -o /yt-dlp "https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/${asset}" \
     && echo "${sum}  /yt-dlp" | sha256sum -c - \
     && chmod 0755 /yt-dlp
+# The files attached to each GitHub release, for running without Docker: the
+# two binaries and the web UI, each with its licence and notices. The release
+# workflow builds this stage alone; the image is the stage below.
+FROM scratch AS release-files
+COPY --from=builder /out/ /server/
+COPY --from=notices /notices/NOTICES-server.txt /server/NOTICES-server.txt
+COPY LICENSE /server/LICENSE
+COPY --from=frontend /app/frontend/build /web-ui/static
+COPY --from=frontend /app/NOTICES-web-ui.txt /web-ui/NOTICES-web-ui.txt
+COPY LICENSE /web-ui/LICENSE
 
 FROM debian:bookworm-slim
 
@@ -172,14 +248,14 @@ ENV PORT=8688
 
 WORKDIR /app
 
-# The two encoder libraries the slim ffmpeg links, gosu for the PUID/PGID drop
-# in entrypoint.sh, tini as PID 1, curl for the health check, tzdata so TZ
-# resolves.
+# The two encoder libraries the slim ffmpeg links, tini as PID 1, curl for
+# compose files that run it in their own health check, tzdata so TZ resolves.
+# entrypoint.sh drops to PUID/PGID with setpriv, which the base image has.
 # python3 runs Python plugins; build with --build-arg PLUGIN_PYTHON=0 for
 # an image without it (plugins that ship their own program still run).
 ARG PLUGIN_PYTHON=1
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl gosu libmp3lame0 libopus0 tini tzdata \
+    && apt-get install -y --no-install-recommends ca-certificates curl libmp3lame0 libopus0 tini tzdata \
     && if [ "$PLUGIN_PYTHON" = "1" ]; then apt-get install -y --no-install-recommends python3; fi \
     && rm -rf /var/lib/apt/lists/*
 
@@ -208,7 +284,7 @@ COPY --from=frontend /app/frontend/build /app/static
 # DroppedNeedle's licence, and the notices for the crates and the web UI
 # packages it is built from.
 COPY LICENSE /usr/share/doc/droppedneedle/LICENSE
-COPY --from=builder /notices/NOTICES-server.txt /usr/share/doc/droppedneedle/NOTICES-server.txt
+COPY --from=notices /notices/NOTICES-server.txt /usr/share/doc/droppedneedle/NOTICES-server.txt
 COPY --from=frontend /app/NOTICES-web-ui.txt /usr/share/doc/droppedneedle/NOTICES-web-ui.txt
 COPY entrypoint.sh /app/entrypoint.sh
 
@@ -237,9 +313,12 @@ LABEL org.opencontainers.image.title="DroppedNeedle" \
 
 EXPOSE 8688
 
-# Shell form so ${PORT} and ${BASE_PATH} expand from the container env.
-HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
-    CMD curl -fsS "http://localhost:${PORT}${BASE_PATH:-}/health" || exit 1
+# The server checks itself, on the address and base path it serves. The start
+# period covers a long upgrade, which runs after the port binds; the first
+# success ends it, and checks every 5 seconds until then report a normal boot
+# healthy quickly.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=600s --start-interval=5s --retries=3 \
+    CMD ["droppedneedle", "--health-check"]
 
 ENTRYPOINT ["tini", "--", "/app/entrypoint.sh"]
 CMD ["droppedneedle"]

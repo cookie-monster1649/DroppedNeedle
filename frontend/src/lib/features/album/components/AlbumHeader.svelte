@@ -13,17 +13,20 @@
 		FolderSync,
 		Play,
 		Plus,
+		Radio,
 		RefreshCw,
 		Square,
 		Trash2,
 		TrendingUp,
 		TriangleAlert
 	} from 'lucide-svelte';
+	import { startRadio } from '$lib/features/player/playback/launchRadio';
 	import { createRescanAlbumMutation } from '$lib/features/library/queries/LibraryMutations.svelte';
 	import { createRequestUpgradeAlbumMutation } from '$lib/features/downloads/queries/UpgradeQueries.svelte';
 	import { authStore } from '$lib/stores/authStore.svelte';
 	import { toastStore } from '$lib/stores/toast';
 	import { deckSampler } from '$lib/features/discover/state/deckSampler.svelte';
+	import FoundOnDiscover from '$lib/features/discover/components/FoundOnDiscover.svelte';
 	import EditionPlate from '$lib/features/library/components/edition/EditionPlate.svelte';
 	import NoFilesBadge from '$lib/features/library/components/NoFilesBadge.svelte';
 	import {
@@ -38,6 +41,8 @@
 	import StatusChip from '$lib/ui/StatusChip.svelte';
 	import AlbumHero, { type AlbumFact } from './AlbumHero.svelte';
 	import FavoriteHeart from '$lib/features/library/components/FavoriteHeart.svelte';
+	import { getUnlinkedCopiesQuery } from '../queries/AlbumQueries.svelte';
+	import UnlinkedCopyNote from './UnlinkedCopyNote.svelte';
 
 	interface Props {
 		album: AlbumBasicInfo;
@@ -52,6 +57,8 @@
 		downloadClientConfigured: boolean;
 
 		libraryInLibrary?: boolean;
+		/** Whether the library status answered; the unlinked copies wait for it. */
+		libraryStatusKnown?: boolean;
 		libraryTrackCount?: number;
 		mbTrackCount?: number;
 		libraryBelowCutoff?: boolean;
@@ -72,6 +79,12 @@
 		onfavorite?: (favorite: boolean) => void;
 		/** Plays the album from its first source with tracks; no Play without it. */
 		onplay?: () => void;
+		/** Whether the album is on the caller's Later pile. */
+		later?: boolean;
+		/** Put the album on the Later pile or take it off. The button shows only with this, on an album the library does not hold. */
+		onlater?: (later: boolean) => void;
+		/** A change to the Later pile is on its way. */
+		laterPending?: boolean;
 		/** The formats the files are in, e.g. "FLAC". */
 		formats?: string | null;
 		back?: Snippet;
@@ -93,6 +106,7 @@
 		heldFiles = [],
 		downloadClientConfigured,
 		libraryInLibrary = false,
+		libraryStatusKnown = false,
 		libraryTrackCount = 0,
 		mbTrackCount = 0,
 		libraryBelowCutoff = false,
@@ -106,6 +120,9 @@
 		favorite = false,
 		onfavorite,
 		onplay,
+		later = false,
+		onlater,
+		laterPending = false,
 		formats = null,
 		back,
 		onrequest,
@@ -194,6 +211,14 @@
 	const showPlate = $derived(localCopies.length > 0 || editionSheet.open || !!editionPick);
 
 	const owned = $derived(inLibrary || libraryInLibrary);
+	// A copy of this name with no MusicBrainz match may be this album: point
+	// at it before anyone fetches another.
+	const unlinkedQuery = getUnlinkedCopiesQuery(() =>
+		owned || !libraryStatusKnown ? null : { title: album.title, artist: album.artist_name }
+	);
+	const unlinkedCopies = $derived(
+		owned || !libraryStatusKnown ? [] : (unlinkedQuery.data?.copies ?? [])
+	);
 	const canRemove = $derived(authStore.isAdmin && (owned || isRequested));
 
 	const facts = $derived.by(() => {
@@ -207,6 +232,13 @@
 
 	const menuItems = $derived.by(() => {
 		const items: MenuItem[] = [];
+		if (album.musicbrainz_id) {
+			items.push({
+				label: 'Start radio',
+				icon: Radio,
+				onclick: () => void startRadio({ seed_type: 'album', seed_id: album.musicbrainz_id })
+			});
+		}
 		if (inLibrary || isRequested) {
 			items.push({
 				label: refreshing ? 'Refreshing...' : 'Refresh album status',
@@ -303,6 +335,10 @@
 				request={editionPick ?? undefined}
 			/>
 		{/if}
+		{#if unlinkedCopies.length > 0}
+			<UnlinkedCopyNote copies={unlinkedCopies} />
+		{/if}
+		<FoundOnDiscover mbid={releaseGroupMbid || album.musicbrainz_id} />
 	{/snippet}
 
 	{#snippet actions()}
@@ -341,7 +377,7 @@
 			{/if}
 		{:else}
 			<Button
-				variant={onplay ? 'outline' : 'primary'}
+				variant={onplay || unlinkedCopies.length > 0 ? 'outline' : 'primary'}
 				icon={Plus}
 				loading={requesting}
 				onclick={() => onrequest()}
@@ -364,6 +400,19 @@
 					<Disc3 class="size-4" />
 				{/if}
 				{headerSampling ? 'Stop sample' : 'Sample'}
+			</Button>
+		{/if}
+		{#if onlater && !owned}
+			<Button
+				variant="outline"
+				icon={later ? Check : Clock}
+				active={later}
+				aria-pressed={later}
+				disabled={laterPending}
+				title={later ? 'Take it off your Later pile' : 'Keep it on your Later pile for another day'}
+				onclick={() => onlater(!later)}
+			>
+				{later ? 'On Later pile' : 'Later'}
 			</Button>
 		{/if}
 		{#if menuItems.length > 0}

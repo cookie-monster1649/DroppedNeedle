@@ -1,12 +1,16 @@
 //! App-password rows over `auth_app_passwords`.
 
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
 use rusqlite::OptionalExtension as _;
 use rusqlite::Transaction;
 
 use super::sql;
 use super::{AuthDb, WriteError, is_write_conflict, op_error, store_error};
 use crate::times::{ms_to_secs, secs_to_ms};
-use crate::users::models::AppPasswordRecord;
+use crate::users::models::{AppPasswordRecord, UserRecord};
+use crate::users::roles::Role;
 use crate::users::stores::StoreError;
 use droppedneedle_kernel::db::Lane;
 use droppedneedle_kernel::db::statement::Statement;
@@ -19,6 +23,8 @@ use droppedneedle_kernel::db::statement::Statement;
 #[derive(Clone, Debug)]
 pub struct AppPasswords {
     db: AuthDb,
+    /// Secrets with a `last_used_at` background write currently in flight.
+    touching: Arc<Mutex<HashSet<String>>>,
 }
 
 /// Map one row read with [`sql::APP_PASSWORD_COLUMNS`].
@@ -38,7 +44,10 @@ fn map_app_password(row: &rusqlite::Row<'_>) -> rusqlite::Result<AppPasswordReco
 impl AppPasswords {
     /// App passwords over one handle.
     pub fn new(db: &AuthDb) -> Self {
-        Self { db: db.clone() }
+        Self {
+            db: db.clone(),
+            touching: Arc::new(Mutex::new(HashSet::new())),
+        }
     }
 
     /// Insert a row unless the owner already holds `max_active` live rows;
@@ -178,18 +187,38 @@ impl AppPasswords {
         .await
     }
 
-    /// The row for a secret hash, live or revoked, with whether it is
-    /// revoked: one read that tells a live secret, a revoked one and an
-    /// unknown one apart.
-    pub async fn get_by_sha256(
+    /// The row for a secret hash, live or revoked, whether it is revoked, and
+    /// its owning user in one read.
+    pub async fn get_with_user_by_sha256(
         &self,
         secret_sha256: &str,
-    ) -> Result<Option<(AppPasswordRecord, bool)>, StoreError> {
+    ) -> Result<Option<(AppPasswordRecord, bool, Option<UserRecord>)>, StoreError> {
         let value = secret_sha256.to_owned();
         self.db
             .read("auth.app_passwords.get", move |conn| {
-                conn.prepare_cached(sql::APP_PASSWORD_BY_SHA256.text())?
-                    .query_row([value], |row| Ok((map_app_password(row)?, row.get(8)?)))
+                conn.prepare_cached(sql::APP_PASSWORD_WITH_USER_BY_SHA256.text())?
+                    .query_row([value], |row| {
+                        let password = map_app_password(row)?;
+                        let revoked: bool = row.get(8)?;
+                        let user = row
+                            .get::<_, Option<String>>(9)?
+                            .map(|id| -> rusqlite::Result<UserRecord> {
+                                let role: String = row.get(13)?;
+                                Ok(UserRecord {
+                                    id,
+                                    display_name: row.get(10)?,
+                                    email: row.get(11)?,
+                                    avatar_url: row.get(12)?,
+                                    role: Role::from_stored(&role),
+                                    created_at: ms_to_secs(row.get(14)?),
+                                    last_login_at: row.get::<_, Option<i64>>(15)?.map(ms_to_secs),
+                                    username: row.get(16)?,
+                                    username_display: row.get(17)?,
+                                })
+                            })
+                            .transpose()?;
+                        Ok((password, revoked, user))
+                    })
                     .optional()
             })
             .await
@@ -236,7 +265,7 @@ impl AppPasswords {
         Ok(changed > 0)
     }
 
-    /// Stamp last use after a verification.
+    /// Stamp last use after a verification on the background lane.
     pub async fn touch(
         &self,
         secret_sha256: &str,
@@ -247,7 +276,7 @@ impl AppPasswords {
             (secret_sha256.to_owned(), last_client.map(str::to_owned));
         self.db
             .lane()
-            .write(Lane::Foreground, "auth.app_passwords.touch", move |tx| {
+            .write(Lane::Background, "auth.app_passwords.touch", move |tx| {
                 tx.execute(
                     sql::TOUCH_APP_PASSWORD.text(),
                     rusqlite::params![secs_to_ms(last_used_at), last_client, secret_sha256],
@@ -257,5 +286,47 @@ impl AppPasswords {
             })
             .await
             .map_err(store_error)
+    }
+
+    /// Stamp last use in a fire-and-forget background write that auth
+    /// requests never wait on. A secret with a touch already in flight gets
+    /// no second one so a busy lane cannot pile them up.
+    pub fn touch_later(
+        &self,
+        secret_sha256: String,
+        last_used_at: i64,
+        last_client: Option<String>,
+    ) {
+        {
+            let mut touching = self
+                .touching
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !touching.insert(secret_sha256.clone()) {
+                return;
+            }
+        }
+        let (db, touching) = (self.db.clone(), Arc::clone(&self.touching));
+        tokio::spawn(async move {
+            let key = secret_sha256.clone();
+            let outcome = db
+                .lane()
+                .write(Lane::Background, "auth.app_passwords.touch", move |tx| {
+                    tx.execute(
+                        sql::TOUCH_APP_PASSWORD.text(),
+                        rusqlite::params![secs_to_ms(last_used_at), last_client, key],
+                    )
+                    .map_err(op_error)?;
+                    Ok(())
+                })
+                .await;
+            touching
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&secret_sha256);
+            if let Err(error) = outcome {
+                tracing::warn!(%error, "app-password use stamp failed");
+            }
+        });
     }
 }

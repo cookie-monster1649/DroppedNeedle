@@ -10,6 +10,7 @@ Everything user-editable lives in the web UI and is stored in the database, so a
 - [Storage and permissions](#storage-and-permissions)
 - [Where settings live](#where-settings-live)
 - [Updating and image tags](#updating-and-image-tags)
+- [Running without Docker](#running-without-docker)
 
 ## Environment variables
 
@@ -22,9 +23,9 @@ Everything user-editable lives in the web UI and is stored in the database, so a
 | `BIND_HOST` | `auto` | `auto` listens on IPv4 and IPv6, dropping to IPv4 alone where IPv6 is off. Set `0.0.0.0`, `::`, or one interface IP to pin it |
 | `TRUSTED_PROXY_IPS` | `127.0.0.1,::1` | IPs/CIDRs whose `X-Forwarded-*` headers are trusted; point it at your reverse proxy, listing every address family it arrives on. `*` trusts every peer: only behind a proxy that strips spoofed headers |
 | `BASE_PATH` | empty | Serve under a sub-path behind a reverse proxy, e.g. `/music`. Letters, digits and `.` `_` `~` `-` only, no trailing slash, and its first segment cannot be `api` |
-| `TZ` | `UTC` | Container time zone, as an IANA name such as `Europe/London`. Daily library scans run at their set time in this zone; a name the server does not know runs them in UTC, and the scan settings say so |
+| `TZ` | unset | Container time zone, as an IANA name such as `Europe/London`. Daily library scans run at their set time in this zone. Unset, they use the system's zone (`/etc/localtime`, UTC in the image); a name the server does not know runs them in UTC, and the scan settings say so |
 | `SLSKD_DOWNLOADS_PATH` | `/data/downloads/slskd` | Exact in-container path to slskd completions (the compose example uses `/data/slskd/complete`) |
-| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. The audio decoders log only errors whatever this says; set `RUST_LOG` to see more |
+| `LOG_LEVEL` | `INFO` | `TRACE`, `DEBUG`, `INFO`, `WARNING` (or `WARN`), `ERROR` or `CRITICAL` (the same as `ERROR`). The audio decoders log only errors whatever this says; set `RUST_LOG` to see more |
 
 <details>
 <summary>Rarely needed variables</summary>
@@ -32,20 +33,23 @@ Everything user-editable lives in the web UI and is stored in the database, so a
 | Variable | Default | What it is |
 |-|-|-|
 | `CONTACT_EMAIL` | `contact@droppedneedle.com` | Contact address in the outbound User-Agent; MusicBrainz asks for one, so set your own if you run many lookups |
-| `DISCOVER_WARMER_ENABLED` | `true` | Keeps each user's Discover page and discover queue fresh in the background while they use them. `false` builds them only when someone opens the page |
+| `DISCOVER_WARMER_ENABLED` | `true` | Keeps each user's Discover page and weekly set fresh in the background while they use them. `false` builds them only when someone opens the page |
 | `ALLOW_PASSWORD_LOGIN` | `true` | Username and password sign-in. `false` turns off password login, recovery and changes, so people sign in only through Plex, Jellyfin or OIDC; first-admin setup, app passwords and the v2 admin password on the upgrade page still work. Set it back to `true` and restart if the identity provider is unreachable, and before using a host recovery code ([Forgotten passwords and recovery](accounts-and-sign-in.md#forgotten-passwords-and-recovery)) |
 | `SHUTDOWN_GRACE_PERIOD` | `10` | Seconds to finish open requests and stop background work on shutdown |
 | `HTTP_TIMEOUT` | `30` | Outbound request timeout, seconds |
 | `HTTP_CONNECT_TIMEOUT` | `10` | Outbound connect timeout, seconds |
 | `HTTP_MAX_KEEPALIVE` | `50` | Idle outbound connections kept per host |
 | `RUST_LOG` | unset | Full log filter (e.g. `info,droppedneedle_library=debug`, or `droppedneedle_auth=debug` for sign-in); wins over `LOG_LEVEL` |
+| `LOG_FORMAT` | `text` | `text` writes readable lines; `json` writes one JSON object per line, for a log collector. Anything else stops the start |
+| `NO_COLOR` | unset | Set to any value to keep colour codes out of the log. Unset, the log is coloured only when it goes to a terminal, never in `docker logs` |
 | `ROOT_APP_DIR` | `/app` | Base for the cache, database, config and web UI paths below, and for `/app/plugins` and `/app/imports` |
 | `CACHE_DIR` | `/app/cache` | Database, backups, served web UI, caches |
-| `COVER_CACHE_MAX_SIZE_MB` | `500` | Size cap for downloaded and extracted cover art under `CACHE_DIR/covers`; the least recently shown covers go first |
+| `COVER_CACHE_MAX_SIZE_MB` | automatic | Size cap for downloaded and extracted cover art under `CACHE_DIR/covers`; the least recently shown covers go first. Unset, the cap follows the library: 512 MB plus 0.5 MB per album, at least 1 GB, and never more than a quarter of the free space on the cache's disk (counting what the cache holds), with 64 MB as the least. Set it to fix the cap at that many MB |
 | `LIBRARY_DB_PATH` | `/app/cache/library.db` | The database file; backups go in `backups/` and Undo's saved copies in `undo/` next to it. `droppedneedle-tool restore` writes a backup back under this file name |
 | `CONFIG_DIR` | `/app/config` | Holds `data_enc.key`, the key that seals stored secrets. `CONFIG_FILE_PATH` is no longer read and stops the start: remove it, and if it named a `config.json` outside `ROOT_APP_DIR/config`, move that file there first, beside v2's `.env` |
 | `DROPPEDNEEDLE_STATIC_DIR` | `/app/static` | The web UI build shipped in the image |
 | `TMPDIR` | `/tmp` | Folder for plugin stream spools, up to 2 GB at once |
+| `COMMIT_TAG` | unset | Release version string shown in About and update checks on standalone builds (Docker images and packages set this at build time) |
 
 </details>
 
@@ -53,7 +57,7 @@ The config folder holds the key that seals stored secrets. A `config/config.json
 
 ## Network and reverse proxy
 
-The app answers on IPv4 and IPv6, but Docker still has to publish the port on both. `docker port droppedneedle` should list `0.0.0.0:8688` and `[::]:8688`; if only the first appears, turn on IPv6 for the daemon (`"ipv6"` and `"ip6tables"` in `/etc/docker/daemon.json`). Pinning `BIND_HOST` to one interface IP answers only there, but the container `HEALTHCHECK` still uses localhost, so keep a wildcard or loopback value unless you check that address yourself.
+The app answers on IPv4 and IPv6, but Docker still has to publish the port on both. `docker port droppedneedle` should list `0.0.0.0:8688` and `[::]:8688`; if only the first appears, turn on IPv6 for the daemon (`"ipv6"` and `"ip6tables"` in `/etc/docker/daemon.json`). Pinning `BIND_HOST` to one interface IP answers only there. The image checks its own health with the server binary (`droppedneedle --health-check`), which asks the address and base path the server listens on, so it works with any `BIND_HOST`.
 
 Behind a reverse proxy, list the proxy in `TRUSTED_PROXY_IPS` and have it pass `Host` and `X-Forwarded-Proto` through. Serve DroppedNeedle over HTTPS through the proxy if you can. Browsers use HTTP/2 only over HTTPS, and HTTP/2 loads cover grids faster than plain HTTP, where six connections per host can all be busy with slow covers. The proxy headers, `BASE_PATH`, the public address, HSTS and the content-security policy are covered in [Reverse proxy and security](reverse-proxy-and-security.md).
 
@@ -81,7 +85,7 @@ On Unraid, keep `/app/cache` on a pool path such as `/mnt/cache/appdata/droppedn
 
 A database on tmpfs or ramfs (a folder held in memory) still starts, but it and its backups are lost when the machine restarts, and a Docker `tmpfs` mount is emptied each time the container stops. The server log warns at boot and Settings > Backups shows a warning. On Unraid this happens when the Data path's `/mnt/cache` names a pool the box does not have. To fix it there, stop the container, move the folder to a pool or disk path such as `/mnt/disk1/appdata/droppedneedle/cache`, point Data at it and start the container again. On a `tmpfs` mount, stopping the container loses everything, so first press Back up now under Settings > Backups and copy the `backups` folder out while the container runs: `docker exec droppedneedle tar -C /app/cache -cf - backups > backups.tar` (`docker cp` cannot read a tmpfs mount). Then stop it, mount a disk folder at `/app/cache`, unpack the copy into that folder with `tar -xf backups.tar -C /path/to/cache`, and [restore the newest backup](backups-and-restore.md#restoring-a-backup) before you start the server.
 
-For the media mount, one shared parent (`/data`) with the library and the download client's completions under it keeps imports fast; see [Download clients](download-clients.md#slskd).
+For the media mount, one shared parent (`/data`) with the library and the download client's completions under it keeps imports fast; see [Download clients](download-clients.md#slskd). Keep each library folder beside the download folders and the import folder, not around or inside one: files there come and go by themselves. Settings > Library still saves such a folder, and warns about it when you save.
 
 ### Import folder
 
@@ -99,9 +103,11 @@ services:
 
 | Setting | Location |
 |-|-|
-| Library paths, import naming script, scan schedule, folder watching, AcoustID key, storage cap | Settings > Library |
+| Library paths, import folder, import naming script, scan schedule, folder watching, AcoustID key, online lyrics (LRCLIB), storage cap | Settings > Library |
+| Prefer local cover art before online covers | Settings > Library > Covers |
+| Sound analysis: on or off, and pause (admin) | Settings > Library |
 | Library Management profiles, previews, recovery, the recycle bin folder and retention | Library Management (admin), also reached from Organize files under Settings > Library |
-| Download clients (slskd, SABnzbd, NZBGet), source priority, quality tiers, picking a copy, wanted watcher, Usenet retention days | Settings > Download Client |
+| Download clients (slskd, SABnzbd, NZBGet), Deemix ([below](#deemix)), source priority, quality tiers, picking a copy, wanted watcher, Usenet retention days | Settings > Download Client |
 | Newznab indexers or Prowlarr | Settings > Indexers / Prowlarr |
 | Edition preferences, managing unconfirmed matches | Settings > Editions |
 | Lidarr import ([below](#lidarr-import)) | Settings > Lidarr Import |
@@ -119,9 +125,9 @@ services:
 | Scrobbling and discovery accounts | Profile > Scrobbling & Discovery |
 | Release types | Settings > Release Types |
 | Home layout | Settings > Home |
-| Discover page sections, the discover queue | Settings > Discover |
+| Discover page sections, the weekly set's day | Settings > Discover |
 | Sidebar | Settings > Sidebar |
-| Main listening source (ListenBrainz or Last.fm) | Settings > Music Source |
+| Your own main listening source (ListenBrainz or Last.fm) | Profile > Scrobbling & Discovery; Settings > Music Source sets the same for the admin using it |
 | MusicBrainz server (official or your own mirror) | Settings > MusicBrainz |
 | Database backups (admin) | Settings > Backups |
 | Users, roles, Jellyfin and Plex user import | Settings > Users |
@@ -129,20 +135,35 @@ services:
 | Plugins | Settings > Plugins |
 | Library images, cache counts and clearing | Settings > Cache |
 | Wrapped API key ([Wrapped API](accounts-and-sign-in.md#wrapped-api)) | Settings > Wrapped API |
-| Outbound provider calls, rate limits and background jobs | Settings > Diagnostics |
-| Discover queue and top picks tuning | Settings > Advanced |
-| AudioDB images: on or off, key, name search fallback, direct remote images, preferring local cover art | Settings > Advanced |
+| Current server problems, worst first ([Health](health.md)) | Settings > Health |
+| Outbound provider calls, rate limits, background jobs, recent problems (by error ref) and support bundle download | Settings > Diagnostics |
+| Discover tuning | Settings > Advanced |
+| AudioDB images: on or off, key, name search fallback, direct remote images | Settings > Advanced |
 | Request history, ignored albums and clean-up interval | Settings > Advanced |
 | App version, update check and release notes | Settings > About |
 | Theme and your own CSS (kept on your account) | Profile > Appearance |
 | Site CSS for every signed-in page, and whether people may add their own (admin) | Settings > Appearance |
 
+The setup guide (Settings > Download Client > Open setup guide, and once by itself after the first account is made) only suggests. It asks nine fixed names on the container network, each at its usual port: `slskd:5030`, `sabnzbd:8080`, `nzbget:6789`, `prowlarr:9696`, `lidarr:8686`, `jellyfin:8096`, `navidrome:4533`, `plex:32400` and `deemix:6595`. The names are looked up through the container's own DNS, so a service shows only when it is on a network the DroppedNeedle container shares. Each gets one request with no key or password, and only to a private or local address. It also looks at the folders mounted into the container and one level inside them, reading folder listings only. Its "Set up" fills in the same form Settings shows, and only that form's Save changes anything. If SABnzbd answers but refuses the name, add `sabnzbd` to its host whitelist (Config > Special in SABnzbd).
+
+A redirect from a Jellyfin, Navidrome or Plex server is followed only on the same host and port, never from https to http, so its token or password never goes anywhere else. A redirect anywhere else fails, and Test says so: use the address the server answers on.
+
+### Deemix
+
+Settings > Download Client (admin) has the Deemix card, which saves three values:
+
+- **Turned on**: off by default. Deezer is a download source only while this is on and a URL is set.
+- **URL**: Deemix's address, such as `http://deemix:6595` on the private network in [Deemix](download-clients.md#deemix).
+- **Downloads folder**: where DroppedNeedle sees Deemix's download folder. The default is `/deemix-downloads`. Set it to the folder mounted as Deemix's `/downloads`.
+
+There is no quality setting: the quality comes from your quality list and your Deezer account. DroppedNeedle never changes Deemix's own settings.
+
 ### Lidarr import
 
 Settings > Lidarr Import (admin) adds the artists your Lidarr monitors to your follows, so their new releases reach you as they would for any [followed artist](downloads.md#following-artists).
 
-1. Enter your Lidarr address and its API key (in Lidarr under Settings > General > Security), Test, then save.
-2. Under Artist sync, every artist Lidarr monitors is listed, except any without a valid MusicBrainz id. Those you already follow are marked Following; the rest are ticked. Untick any you don't want and press Import.
+1. Enter your Lidarr address and its API key (in Lidarr under Settings > General > Security), Test, then save. Include any URL Base you set in Lidarr (for example `http://lidarr:8686/lidarr`). A redirect from Lidarr is followed only on the same host and port, never from https to http, so its key never goes anywhere else: use the address Lidarr answers on.
+2. Under Artist sync, every artist Lidarr monitors is listed, except any whose MusicBrainz id is not a valid one. If Lidarr sends an artist with no MusicBrainz id at all, the list does not load. Those you already follow are marked Following; the rest are ticked. Untick any you don't want and press Import.
 
 When Lidarr monitors every new album of an artist, the list marks it Auto-download, and the new follow gets auto-download turned on. An artist you already follow keeps its own auto-download setting. The follows go to the admin who runs the import. DroppedNeedle only reads Lidarr's status and artist list and changes nothing in Lidarr. It does not sync by itself: open the tab again and import to pick up artists added to Lidarr since.
 
@@ -179,6 +200,74 @@ docker compose up -d
 
 Before a new version changes the database schema, DroppedNeedle writes a verified backup of the database. If an update goes wrong, see [Going back after a failed update](backups-and-restore.md#going-back-after-a-failed-update).
 
-A `:dev` tag (`droppedneedle/droppedneedle:dev`) is built from `main` on every push that changes the code, and may break. Pin a commit with `:dev-<short-sha>`.
+A `:dev` tag (`droppedneedle/droppedneedle:dev`) is built from `main` after CI passes on a push that changes the code, and may still break. Pin a commit with `:dev-<short-sha>`.
 
 Pre-releases are published to the same image under their own version tag, for example `droppedneedle/droppedneedle:v3.1.0-rc.1`. They never move `:latest`, so you only get one by asking for its tag. `:beta` always points at the newest pre-release, so testers can stay on `droppedneedle/droppedneedle:beta` and get each new one with a pull. A full release does not move it: once the version you were testing is released, switch back to `:latest`.
+
+## Running without Docker
+
+### Debian, Ubuntu, Fedora, RHEL: install the package
+
+Each release on GitHub carries a `.deb` and an `.rpm` for 64-bit Intel and AMD (`amd64`, `x86_64`) and 64-bit ARM (`arm64`, `aarch64`). Download the one for your system from the release and install it with the system's package manager, which also installs `ffmpeg`:
+
+```sh
+sudo apt install ./droppedneedle_<version>_amd64.deb      # Debian, Ubuntu
+sudo dnf install ./droppedneedle-<version>-1.x86_64.rpm   # Fedora, RHEL, Rocky, AlmaLinux
+```
+
+On RHEL, Rocky and AlmaLinux 9 and later, `ffmpeg` comes from EPEL with CodeReady Builder turned on (`sudo dnf install epel-release && sudo dnf config-manager --set-enabled crb`) or from RPM Fusion; on version 8, from RPM Fusion.
+
+The `.deb` starts the server straight away. The `.rpm` does not, as Fedora and RHEL expect: run `sudo systemctl enable --now droppedneedle`. Then open `http://<this machine>:8688`.
+
+| What | Where |
+|-|-|
+| Server and `droppedneedle-tool` | `/usr/lib/droppedneedle/` |
+| Web UI | `/usr/share/droppedneedle/web-ui` |
+| Data: database, backups, key, plugins, uploads | `/var/lib/droppedneedle` (the `ROOT_APP_DIR`) |
+| Settings | `/etc/droppedneedle/droppedneedle.env`, the variables above. Upgrades keep your changes |
+| Logs | the journal: `journalctl -u droppedneedle` |
+
+The server runs as its own `droppedneedle` account under a hardened systemd unit, with umask 027. `systemctl status droppedneedle` shows whether it is running; after changing the settings file, run `sudo systemctl restart droppedneedle`.
+
+The account needs to reach your music. Either give the library folder to a group and add the account to it (`sudo usermod -aG music droppedneedle`), or add the group to the service with `sudo systemctl edit droppedneedle`:
+
+```ini
+[Service]
+SupplementaryGroups=music
+```
+
+Restart the service after either. Folders under `/usr`, `/boot` and `/etc` stay read-only to it.
+
+To upgrade, install the newer package the same way; a running server restarts on the new version, and the database backup before a schema change happens as usual. Removing the package (even a purge) keeps `/var/lib/droppedneedle` and the account; delete them by hand if you no longer need them.
+
+`droppedneedle-tool` runs as the service's account with its settings: for example `sudo droppedneedle-tool recovery-code <user>` (stop the server first, as [Forgotten passwords and recovery](accounts-and-sign-in.md#forgotten-passwords-and-recovery) says).
+
+Coming from a v2 install without Docker: stop v2, set `ROOT_APP_DIR` in the settings file to the folder that holds v2's `config` and `cache`, run `sudo chown -R droppedneedle: <that folder>`, restart the service and open the upgrade page ([Upgrading from v2](upgrading-from-v2.md)).
+
+### Other systems: the release archives
+
+Each release on GitHub also carries Linux builds, for a machine or container without Docker:
+
+| File | What it is |
+|-|-|
+| `droppedneedle-<version>-x86_64-linux.tar.gz` | The server (`droppedneedle`) and `droppedneedle-tool`, for 64-bit Intel and AMD |
+| `droppedneedle-<version>-aarch64-linux.tar.gz` | The same, for 64-bit ARM |
+| `droppedneedle-frontend-<version>.tar.gz` | The web UI, in `static/` |
+| `SHA256SUMS` | Checksums of these and of the packages |
+
+The files are attached once the image is published, up to an hour after the release appears. `SHA256SUMS` goes up last, so once it is there the set is complete.
+
+They are the binaries the image ships, and the packages above carry them too. They need glibc 2.28 or newer: RHEL, Rocky and AlmaLinux 8, Debian 10, Ubuntu 20.04 or later. Install `ffmpeg` for transcoding (on RHEL 8 and its rebuilds, from RPM Fusion) and, for Python plugins, Python 3.9 or newer, both on `PATH`. RHEL 8's `python3` is 3.6: install `python3.11` and run `sudo alternatives --set python3 /usr/bin/python3.11`.
+
+Set these before starting `droppedneedle`:
+
+- `ROOT_APP_DIR` to a folder the server's account can write. `config`, `cache`, `plugins` and `imports` go inside it, in place of `/app` in the tables above.
+- `DROPPEDNEEDLE_STATIC_DIR` to the `static` folder from the web UI archive. The server copies it into the cache at each start, so it can sit where the server's account cannot write.
+- `COMMIT_TAG` to the release's version, such as `v3.2.0`. The About page and the update check read it: unset, the server calls itself a dev build and always offers an update.
+- `TZ` to your time zone. Unset, scans run in the system's zone (`/etc/localtime`).
+
+Keep `droppedneedle-tool` in the same folder as `droppedneedle`: the v2 upgrade page runs it from there.
+
+Run it as an ordinary account, never root, and only one server per data folder. `PUID`, `PGID` and `UMASK` belong to the image's entrypoint and do nothing here: files belong to the account that runs the server, under its own umask. Use 027 (`UMask=0027` in a systemd unit) to match the image, so the database and backups stay private. The other variables work as in a container.
+
+To update, stop the server, swap in the new release's binaries and web UI, set `COMMIT_TAG`, and start it. The database backup before a schema change happens the same way. Coming from v2, point `ROOT_APP_DIR` at the folder that holds v2's `config` and `cache` and follow [Upgrading from v2](upgrading-from-v2.md). Where that page runs `droppedneedle-tool` in a container, run the same command directly, as the server's account with the same variables.

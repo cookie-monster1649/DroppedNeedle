@@ -19,6 +19,7 @@ use crate::db::{AcquireDb, to_i64, to_u64};
 use crate::dispatch::DispatchOrigin;
 use crate::follows::FollowAsk;
 use droppedneedle_auth::Role;
+use droppedneedle_catalog::discover::record::MadeFrom;
 use droppedneedle_kernel::db::statement::ListLen;
 
 droppedneedle_kernel::sql_choice! {
@@ -183,7 +184,11 @@ fn is_member_tx(tx: &Transaction, stored: &str, user_id: &str) -> rusqlite::Resu
 /// live or cancelling row wins over the
 /// newcomer; a terminal row is replaced, and its listeners and dismissals
 /// go with it.
-fn begin_tx(tx: &Transaction, mut record: RequestRecord) -> rusqlite::Result<BeginOutcome> {
+fn begin_tx(
+    tx: &Transaction,
+    mut record: RequestRecord,
+    made_from: Option<MadeFrom>,
+) -> rusqlite::Result<BeginOutcome> {
     let stored = row_key(record.kind, &record.key);
     let existing: Option<(RequestStatus, i64)> = tx
         .query_row(sql::ROW_STATE.text(), params![stored], |row| {
@@ -252,7 +257,8 @@ fn begin_tx(tx: &Transaction, mut record: RequestRecord) -> rusqlite::Result<Beg
                 owner,
                 stored,
                 ms_from_secs(record.requested_at),
-                record.requested_by_name
+                record.requested_by_name,
+                made_from
             ],
         )?;
     }
@@ -290,14 +296,15 @@ fn rearm_stopped_watch(
     Ok(())
 }
 
-/// Attach a listener to a live row. Terminal
-/// and cancelling rows refuse; the generation is untouched.
+/// Attach a listener to a live row, with where they asked when known.
+/// Terminal and cancelling rows refuse; the generation is untouched.
 fn attach_tx(
     tx: &Transaction,
     stored: &str,
     user_id: &str,
     name: Option<&str>,
     now: u64,
+    made_from: Option<MadeFrom>,
 ) -> rusqlite::Result<bool> {
     let status: Option<RequestStatus> = tx
         .query_row(sql::ROW_STATUS.text(), params![stored], |row| row.get(0))
@@ -307,7 +314,7 @@ fn attach_tx(
     }
     tx.execute(
         sql::ATTACH_LISTENER.text(),
-        params![user_id, stored, ms_from_secs(now), name],
+        params![user_id, stored, ms_from_secs(now), name, made_from],
     )?;
     Ok(true)
 }
@@ -473,6 +480,33 @@ impl RequestStore {
         .await
     }
 
+    /// The status and download task of the rows of `kind` that `keys`
+    /// (bare MBIDs) name, by lowercased bare MBID. Keys with no row are left
+    /// out.
+    pub async fn states_of(
+        &self,
+        kind: RequestKind,
+        keys: &[String],
+    ) -> Result<HashMap<String, (RequestStatus, Option<String>)>, RequestsError> {
+        if keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let stored: Vec<String> = keys.iter().map(|key| row_key(kind, key)).collect();
+        read(&self.db, "requests.states_of", move |conn| {
+            let mut statement = conn.prepare(&sql::request_states(ListLen::new(stored.len())))?;
+            let rows = statement.query_map(params_from_iter(&stored), sql::RequestState::read)?;
+            let mut states = HashMap::with_capacity(stored.len());
+            for row in rows {
+                let row = row?;
+                let status = RequestStatus::parse(&row.status)
+                    .ok_or_else(|| unknown_value(1, "status", &row.status))?;
+                states.insert(bare_key(&row.stored_key), (status, row.task_id));
+            }
+            Ok(states)
+        })
+        .await
+    }
+
     /// Lowercased MBIDs with a live row of one kind (the
     /// batch dedupe read).
     pub async fn active_mbids(&self, kind: RequestKind) -> Result<HashSet<String>, RequestsError> {
@@ -489,16 +523,18 @@ impl RequestStore {
     }
 
     /// Claim one row, enforcing the quota gate inside the same write. A
-    /// won row writes the follow it asks for in the same write.
+    /// won row writes the follow it asks for and where the owner asked
+    /// (`made_from`) in the same write.
     pub async fn begin(
         &self,
         record: RequestRecord,
         owner: &str,
         gate: Option<QuotaGate>,
         follow: Option<FollowAsk>,
+        made_from: Option<MadeFrom>,
     ) -> Result<Result<BeginOutcome, QuotaRefusal>, RequestsError> {
         match self
-            .begin_following(vec![(record, follow)], owner, gate)
+            .begin_following(vec![(record, follow)], owner, gate, made_from)
             .await?
         {
             Err(refusal) => Ok(Err(refusal)),
@@ -520,17 +556,19 @@ impl RequestStore {
         gate: Option<QuotaGate>,
     ) -> Result<Result<Vec<BeginOutcome>, QuotaRefusal>, RequestsError> {
         let records = records.into_iter().map(|record| (record, None)).collect();
-        self.begin_following(records, owner, gate).await
+        self.begin_following(records, owner, gate, None).await
     }
 
     /// [`Self::begin_batch`] where each row may carry the follow its ask
     /// names: a won row follows for `owner` in the same write, so a
-    /// refused or lost claim follows nobody.
+    /// refused or lost claim follows nobody. Each won row keeps where the
+    /// owner asked (`made_from`).
     pub async fn begin_following(
         &self,
         records: Vec<(RequestRecord, Option<FollowAsk>)>,
         owner: &str,
         gate: Option<QuotaGate>,
+        made_from: Option<MadeFrom>,
     ) -> Result<Result<Vec<BeginOutcome>, QuotaRefusal>, RequestsError> {
         let owner = owner.to_owned();
         let now = records.first().map_or(0, |(record, _)| record.requested_at);
@@ -542,9 +580,14 @@ impl RequestStore {
                 }
                 let mut outcomes = Vec::with_capacity(records.len());
                 for (record, follow) in records {
-                    let outcome = begin_tx(tx, record)?;
-                    if let (BeginOutcome::Won(_), Some(follow)) = (&outcome, follow) {
-                        follow.apply(tx, &owner, crate::follows::now_ms(clock.as_ref()))?;
+                    let outcome = begin_tx(tx, record, made_from)?;
+                    if let (BeginOutcome::Won(won), Some(follow)) = (&outcome, follow) {
+                        follow.apply(
+                            tx,
+                            &owner,
+                            &row_key(won.kind, &won.key),
+                            crate::follows::now_ms(clock.as_ref()),
+                        )?;
                     }
                     outcomes.push(outcome);
                 }
@@ -579,17 +622,18 @@ impl RequestStore {
                 if let Some(refusal) = gate_refusal(tx, &user_id, gate, now)? {
                     return Ok(BatchWrite::Refused(refusal));
                 }
+                let made_from = batch.made_from;
                 let mut filed = HashSet::new();
                 let mut won = Vec::new();
                 for record in records {
-                    match begin_tx(tx, record)? {
+                    match begin_tx(tx, record, made_from)? {
                         BeginOutcome::Won(record) => {
                             filed.insert(record.key.clone());
                             won.push(record);
                         }
                         BeginOutcome::Existing(winner) => {
                             let stored = row_key(RequestKind::Album, &winner.key);
-                            if attach_tx(tx, &stored, &user_id, Some(&name), now)? {
+                            if attach_tx(tx, &stored, &user_id, Some(&name), now, made_from)? {
                                 tx.execute(sql::OWN_FOLLOW_ROW.text(), params![stored, user_id])?;
                                 filed.insert(winner.key);
                             }
@@ -598,7 +642,7 @@ impl RequestStore {
                 }
                 for key in joins {
                     let stored = row_key(RequestKind::Album, &key);
-                    if attach_tx(tx, &stored, &user_id, Some(&name), now)? {
+                    if attach_tx(tx, &stored, &user_id, Some(&name), now, made_from)? {
                         tx.execute(sql::OWN_FOLLOW_ROW.text(), params![stored, user_id])?;
                         filed.insert(key);
                     }
@@ -606,12 +650,18 @@ impl RequestStore {
                 if filed.is_empty() {
                     return Ok(BatchWrite::NothingFiled);
                 }
+                let generations: HashMap<&str, u64> = won
+                    .iter()
+                    .map(|record| (record.key.as_str(), record.generation))
+                    .collect();
                 for item in &mut batch.items {
                     if item.outcome == BatchOutcome::Requested
                         && !filed.contains(&item.release_group_mbid)
                     {
                         item.outcome = BatchOutcome::NotRequested;
                     }
+                    item.request_generation =
+                        generations.get(item.release_group_mbid.as_str()).copied();
                 }
                 batch.insert_tx(tx)?;
                 Ok(BatchWrite::Filed { won })
@@ -636,7 +686,7 @@ impl RequestStore {
                 if hold || !has_room(tx, &owner, gate.as_ref(), record.requested_at)? {
                     record.status = RequestStatus::Queued;
                 }
-                Ok(begin_tx(tx, record)?)
+                Ok(begin_tx(tx, record, None)?)
             })
             .await
             .map_err(|error| lane_error("requests.begin", error))
@@ -764,15 +814,22 @@ impl RequestStore {
         let user_id = user_id.to_owned();
         self.db
             .write("requests.attach", move |tx| {
-                Ok(attach_tx(tx, &stored, &user_id, name.as_deref(), now)?)
+                Ok(attach_tx(
+                    tx,
+                    &stored,
+                    &user_id,
+                    name.as_deref(),
+                    now,
+                    None,
+                )?)
             })
             .await
             .map_err(|error| lane_error("requests.attach", error))
     }
 
     /// Attach a listener to a live album row with the follow its ask
-    /// names, in one write: the row's monitoring flags widen (never
-    /// narrow) and the listener follows the
+    /// names and where they asked, in one write: the row's monitoring
+    /// flags widen (never narrow) and the listener follows the
     /// artist. A row that refuses the listener follows nobody.
     pub async fn attach_following(
         &self,
@@ -781,13 +838,14 @@ impl RequestStore {
         name: Option<String>,
         now: u64,
         follow: Option<FollowAsk>,
+        made_from: Option<MadeFrom>,
     ) -> Result<bool, RequestsError> {
         let stored = row_key(RequestKind::Album, key);
         let user_id = user_id.to_owned();
         let clock = self.db.clock().clone();
         self.db
             .write("requests.attach", move |tx| {
-                if !attach_tx(tx, &stored, &user_id, name.as_deref(), now)? {
+                if !attach_tx(tx, &stored, &user_id, name.as_deref(), now, made_from)? {
                     return Ok(false);
                 }
                 tx.execute(sql::OWN_FOLLOW_ROW.text(), params![stored, user_id])?;
@@ -796,7 +854,12 @@ impl RequestStore {
                         sql::WIDEN_MONITORING.text(),
                         params![stored, follow.auto_download],
                     )?;
-                    follow.apply(tx, &user_id, crate::follows::now_ms(clock.as_ref()))?;
+                    follow.apply(
+                        tx,
+                        &user_id,
+                        &stored,
+                        crate::follows::now_ms(clock.as_ref()),
+                    )?;
                 }
                 Ok(true)
             })
@@ -993,6 +1056,58 @@ impl RequestStore {
             .map_err(|error| lane_error("requests.claim_approval", error))
     }
 
+    /// Decide an approval card's albums in one write: each `(key,
+    /// generation, approve)` still waiting at that generation is approved
+    /// as [`Self::claim_approval`] approves, or rejected as
+    /// [`Self::claim_rejection`] rejects. Answers the approved rows as the
+    /// claim left them and how many were rejected; a row that moved on is
+    /// neither.
+    pub(crate) async fn decide_card(
+        &self,
+        claims: Vec<(String, u64, bool)>,
+        reviewer_name: Option<String>,
+        now: u64,
+    ) -> Result<(Vec<RequestRecord>, u32), RequestsError> {
+        self.db
+            .write("requests.decide_card", move |tx| {
+                let mut approved = Vec::new();
+                let mut rejected = 0_u32;
+                for (key, generation, approve) in claims {
+                    let stored = row_key(RequestKind::Album, &key);
+                    let (statement, status) = if approve {
+                        (sql::CLAIM_APPROVAL.text(), RequestStatus::Pending)
+                    } else {
+                        (sql::CLAIM_REJECTION.text(), RequestStatus::Rejected)
+                    };
+                    let changed = tx.execute(
+                        statement,
+                        params![
+                            stored,
+                            status,
+                            reviewer_name,
+                            ms_from_secs(now),
+                            RequestStatus::AwaitingApproval,
+                            to_i64(generation)
+                        ],
+                    )?;
+                    if changed == 0 {
+                        continue;
+                    }
+                    if approve {
+                        approved.extend(load_record_tx(tx, &stored)?);
+                    } else {
+                        // A rejected album is not downloaded again by its
+                        // watch.
+                        tx.execute(sql::STOP_ROW_WATCH.text(), params![stored])?;
+                        rejected += 1;
+                    }
+                }
+                Ok((approved, rejected))
+            })
+            .await
+            .map_err(|error| lane_error("requests.decide_card", error))
+    }
+
     /// Claim a rejection: `awaiting_approval` becomes `rejected`, and an
     /// album's wanted watch stops in the same write.
     pub async fn claim_rejection(
@@ -1098,13 +1213,16 @@ impl RequestStore {
     /// strangers are denied, listeners
     /// detach, waiting rows cancel outright, and owners of task rows move
     /// through `cancelling` so a failed task-cancel can restore the prior
-    /// status instead of stranding the row.
+    /// status instead of stranding the row. With `withdraw`, only a row
+    /// still waiting (for approval, or to start) that nobody else asked
+    /// for is touched; any other is denied, decided in the same write.
     pub async fn prepare_requester_cancel(
         &self,
         kind: RequestKind,
         key: &str,
         user_id: &str,
         now: u64,
+        withdraw: bool,
     ) -> Result<Option<CancelDecision>, RequestsError> {
         let stored = row_key(kind, key);
         let user_id = user_id.to_owned();
@@ -1118,6 +1236,23 @@ impl RequestStore {
                     return Ok(Some(CancelDecision::Denied {
                         prior_status: prior,
                     }));
+                }
+                if withdraw {
+                    let waiting = matches!(
+                        prior,
+                        RequestStatus::AwaitingApproval
+                            | RequestStatus::Pending
+                            | RequestStatus::Queued
+                    );
+                    let others: bool =
+                        tx.query_row(sql::OTHERS_ASKED.text(), params![stored, user_id], |row| {
+                            row.get(0)
+                        })?;
+                    if !waiting || others {
+                        return Ok(Some(CancelDecision::Denied {
+                            prior_status: prior,
+                        }));
+                    }
                 }
                 if record.user_id.as_deref() != Some(user_id.as_str()) {
                     tx.execute(sql::DETACH_LISTENER.text(), params![stored, user_id])?;

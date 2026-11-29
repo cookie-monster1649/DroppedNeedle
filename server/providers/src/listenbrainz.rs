@@ -1,14 +1,16 @@
 //! ListenBrainz client.
 //!
 //! The core reads (listens, recording and release-group metadata,
-//! popularity, LB Radio), the credential check behind Settings and account
+//! popularity), the credential check behind Settings and account
 //! linking, and listen submission for scrobble forwarding. The wire shapes
 //! are in [`models`], each noting what it was checked against.
 //!
 //! Every request goes through the one ListenBrainz [`Executor`], which
 //! paces at the `listenbrainz` row of the rate table: reads and scrobble
 //! forwarding share that bucket, so one install never sends more than one
-//! request a second. Each call names its priority.
+//! request a second. The labs host's scored similar-artist lists go
+//! through an executor of their own on that same row, and never carry a
+//! token. Each call names its priority.
 //!
 //! Every call sends `Accept: application/json`, plus
 //! `Authorization: Token <token>` whenever a token is given, and every
@@ -22,6 +24,7 @@
 //! listens".
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -29,22 +32,43 @@ use serde::de::DeserializeOwned;
 use crate::RequestPriority;
 use crate::cache::{CacheKey, Policy, ProviderCacheStore, Source};
 use crate::degradation::{IntegrationStatus, record_current};
-use crate::error::{ProviderError, TransportKind, retry_delay_from_headers};
-use crate::executor::{Answer, Backoff, Executor, Reply, Request, Spec, Url, standard_classify};
-
-use self::models::{
-    ListenCountAnswer, ListenItem, ListensAnswer, RadioArtistAnswer, RecordingMetadataAnswer,
-    RecordingPopularityAnswer, ReleaseGroupEntry, ReleaseGroupMetadataAnswer,
-    ReleaseGroupPopularityAnswer, TagItem, TopRecordingRow, TopRecordingsAnswer,
-    TopReleaseGroupRow, TopReleaseGroupsAnswer, ValidateTokenAnswer,
+use crate::error::{PayloadKind, ProviderError, TransportKind, retry_delay_from_headers};
+use crate::executor::{
+    Answer, Backoff, DownloadError, Executor, Reply, Request, Spec, Url, standard_classify,
 };
 
+use self::history::HistoryListen;
+pub use self::models::ExportStatus;
+use self::models::{
+    ArtistPopularityAnswer, ExportAnswer, ExportListAnswer, ListenCountAnswer, ListenItem,
+    ListensAnswer, ListensPageAnswer, ListensPageItem, RecordingMetadataAnswer,
+    RecordingPopularityAnswer, ReleaseGroupEntry, ReleaseGroupMetadataAnswer,
+    ReleaseGroupPopularityAnswer, ScoredSimilarArtistsAnswer, TagItem, TopRecordingRow,
+    TopRecordingsAnswer, TopReleaseGroupRow, TopReleaseGroupsAnswer, ValidateTokenAnswer,
+};
+
+pub mod history;
 pub mod models;
 pub mod playlists;
 pub mod stats;
 
 /// Default API host.
 pub const DEFAULT_BASE_URL: &str = "https://api.listenbrainz.org";
+/// The labs host, which serves the scored similar-artist lists.
+pub const LABS_BASE_URL: &str = "https://labs.api.listenbrainz.org";
+/// The labs dataset similar artists are read from: co-listening within
+/// listening sessions. ListenBrainz may retire a dataset; asked for one it
+/// no longer has, labs answers 400 (see [`LABS_SPEC`]).
+pub const SIMILAR_ARTISTS_ALGORITHM: &str =
+    "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30";
+/// Local ceiling on artist ids per popularity POST: a local bound, not an
+/// upstream limit.
+pub const ARTIST_POPULARITY_BATCH: usize = 500;
+/// Most release-group ids per popularity POST: the size recorded, 347 ids
+/// answered in one call (tests/fixtures/listenbrainz/
+/// popularity_release_group_radiohead_post.json, 2026-11-22). ListenBrainz
+/// publishes no limit; raise it only after recording a larger call.
+pub const RELEASE_GROUP_POPULARITY_BATCH: usize = 347;
 /// Local ceiling on release-group ids per metadata GET: a local safety
 /// bound, not an upstream limit.
 pub const RELEASE_GROUP_BATCH: usize = 25;
@@ -56,6 +80,19 @@ pub const MAX_GENRE_IDS: usize = 500;
 pub const MAX_TOKEN_LEN: usize = 1024;
 /// The provider name errors carry, and the ListenBrainz rate row.
 pub const SOURCE: &str = "listenbrainz";
+/// The provider name and health key of labs reads, so a labs failure never
+/// counts against ListenBrainz's own service health. Labs paces on the
+/// [`SOURCE`] row and shares its rests.
+pub const LABS_SOURCE: &str = "listenbrainz-labs";
+/// How long labs reads rest after a failed one. Labs shares the
+/// `listenbrainz` row's run of failures and rests the row after five in a
+/// row, so one failure stops every caller's labs reads for a while.
+pub const LABS_REST: Duration = Duration::from_secs(10 * 60);
+/// How long they rest once labs says it no longer offers the dataset.
+pub const LABS_RETIRED_REST: Duration = Duration::from_secs(3_600);
+/// Largest labs answer read: a list holds at most 100 rows, 21 KB for
+/// Radiohead (recorded 2026-11-22).
+const MAX_LABS_BODY_BYTES: usize = 1024 * 1024;
 /// Largest ListenBrainz answer read.
 // The popularity lists take no limit: Radiohead's top recordings are 1.5 MB
 // (recorded 2026-11-02). An answer over the cap fails and is asked for again.
@@ -63,6 +100,9 @@ const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// The [`ProviderError::Invalid`] reason when the API root is not a usable
 /// URL, so a caller can tell it from a token that cannot be sent.
 pub const UNUSABLE_ADDRESS: &str = "the ListenBrainz address is not usable";
+/// The [`ProviderError::Invalid`] reason when the labs root is not a
+/// usable URL.
+pub const UNUSABLE_LABS_ADDRESS: &str = "the ListenBrainz labs address is not usable";
 
 /// ListenBrainz on the wire. Popularity switched off for load is
 /// [`ProviderError::Disabled`]; a read sent without a token to an endpoint
@@ -88,22 +128,67 @@ pub static SPEC: Spec = Spec {
     classify,
 };
 
+/// The labs host on the wire: the ListenBrainz rules, under its own name
+/// and health key. A 400 that names the `algorithm` field is a dataset
+/// labs no longer offers, [`ProviderError::Disabled`], never "no similar
+/// artists": asked for a made-up name on 2026-11-22, labs answered 400
+/// with an HTML page listing the datasets it has
+/// (tests/fixtures/listenbrainz/labs_unknown_algorithm.html).
+pub static LABS_SPEC: Spec = Spec {
+    source: LABS_SOURCE,
+    health_key: LABS_SOURCE,
+    timeout: Duration::from_secs(15),
+    max_body: MAX_LABS_BODY_BYTES,
+    retry_after_default: Backoff::Exponential {
+        base: Duration::from_secs(60),
+        max: Duration::from_secs(15 * 60),
+    },
+    retry_after_cap: Duration::from_secs(3600),
+    classify: classify_labs,
+};
+
 /// The ListenBrainz hook over the standard rules.
 fn classify(answer: &Answer<'_>) -> Result<(), ProviderError> {
+    classify_as(SOURCE, answer)
+}
+
+/// The labs hook: a dataset labs no longer offers, else the ListenBrainz
+/// rules.
+fn classify_labs(answer: &Answer<'_>) -> Result<(), ProviderError> {
+    let reply = answer.reply;
+    if reply.status() == 400 && String::from_utf8_lossy(reply.bytes()).contains("algorithm") {
+        tracing::warn!(
+            algorithm = SIMILAR_ARTISTS_ALGORITHM,
+            "ListenBrainz labs no longer offers this similar-artists dataset"
+        );
+        return Err(ProviderError::Disabled {
+            provider: LABS_SOURCE,
+            message: "ListenBrainz labs no longer offers this similar-artists dataset".to_owned(),
+        });
+    }
+    classify_as(LABS_SOURCE, answer)
+}
+
+/// The ListenBrainz rules, with errors naming `provider`.
+fn classify_as(provider: &'static str, answer: &Answer<'_>) -> Result<(), ProviderError> {
     let reply = answer.reply;
     let status = reply.status();
+    // Passed back: the caller of the export request reads it.
+    if export_pending(reply) {
+        return Ok(());
+    }
     if status == 500 && String::from_utf8_lossy(reply.bytes()).contains("currently disabled") {
         return Err(ProviderError::Disabled {
-            provider: SOURCE,
+            provider,
             message: format!("ListenBrainz switched this endpoint off upstream ({status})"),
         });
     }
     if status == 401 && wants_token(&String::from_utf8_lossy(reply.bytes())) {
-        return Err(needs_account());
+        return Err(needs_account_at(provider));
     }
     if status == 429 {
         return Err(ProviderError::RateLimited {
-            provider: SOURCE,
+            provider,
             retry_after: reset_in(reply, answer.now_unix).or_else(|| answer.retry_after()),
         });
     }
@@ -130,8 +215,8 @@ fn window_spent(reply: &Reply) -> Option<Duration> {
 
 /// Whether a 401 asks for a token rather than refusing one. ListenBrainz
 /// answers an anonymous read of an artist's top release groups or top
-/// recordings this way, while the release-group popularity POST and LB
-/// Radio still answer one (probed 2026-11-13: "Due to bad actors and AI
+/// recordings this way, while the release-group popularity POST still
+/// answers one (probed 2026-11-13: "Due to bad actors and AI
 /// scrapers causing undue traffic on our sites, you need to provide an Auth
 /// token for this endpoint."), so those two reads are never sent without a
 /// token. Any other 401 is a refused token.
@@ -141,8 +226,13 @@ fn wants_token(body: &str) -> bool {
 
 /// A read ListenBrainz answers only with a token, asked without one.
 fn needs_account() -> ProviderError {
+    needs_account_at(SOURCE)
+}
+
+/// [`needs_account`] naming `provider`.
+fn needs_account_at(provider: &'static str) -> ProviderError {
     ProviderError::NotConfigured {
-        provider: SOURCE,
+        provider,
         message: "ListenBrainz answers this read only with an account".to_owned(),
     }
 }
@@ -212,6 +302,76 @@ pub struct Listen {
     pub artist_mbids: Option<Vec<String>>,
 }
 
+/// The most listens one listens read may ask for: the documented maximum.
+pub const MAX_LISTENS_PAGE: u32 = 1000;
+
+/// One page of a person's listens after a time.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListensPage {
+    /// The listens that passed the checks.
+    pub listens: Vec<HistoryListen>,
+    /// How many items the page held, listens or not: a page as long as
+    /// asked for may have more after it.
+    pub read: usize,
+    /// The newest listen time on the page, unix seconds, whether or not
+    /// that listen passed the checks.
+    pub newest_at: Option<i64>,
+    /// How many items were not kept: not a listen, or failing its checks.
+    pub skipped: usize,
+}
+
+/// What asking for an export did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskedExport {
+    /// This export was asked for.
+    Asked(ListenBrainzExport),
+    /// The account's one pending export already waits.
+    AlreadyPending,
+}
+
+/// One export of a person's ListenBrainz data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListenBrainzExport {
+    /// Its id.
+    pub id: i64,
+    /// What it exports: `export_all_user_data`, the only kind there is.
+    pub kind: Option<String>,
+    /// Where it stands.
+    pub status: ExportStatus,
+    /// When it was asked for, unix seconds; `None` when the time does not
+    /// read.
+    pub created_at: Option<i64>,
+    /// Until when a completed one can be downloaded, unix seconds.
+    pub available_until: Option<i64>,
+    /// The first listen time asked for, unix seconds; `None` for the start
+    /// of the history.
+    pub start_time: Option<i64>,
+    /// The last listen time asked for; `None` for the end of the history.
+    pub end_time: Option<i64>,
+}
+
+impl From<ExportAnswer> for ListenBrainzExport {
+    fn from(answer: ExportAnswer) -> Self {
+        Self {
+            id: answer.export_id,
+            kind: answer.kind,
+            status: answer.status,
+            created_at: answer.created.as_deref().and_then(iso_seconds),
+            available_until: answer.available_until.as_deref().and_then(iso_seconds),
+            start_time: answer.start_time,
+            end_time: answer.end_time,
+        }
+    }
+}
+
+/// An ISO 8601 time with an offset, as ListenBrainz writes it, in unix
+/// seconds.
+fn iso_seconds(text: &str) -> Option<i64> {
+    time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .map(time::OffsetDateTime::unix_timestamp)
+}
+
 /// A genre tag on a release group. Curated genre entries carry
 /// `genre_mbid`; ordinary folksonomy entries omit it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -235,7 +395,8 @@ pub struct ReleaseGroupMetadata {
 
 /// One top release-group row behind an artist popularity sum. The MBID is
 /// identity; a row without a whole-number count is skipped (zero is a real
-/// count); the display names are empty when the wire omits them.
+/// count); the display names are empty when the wire omits them, and the
+/// other fields are `None` when it does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopReleaseGroup {
     /// Release-group MBID.
@@ -246,6 +407,15 @@ pub struct TopReleaseGroup {
     pub artist_name: String,
     /// Total listen count.
     pub listen_count: i64,
+    /// Distinct listeners.
+    pub listeners: Option<i64>,
+    /// MusicBrainz primary type, as sent (`Album`, `EP`, `Single`, ...).
+    pub primary_type: Option<String>,
+    /// First release date, as sent.
+    pub first_release_date: Option<String>,
+    /// MBIDs of the credited artists, in credit order; `None` when the
+    /// wire names none.
+    pub credited_artist_mbids: Option<Vec<String>>,
 }
 
 /// One of an artist's most played recordings.
@@ -267,16 +437,52 @@ pub struct TopRecording {
     pub release_mbid: Option<String>,
 }
 
-/// One similar artist from LB Radio. The
-/// MBID keys the row; the listen count sums the sample recordings.
+/// One similar artist as the Weekly Mix reads it: its MBID, name and
+/// total listens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimilarArtist {
     /// Artist MBID.
     pub artist_mbid: String,
-    /// Artist name, empty when the sample carried none.
+    /// Artist name, empty when ListenBrainz names none.
     pub artist_name: String,
-    /// Summed listen count of the sampled recordings.
+    /// The artist's total listens, 0 when not counted.
     pub listen_count: i64,
+}
+
+/// One artist from the labs similar-artists list: how often its listening
+/// shares a session with the asked artist's. The score is co-listening, not
+/// fame divided out; callers weigh it against listener counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScoredSimilarArtist {
+    /// Artist MBID.
+    pub artist_mbid: String,
+    /// Artist name, when the row carries one.
+    pub name: Option<String>,
+    /// Co-listening score, highest first as answered.
+    pub score: i64,
+    /// The artist the score is measured from, when the row names one; null
+    /// on some rows of earlier reads.
+    pub reference_mbid: Option<String>,
+}
+
+/// One artist's popularity across ListenBrainz. Both counts are `None`
+/// when ListenBrainz has none, as for an id it does not know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ArtistPopularity {
+    /// Total listens.
+    pub listen_count: Option<i64>,
+    /// Distinct listeners.
+    pub listeners: Option<i64>,
+}
+
+/// One release group's popularity across ListenBrainz. Both counts are
+/// `None` when ListenBrainz has none, as for an id it does not know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReleaseGroupCounts {
+    /// Total listens.
+    pub listen_count: Option<i64>,
+    /// Distinct listeners.
+    pub listeners: Option<i64>,
 }
 
 /// The cache key of one recording's release group.
@@ -300,25 +506,39 @@ pub fn release_group_genres_key(release_group_mbid: &str) -> CacheKey {
     )
 }
 
-/// ListenBrainz client over the ListenBrainz executor. Built once with the
-/// providers; every call names its priority.
+/// ListenBrainz client over the ListenBrainz executor, and the labs
+/// executor beside it. Built once with the providers; every call names its
+/// priority. Clones share the labs rest.
 #[derive(Debug, Clone)]
 pub struct ListenBrainzClient {
     executor: Executor,
     base: Option<Url>,
+    labs: Executor,
+    labs_base: Option<Url>,
+    /// Until when labs reads rest after a failed one, in milliseconds.
+    labs_rests_until: Arc<Mutex<Option<i64>>>,
 }
 
 impl ListenBrainzClient {
-    /// The client sending through `executor` to the API root at `base_url`.
+    /// The client sending through `executor` to the API root at `base_url`,
+    /// and through `labs` to the labs root at `labs_url`.
     #[must_use]
-    pub fn new(executor: Executor, base_url: &str) -> Self {
-        let base = Url::parse(base_url.trim())
-            .ok()
-            .filter(|url| matches!(url.scheme(), "http" | "https") && !url.cannot_be_a_base());
+    pub fn new(executor: Executor, base_url: &str, labs: Executor, labs_url: &str) -> Self {
+        let base = web_root(base_url);
         if base.is_none() {
             tracing::error!("the ListenBrainz address is not an http or https URL");
         }
-        Self { executor, base }
+        let labs_base = web_root(labs_url);
+        if labs_base.is_none() {
+            tracing::error!("the ListenBrainz labs address is not an http or https URL");
+        }
+        Self {
+            executor,
+            base,
+            labs,
+            labs_base,
+            labs_rests_until: Arc::default(),
+        }
     }
 
     /// The executor every ListenBrainz request goes through.
@@ -359,6 +579,171 @@ impl ListenBrainzClient {
             .into_iter()
             .filter_map(listen)
             .collect())
+    }
+
+    /// The listens of `username` after `min_ts` (unix seconds, not
+    /// including it), at most `count` of them and never more than
+    /// [`MAX_LISTENS_PAGE`]: the oldest ones after it, answered newest
+    /// first (`GET /1/user/{user}/listens` with `min_ts`). Each is checked
+    /// as an export line is. A page as long as asked for may have more
+    /// after [`ListensPage::newest_at`].
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::Invalid`] for an empty username or a `min_ts` that
+    /// is not positive (ListenBrainz reads a zero as none and answers the
+    /// newest listens), nothing sent; [`ProviderError::Payload`] for a page
+    /// with items of which none is a listen to keep, a changed answer and
+    /// never "no listens"; otherwise the typed failure of the call.
+    pub async fn listens_after(
+        &self,
+        username: &str,
+        min_ts: i64,
+        count: u32,
+        creds: &ListenBrainzCredentials,
+        priority: RequestPriority,
+    ) -> Result<ListensPage, ProviderError> {
+        if username.is_empty() {
+            return Err(invalid("a listens read needs a username"));
+        }
+        if min_ts <= 0 {
+            return Err(invalid("a listens read needs a positive min_ts"));
+        }
+        let (count, min_ts) = (count.min(MAX_LISTENS_PAGE).to_string(), min_ts.to_string());
+        let request = self.get(
+            &["1", "user", username, "listens"],
+            &[("min_ts", &min_ts), ("count", &count)],
+            creds,
+        )?;
+        let reply = self.send(request, priority).await?;
+        let answer: ListensPageAnswer = decode(&reply)?;
+        let mut page = ListensPage {
+            read: answer.payload.listens.len(),
+            ..ListensPage::default()
+        };
+        for item in answer.payload.listens {
+            let ListensPageItem::Listen(line) = item else {
+                page.skipped += 1;
+                continue;
+            };
+            page.newest_at = page.newest_at.max(Some(line.listened_at));
+            match line.listen() {
+                Ok(listen) => page.listens.push(listen),
+                Err(_) => page.skipped += 1,
+            }
+        }
+        // A page that holds items but no listen to keep would move the
+        // cursor past what it never kept.
+        if page.read > 0 && page.listens.is_empty() {
+            note_shape(SOURCE, "no item on a listens page reads as a listen");
+            return Err(ProviderError::Payload {
+                provider: SOURCE,
+                kind: PayloadKind::Contract,
+                message: "no item on the page reads as a listen".to_owned(),
+            });
+        }
+        Ok(page)
+    }
+
+    /// The token's account's exports, newest first (`GET /1/export/list`).
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::NotConfigured`] without a token, nothing sent;
+    /// otherwise the typed failure of the call.
+    pub async fn exports(
+        &self,
+        creds: &ListenBrainzCredentials,
+        priority: RequestPriority,
+    ) -> Result<Vec<ListenBrainzExport>, ProviderError> {
+        let request = self.get(&["1", "export", "list"], &[], with_token(creds)?)?;
+        let reply = self.send(request, priority).await?;
+        let answer: ExportListAnswer = decode(&reply)?;
+        Ok(answer.into_iter().map(ListenBrainzExport::from).collect())
+    }
+
+    /// Ask for an export of the token's account (`POST /1/export/`): its
+    /// whole history, or its listens from `start_time` (unix seconds) on.
+    /// A state-changing call, sent once. ListenBrainz keeps one pending
+    /// export an account and, while one waits, answers
+    /// [`AskedExport::AlreadyPending`]: the caller lists them and takes
+    /// that one.
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::NotConfigured`] without a token, nothing sent;
+    /// [`ProviderError::BadRequest`] for a range or body ListenBrainz
+    /// refused; otherwise the typed failure of the call.
+    pub async fn create_export(
+        &self,
+        start_time: Option<i64>,
+        creds: &ListenBrainzCredentials,
+        priority: RequestPriority,
+    ) -> Result<AskedExport, ProviderError> {
+        let body = match start_time {
+            Some(start) => serde_json::json!({ "start_time": start }),
+            None => serde_json::json!({}),
+        };
+        let request = self
+            .post(&["1", "export"], &body, with_token(creds)?)?
+            .trailing_slash();
+        let reply = self.send(request, priority).await?;
+        if export_pending(&reply) {
+            return Ok(AskedExport::AlreadyPending);
+        }
+        let answer: ExportAnswer = decode(&reply)?;
+        Ok(AskedExport::Asked(answer.into()))
+    }
+
+    /// Where one export stands (`GET /1/export/{id}`). An id that is not
+    /// the token's account's, or no longer kept, is
+    /// [`ProviderError::NotFound`].
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::NotConfigured`] without a token, nothing sent;
+    /// otherwise the typed failure of the call.
+    pub async fn export(
+        &self,
+        export_id: i64,
+        creds: &ListenBrainzCredentials,
+        priority: RequestPriority,
+    ) -> Result<ListenBrainzExport, ProviderError> {
+        let id = export_id.to_string();
+        let request = self.get(&["1", "export", &id], &[], with_token(creds)?)?;
+        let reply = self.send(request, priority).await?;
+        let answer: ExportAnswer = decode(&reply)?;
+        Ok(answer.into())
+    }
+
+    /// Download a completed export's ZIP (`GET /1/export/{id}/download`) to
+    /// `to`, streamed, under `cap` bytes and within `deadline`. One not
+    /// completed, gone or not the token's account's is
+    /// [`ProviderError::NotFound`].
+    ///
+    /// # Errors
+    ///
+    /// [`DownloadError::Provider`] with [`ProviderError::NotConfigured`]
+    /// without a token (nothing sent) or the typed failure of the call;
+    /// [`DownloadError::Write`] when the file could not be written.
+    pub async fn download_export(
+        &self,
+        export_id: i64,
+        creds: &ListenBrainzCredentials,
+        priority: RequestPriority,
+        to: &std::path::Path,
+        (cap, deadline): (u64, Duration),
+    ) -> Result<u64, DownloadError> {
+        let id = export_id.to_string();
+        let request = Request::get(self.base()?, &["1", "export", &id, "download"], &[])
+            .map_err(|_| invalid(UNUSABLE_ADDRESS))?
+            .header("accept", "application/zip");
+        let request = with_headers(request, with_token(creds)?.user_token.as_deref())?;
+        let written = self
+            .executor
+            .download(request, priority, to, (cap, deadline), window_spent)
+            .await?;
+        Ok(written)
     }
 
     /// Resolve recording MBIDs to release-group MBIDs (`POST
@@ -532,46 +917,72 @@ impl ListenBrainzClient {
         Ok(resolved)
     }
 
-    /// Listen counts for release-group MBIDs (`POST
-    /// /1/popularity/release-group`). A 204 yields an empty map with a note
-    /// and a malformed answer a payload error, never "zero listens"; a row
-    /// without a whole-number count is left out. A well-formed empty list
-    /// is legitimate.
+    /// Listen counts for release-group MBIDs, read as
+    /// [`Self::release_group_counts`] reads them; an id without a
+    /// whole-number count is left out, and a zero count is kept.
     ///
     /// # Errors
     ///
-    /// The typed failure of the call.
+    /// The typed failure of the first batch that failed.
     pub async fn release_group_popularity(
         &self,
         release_group_mbids: &[String],
         creds: &ListenBrainzCredentials,
         priority: RequestPriority,
     ) -> Result<HashMap<String, i64>, ProviderError> {
-        if release_group_mbids.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let mut unique: Vec<&str> = Vec::new();
-        for mbid in release_group_mbids {
-            if !unique.contains(&mbid.as_str()) {
-                unique.push(mbid.as_str());
+        Ok(self
+            .release_group_counts(release_group_mbids, creds, priority)
+            .await?
+            .into_iter()
+            .filter_map(|(mbid, counts)| Some((mbid, counts.listen_count?)))
+            .collect())
+    }
+
+    /// Listen and listener counts for release-group MBIDs (`POST
+    /// /1/popularity/release-group`). ListenBrainz answers it without a
+    /// token. The ids go once each, sorted, at most
+    /// [`RELEASE_GROUP_POPULARITY_BATCH`] a call. An id ListenBrainz does
+    /// not know is in the map with no counts; an id missing from the answer
+    /// is not in it. A 204 yields no rows with a note, and a malformed
+    /// answer is a payload error, never "zero listens".
+    ///
+    /// # Errors
+    ///
+    /// The typed failure of the first batch that failed.
+    pub async fn release_group_counts(
+        &self,
+        release_group_mbids: &[String],
+        creds: &ListenBrainzCredentials,
+        priority: RequestPriority,
+    ) -> Result<HashMap<String, ReleaseGroupCounts>, ProviderError> {
+        let mut unique = unique_trimmed(release_group_mbids);
+        unique.sort_unstable();
+        let mut counts = HashMap::new();
+        for batch in unique.chunks(RELEASE_GROUP_POPULARITY_BATCH) {
+            let body = serde_json::json!({"release_group_mbids": batch});
+            // A read sent as POST: sending it twice is safe.
+            let request = self
+                .post(&["1", "popularity", "release-group"], &body, creds)?
+                .idempotent(true);
+            let rows = self
+                .read_unconfirmed::<ReleaseGroupPopularityAnswer>(request, priority)
+                .await?
+                .unwrap_or_default();
+            for row in rows {
+                let mbid = row.release_group_mbid.trim();
+                if mbid.is_empty() {
+                    continue;
+                }
+                counts.insert(
+                    mbid.to_owned(),
+                    ReleaseGroupCounts {
+                        listen_count: row.total_listen_count,
+                        listeners: row.total_user_count,
+                    },
+                );
             }
         }
-        unique.sort_unstable();
-        let body = serde_json::json!({"release_group_mbids": unique});
-        // A read sent as POST: sending it twice is safe.
-        let request = self
-            .post(&["1", "popularity", "release-group"], &body, creds)?
-            .idempotent(true);
-        let rows = self
-            .read_unconfirmed::<ReleaseGroupPopularityAnswer>(request, priority)
-            .await?
-            .unwrap_or_default();
-        // A zero count is kept; a blank id is skipped.
-        Ok(rows
-            .into_iter()
-            .filter(|row| !row.release_group_mbid.trim().is_empty())
-            .filter_map(|row| Some((row.release_group_mbid, row.total_listen_count?)))
-            .collect())
+        Ok(counts)
     }
 
     /// Listen counts for recording MBIDs (`POST /1/popularity/recording`),
@@ -687,62 +1098,167 @@ impl ListenBrainzClient {
             .collect())
     }
 
-    /// Artists similar to one artist, from LB Radio's artist mode
-    /// (`GET /1/lb-radio/artist/{mbid}` in `easy` mode). The reply maps
-    /// each similar artist's MBID to a sample of its recordings; the seed
-    /// artist is dropped and the rest sort by summed listens.
+    /// Artists whose listening shares sessions with one artist's, scored,
+    /// from labs (`GET /similar-artists/json` over
+    /// [`SIMILAR_ARTISTS_ALGORITHM`]), in the order answered. The id is sent
+    /// in lower case. Rows without
+    /// a score, without a usable id, or naming the asked artist are
+    /// skipped. An artist labs does not know answers an empty list. No
+    /// token is sent: labs answered without one on 2026-11-22.
+    ///
+    /// A failed read rests every labs read for [`LABS_REST`], or
+    /// [`LABS_RETIRED_REST`] once labs no longer offers the dataset, and
+    /// nothing is sent while they rest.
     ///
     /// # Errors
     ///
-    /// The typed failure of the call.
-    pub async fn similar_artists(
+    /// [`ProviderError::Invalid`] for an id that is not an MBID (nothing is
+    /// sent); [`ProviderError::Unavailable`] with the wait while labs reads
+    /// rest (nothing is sent); [`ProviderError::Disabled`] when labs no
+    /// longer offers the dataset; otherwise the typed failure of the call.
+    pub async fn scored_similar_artists(
         &self,
         artist_mbid: &str,
-        max_similar: usize,
+        priority: RequestPriority,
+    ) -> Result<Vec<ScoredSimilarArtist>, ProviderError> {
+        let artist_mbid = artist_mbid.trim().to_ascii_lowercase();
+        let artist_mbid = artist_mbid.as_str();
+        if !super::musicbrainz::is_valid_mbid(artist_mbid) {
+            return Err(labs_invalid("not an artist MBID"));
+        }
+        if let Some(wait) = self.labs_rest() {
+            return Err(ProviderError::Unavailable {
+                provider: LABS_SOURCE,
+                retry_after: Some(wait),
+            });
+        }
+        let read = self.read_scored_similar(artist_mbid, priority).await;
+        if let Err(error) = &read {
+            self.rest_labs_after(error, priority);
+        }
+        read
+    }
+
+    /// How long labs reads still rest, if they do.
+    pub fn labs_rest(&self) -> Option<Duration> {
+        let until = (*self
+            .labs_rests_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner))?;
+        let left = until.saturating_sub(self.labs.now_ms());
+        (left > 0).then(|| Duration::from_millis(u64::try_from(left).unwrap_or(0)))
+    }
+
+    /// Rest labs reads after `error`. A read our own pace turned down for a
+    /// person says nothing about labs; a retired dataset rests longer, and
+    /// lengthens a rest already running.
+    fn rest_labs_after(&self, error: &ProviderError, priority: RequestPriority) {
+        let rest = match error {
+            ProviderError::Invalid { .. } => return,
+            ProviderError::RateLimited { .. } if priority.is_user_facing() => return,
+            ProviderError::Disabled { .. } => LABS_RETIRED_REST,
+            _ => LABS_REST,
+        };
+        let until = self
+            .labs
+            .now_ms()
+            .saturating_add(i64::try_from(rest.as_millis()).unwrap_or(i64::MAX));
+        let mut rests = self
+            .labs_rests_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if rests.is_some_and(|current| current >= until) {
+            return;
+        }
+        *rests = Some(until);
+        tracing::warn!(%error, rest_secs = rest.as_secs(), "ListenBrainz labs reads rest after a failed read");
+    }
+
+    /// One labs read, as [`Self::scored_similar_artists`] sends it.
+    async fn read_scored_similar(
+        &self,
+        artist_mbid: &str,
+        priority: RequestPriority,
+    ) -> Result<Vec<ScoredSimilarArtist>, ProviderError> {
+        let base = self
+            .labs_base
+            .as_ref()
+            .ok_or_else(|| labs_invalid(UNUSABLE_LABS_ADDRESS))?;
+        let request = Request::get(
+            base,
+            &["similar-artists", "json"],
+            &[
+                ("artist_mbids", artist_mbid),
+                ("algorithm", SIMILAR_ARTISTS_ALGORITHM),
+            ],
+        )
+        .map_err(|_| labs_invalid(UNUSABLE_LABS_ADDRESS))?
+        .header("accept", "application/json");
+        let reply = send_on(&self.labs, request, priority).await?;
+        let rows = decode_from::<ScoredSimilarArtistsAnswer>(&reply, LABS_SOURCE)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let mbid = row.artist_mbid.trim();
+                if !super::musicbrainz::is_valid_mbid(mbid)
+                    || mbid.eq_ignore_ascii_case(artist_mbid)
+                {
+                    return None;
+                }
+                Some(ScoredSimilarArtist {
+                    artist_mbid: mbid.to_owned(),
+                    name: row.name,
+                    score: row.score?,
+                    reference_mbid: row.reference_mbid,
+                })
+            })
+            .collect())
+    }
+
+    /// Listen and listener counts for artist MBIDs (`POST
+    /// /1/popularity/artist`). The ids go once each, sorted, at most
+    /// [`ARTIST_POPULARITY_BATCH`] a call. An id ListenBrainz does not know
+    /// is in the map with no counts; an id missing from the answer is not
+    /// in it. A 204 yields no rows with a note, and a malformed answer is a
+    /// payload error, never "zero listeners".
+    ///
+    /// # Errors
+    ///
+    /// The typed failure of the first batch that failed.
+    pub async fn artist_popularity(
+        &self,
+        artist_mbids: &[String],
         creds: &ListenBrainzCredentials,
         priority: RequestPriority,
-    ) -> Result<Vec<SimilarArtist>, ProviderError> {
-        let artist_mbid = artist_mbid.trim();
-        if artist_mbid.is_empty() || max_similar == 0 {
-            return Ok(Vec::new());
+    ) -> Result<HashMap<String, ArtistPopularity>, ProviderError> {
+        let mut unique = unique_trimmed(artist_mbids);
+        unique.sort_unstable();
+        let mut counts: HashMap<String, ArtistPopularity> = HashMap::new();
+        for batch in unique.chunks(ARTIST_POPULARITY_BATCH) {
+            let body = serde_json::json!({"artist_mbids": batch});
+            // A read sent as POST: sending it twice is safe.
+            let request = self
+                .post(&["1", "popularity", "artist"], &body, creds)?
+                .idempotent(true);
+            let rows = self
+                .read_unconfirmed::<ArtistPopularityAnswer>(request, priority)
+                .await?
+                .unwrap_or_default();
+            for row in rows {
+                let mbid = row.artist_mbid.trim();
+                if mbid.is_empty() {
+                    continue;
+                }
+                counts.insert(
+                    mbid.to_owned(),
+                    ArtistPopularity {
+                        listen_count: row.total_listen_count,
+                        listeners: row.total_user_count,
+                    },
+                );
+            }
         }
-        let max = max_similar.to_string();
-        let request = self.get(
-            &["1", "lb-radio", "artist", artist_mbid],
-            &[
-                ("mode", "easy"),
-                ("max_similar_artists", max.as_str()),
-                ("max_recordings_per_artist", "5"),
-                ("pop_begin", "0"),
-                ("pop_end", "100"),
-            ],
-            creds,
-        )?;
-        let Some(entries) = self
-            .read_unconfirmed::<RadioArtistAnswer>(request, priority)
-            .await?
-        else {
-            return Ok(Vec::new());
-        };
-        let mut similar: Vec<SimilarArtist> = entries
-            .into_iter()
-            .filter(|(mbid, _)| {
-                super::musicbrainz::is_valid_mbid(mbid) && !mbid.eq_ignore_ascii_case(artist_mbid)
-            })
-            .map(|(mbid, recordings)| SimilarArtist {
-                artist_name: recordings
-                    .first()
-                    .and_then(|first| first.similar_artist_name.clone())
-                    .unwrap_or_default(),
-                listen_count: recordings
-                    .iter()
-                    .filter_map(|recording| recording.total_listen_count)
-                    .sum(),
-                artist_mbid: mbid,
-            })
-            .collect();
-        similar.sort_by(|left, right| right.listen_count.cmp(&left.listen_count));
-        Ok(similar)
+        Ok(counts)
     }
 
     /// Submit listens for the token's account (`POST /1/submit-listens`).
@@ -878,30 +1394,13 @@ impl ListenBrainzClient {
         with_headers(request, creds.user_token.as_deref())
     }
 
-    /// Send one request. An answer that says the rate window is spent,
-    /// a refusal included, rests the bucket until the window resets, as
-    /// the API docs ask.
+    /// Send one request to the API root, through [`send_on`].
     async fn send(
         &self,
         request: Request,
         priority: RequestPriority,
     ) -> Result<Reply, ProviderError> {
-        let reply = self.executor.send(request, priority).await?;
-        if let Some(wait) = window_spent(&reply) {
-            self.executor
-                .limiter()
-                .cool_down(wait.min(SPEC.retry_after_cap));
-        }
-        // A refusal `classify` passed back for its headers (no other 4xx
-        // gets here). The standard rules read the time only for 429 and
-        // 503, and neither is passed back.
-        if (400..500).contains(&reply.status()) {
-            standard_classify(&Answer {
-                reply: &reply,
-                now_unix: 0,
-            })?;
-        }
-        Ok(reply)
+        send_on(&self.executor, request, priority).await
     }
 
     /// Send one read and decode its body as `T`. `None` is a 204:
@@ -937,6 +1436,47 @@ impl ListenBrainzClient {
     }
 }
 
+/// `address` as an API root: an http or https URL that can carry a path.
+fn web_root(address: &str) -> Option<Url> {
+    Url::parse(address.trim())
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && !url.cannot_be_a_base())
+}
+
+/// Send one request through `executor`. An answer that says the rate
+/// window is spent, a refusal included, rests the bucket until the window
+/// resets, as the API docs ask.
+async fn send_on(
+    executor: &Executor,
+    request: Request,
+    priority: RequestPriority,
+) -> Result<Reply, ProviderError> {
+    let reply = executor.send(request, priority).await?;
+    if let Some(wait) = window_spent(&reply) {
+        executor.limiter().cool_down(wait.min(SPEC.retry_after_cap));
+    }
+    // A refusal `classify` passed back for its headers (no other 4xx
+    // gets here). The standard rules read the time only for 429 and
+    // 503, and neither is passed back.
+    if (400..500).contains(&reply.status()) && !export_pending(&reply) {
+        standard_classify(&Answer {
+            reply: &reply,
+            now_unix: 0,
+        })?;
+    }
+    Ok(reply)
+}
+
+/// Whether `reply` is the 400 an export request gets while the account's
+/// one pending export waits. ListenBrainz words it "Data export already
+/// requested." (`webserver/views/export_api.py`, read at
+/// listenbrainz-server 6a2ea2a24 on 2026-11-23); any other 400 to the
+/// request is a body or range it refused.
+fn export_pending(reply: &Reply) -> bool {
+    reply.status() == 400
+        && String::from_utf8_lossy(reply.bytes()).contains("Data export already requested")
+}
+
 /// `request` with `Authorization: Token <token>` when a token is given.
 /// A token that cannot ride in a header is refused before sending.
 fn with_headers(request: Request, token: Option<&str>) -> Result<Request, ProviderError> {
@@ -952,25 +1492,36 @@ fn with_headers(request: Request, token: Option<&str>) -> Result<Request, Provid
 /// Decode `reply` as `T`. A body that does not decode is a payload error,
 /// noted for the request.
 fn decode<T: DeserializeOwned>(reply: &Reply) -> Result<T, ProviderError> {
+    decode_from(reply, SOURCE)
+}
+
+/// [`decode`] for an answer from `provider`.
+fn decode_from<T: DeserializeOwned>(
+    reply: &Reply,
+    provider: &'static str,
+) -> Result<T, ProviderError> {
     reply
         .json::<T>()
-        .inspect_err(|error| note_shape(&error.to_string()))
+        .inspect_err(|error| note_shape(provider, &error.to_string()))
 }
 
 /// An answer that did not have the expected shape: the service answered,
 /// so it is noted for the request but never counted as an outage.
-fn note_shape(cause: &str) {
-    tracing::debug!(
-        provider = SOURCE,
-        cause,
-        "ListenBrainz answer had no usable shape"
-    );
-    record_current(SOURCE, IntegrationStatus::Error, true);
+fn note_shape(provider: &'static str, cause: &str) {
+    tracing::debug!(provider, cause, "ListenBrainz answer had no usable shape");
+    record_current(provider, IntegrationStatus::Error, true);
 }
 
 fn invalid(reason: &'static str) -> ProviderError {
     ProviderError::Invalid {
         provider: SOURCE,
+        reason,
+    }
+}
+
+fn labs_invalid(reason: &'static str) -> ProviderError {
+    ProviderError::Invalid {
+        provider: LABS_SOURCE,
         reason,
     }
 }
@@ -1018,17 +1569,26 @@ fn top_release_group(row: TopReleaseGroupRow) -> Option<TopReleaseGroup> {
     if mbid.is_empty() {
         return None;
     }
+    let group = row.release_group.unwrap_or_default();
+    let artist = row.artist.unwrap_or_default();
     Some(TopReleaseGroup {
         release_group_mbid: mbid.to_owned(),
-        name: row
-            .release_group
-            .and_then(|group| group.name)
-            .unwrap_or_default(),
-        artist_name: row
-            .artist
-            .and_then(|artist| artist.name)
-            .unwrap_or_default(),
+        name: group.name.unwrap_or_default(),
+        artist_name: artist.name.unwrap_or_default(),
         listen_count: row.total_listen_count?,
+        listeners: row.total_user_count,
+        primary_type: group.primary_type,
+        first_release_date: group.date,
+        credited_artist_mbids: artist
+            .artists
+            .map(|artists| {
+                artists
+                    .into_iter()
+                    .filter_map(|credited| credited.artist_mbid)
+                    .collect::<Vec<_>>()
+            })
+            // A credit that names no id says nothing about who is on it.
+            .filter(|ids| !ids.is_empty()),
     })
 }
 

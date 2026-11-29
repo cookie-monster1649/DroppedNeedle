@@ -320,3 +320,39 @@ pub const RATES: &[RateRow] = &[
 pub fn row(source: &str) -> Option<&'static RateRow> {
     RATES.iter().find(|row| row.source == source)
 }
+
+/// One shared rest: rows behind the same gateway that wait it out together
+/// while each keeps its own pace.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SharedRest {
+    /// The rest's name.
+    pub name: &'static str,
+    /// The member rows, by key.
+    pub sources: &'static [&'static str],
+    /// The day the basis was last read (`YYYY-MM-DD`).
+    pub verified_on: &'static str,
+    /// Why a wait rests every member, in one or two sentences.
+    pub basis: &'static str,
+    /// Where it was read.
+    pub url: &'static str,
+}
+
+/// Every shared rest.
+pub const SHARED_RESTS: &[SharedRest] = &[SharedRest {
+    name: "metabrainz",
+    sources: &["musicbrainz", "coverartarchive", "listenbrainz"],
+    verified_on: "2026-11-25",
+    basis: "The three hosts sit behind one MetaBrainz gateway, and a burst on one \
+            once made every MetaBrainz host refuse this client for five minutes (the \
+            coverartarchive row). A wait any of them asks for rests all three; each \
+            keeps its own pace otherwise.",
+    url: "https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting",
+}];
+
+/// The shared rest a row belongs to, if any.
+#[must_use]
+pub fn shared_rest(source: &str) -> Option<&'static SharedRest> {
+    SHARED_RESTS
+        .iter()
+        .find(|rest| rest.sources.contains(&source))
+}

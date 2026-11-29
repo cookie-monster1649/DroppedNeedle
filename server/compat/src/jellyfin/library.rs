@@ -21,7 +21,7 @@ use crate::jellyfin::views::{
     LyricsView, PlaylistDetail, PlaylistEntry, PlaylistView, ReadFailed, TrackFilter, TrackView,
     WriteRefusal,
 };
-use crate::library::{CompatError, CompatLibrary, cover_version};
+use crate::library::{CompatError, CompatLibrary, SoundSeed, cover_version};
 use crate::subsonic::views::song_path;
 use droppedneedle_catalog::collections::service::Visible;
 use droppedneedle_catalog::collections::store::play_marks::MarkScope;
@@ -322,6 +322,26 @@ impl JellyfinLibrary {
             .pop())
     }
 
+    async fn read_artists(
+        &self,
+        user_id: &str,
+        ids: &[String],
+    ) -> Result<Vec<ArtistView>, CompatError> {
+        let mut unique = ids.to_vec();
+        unique.sort();
+        unique.dedup();
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut views = Vec::with_capacity(unique.len());
+        for chunk in unique.chunks(500) {
+            let found = self.library.artists_by_ids(chunk).await?;
+            let chunk_views = found.into_iter().map(artist_view).collect();
+            views.extend(self.overlay_artists(user_id, chunk_views).await?);
+        }
+        Ok(in_order(ids, views, |view| view.id.as_str()))
+    }
+
     async fn readable_entries(
         &self,
         user_id: &str,
@@ -412,7 +432,7 @@ fn in_order<T: Clone>(ids: &[String], found: Vec<T>, id_of: impl Fn(&T) -> &str)
 }
 
 impl JellyfinLibrary {
-    /// One page of tracks; `limit` [`ALL`] means every match. The match
+    /// One page of tracks, at most `limit` long. The match
     /// total is counted only when `counted`.
     pub async fn track_page(
         &self,
@@ -466,6 +486,22 @@ impl JellyfinLibrary {
         Ok(self.read_tracks(user_id, ids).await?)
     }
 
+    /// Up to `limit` tracks that sound like `seed`, in a station's walking
+    /// order; empty while the sound engine does not answer apps or finds
+    /// nothing near enough.
+    pub async fn sound_similar(
+        &self,
+        user_id: &str,
+        seed: SoundSeed<'_>,
+        limit: usize,
+    ) -> Result<Vec<TrackView>, ReadFailed> {
+        let ids = self.library.sound_similar(user_id, seed, limit).await?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.tracks_by_ids(user_id, &ids).await
+    }
+
     pub async fn track(
         &self,
         user_id: &str,
@@ -477,7 +513,7 @@ impl JellyfinLibrary {
             .pop())
     }
 
-    /// One page of albums; `limit` [`ALL`] means every match. The match
+    /// One page of albums, at most `limit` long. The match
     /// total is counted only when `counted`.
     pub async fn album_page(
         &self,
@@ -568,6 +604,15 @@ impl JellyfinLibrary {
         mbid: &str,
     ) -> Result<Option<ArtistView>, ReadFailed> {
         Ok(self.read_artist(user_id, mbid).await?)
+    }
+
+    /// Artists by id in the order asked; unknown ids drop out.
+    pub async fn artists_by_ids(
+        &self,
+        user_id: &str,
+        ids: &[String],
+    ) -> Result<Vec<ArtistView>, ReadFailed> {
+        Ok(self.read_artists(user_id, ids).await?)
     }
 
     /// One track, album or artist (`kind`) as the reads above give it,
@@ -780,8 +825,13 @@ impl JellyfinLibrary {
     pub async fn lyrics(&self, file_id: &str) -> Result<Option<LyricsView>, ReadFailed> {
         let doc = self.library.lyrics(file_id).await?;
         Ok(doc.map(|doc| LyricsView {
-            lines: doc.lines,
-            synced: doc.synced,
+            lines: doc
+                .main
+                .lines()
+                .iter()
+                .map(|line| (line.text().to_owned(), line.start_ms()))
+                .collect(),
+            synced: doc.main.synced(),
         }))
     }
 

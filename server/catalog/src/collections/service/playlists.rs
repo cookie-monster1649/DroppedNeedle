@@ -20,9 +20,9 @@ use crate::collections::import;
 use crate::collections::models::{
     AddTracksBody, AddTracksResponse, CheckTracksBody, CheckTracksResponse, CoverUploadBody,
     CreatePlaylistBody, ExportFormat, ImportPlaylistBody, ImportPlaylistResponse,
-    ImportUnmatchedReason as Reason, MembersResponse, PlaylistDetail, PlaylistListItem,
-    PlaylistListResponse, PlaylistSummary, PlaylistTrack, RedactedPlaylist, ResolveSourcesResponse,
-    TrackInput, UpdatePlaylistBody, UpdateTrackBody,
+    ImportUnmatchedReason as Reason, MembersResponse, PlaylistDetail, PlaylistKind,
+    PlaylistListItem, PlaylistListResponse, PlaylistSummary, PlaylistTrack, RedactedPlaylist,
+    ResolveSourcesResponse, RotationInfo, TrackInput, UpdatePlaylistBody, UpdateTrackBody,
 };
 use crate::collections::sql::PlaylistExportRow;
 use crate::collections::store::PlaylistStore;
@@ -30,6 +30,7 @@ pub use crate::collections::store::playlists::SavedPlaylist;
 use crate::collections::store::playlists::{
     CoverImage, EntryNames, Listed, NewEntry, PlaylistRow, Written,
 };
+use crate::collections::{discover_lists, rotation};
 use crate::local::player::PlayerTrack;
 use crate::metadata::clean_recording;
 use droppedneedle_kernel::playlist_files::{self, Entry};
@@ -52,6 +53,9 @@ const SOURCE_TYPES: [(&str, &str); 8] = [
     ("plex", "plex"),
     ("youtube", "youtube"),
 ];
+
+/// The provenance of the Weekly Mix acquisition makes for each person.
+const WEEKLY_MIX_PREFIX: &str = "personal-mix:";
 
 /// Most tracks one membership check accepts.
 const MAX_CHECK_TRACKS: usize = 1000;
@@ -143,7 +147,48 @@ fn can_delete(owner_id: Option<&str>, user_id: &str, admin: bool) -> bool {
     owner_id.map_or(admin, |owner| owner == user_id)
 }
 
-fn summary(row: &PlaylistRow, user_id: &str, admin: bool) -> PlaylistSummary {
+/// Where a playlist came from: a list on rotation by its row, the Weekly
+/// Mix, Discover's lists and imports by their provenance.
+fn kind(row: &PlaylistRow) -> PlaylistKind {
+    match (&row.rotation, row.source_ref.as_deref()) {
+        (Some(_), _) => PlaylistKind::Rotation,
+        (None, Some(source)) if source.starts_with(WEEKLY_MIX_PREFIX) => PlaylistKind::WeeklyMix,
+        (None, Some(source)) if discover_lists::is_discover_list(source) => PlaylistKind::Discover,
+        (None, Some(_)) => PlaylistKind::Imported,
+        (None, None) => PlaylistKind::Own,
+    }
+}
+
+/// A list on rotation as its owner reads it at `now_ms`.
+fn rotation_info(row: &PlaylistRow, now_ms: i64) -> Option<RotationInfo> {
+    row.rotation.map(|mark| RotationInfo {
+        idea: mark.idea,
+        decade: mark.decade,
+        pinned: mark.pinned,
+        always_on: mark.idea.always_on(),
+        next_change_at: rotation::next_change_at(now_ms),
+    })
+}
+
+/// Whether the caller may change the playlist's songs: they own it or it
+/// is shared with them to edit, and it is not a list only the app writes.
+fn can_edit(row: &PlaylistRow, user_id: &str) -> bool {
+    !row.app_kept() && (owns(row, user_id) || row.shared_to_edit)
+}
+
+impl Visible {
+    /// Whether the caller may change its songs.
+    pub fn can_edit(&self) -> bool {
+        !self.row.app_kept() && (self.is_owner || self.row.shared_to_edit)
+    }
+}
+
+pub(super) fn summary(
+    row: &PlaylistRow,
+    user_id: &str,
+    admin: bool,
+    now_ms: i64,
+) -> PlaylistSummary {
     PlaylistSummary {
         id: row.id.clone(),
         name: row.name.clone(),
@@ -157,10 +202,16 @@ fn summary(row: &PlaylistRow, user_id: &str, admin: bool) -> PlaylistSummary {
         is_public: row.is_public,
         is_owner: owns(row, user_id),
         is_shared: owns(row, user_id) && row.has_members,
-        can_edit: owns(row, user_id) || row.shared_to_edit,
+        can_edit: can_edit(row, user_id),
         can_delete: can_delete(row.owner_id.as_deref(), user_id, admin),
-        owner_name: row.owner_name.clone(),
+        owner_name: if owns(row, user_id) {
+            row.owner_name.clone()
+        } else {
+            row.owner_listed_name.clone()
+        },
         is_redacted: false,
+        kind: kind(row),
+        rotation: rotation_info(row, now_ms),
     }
 }
 
@@ -168,9 +219,10 @@ fn detail(
     row: &PlaylistRow,
     user_id: &str,
     admin: bool,
+    now_ms: i64,
     tracks: Vec<PlaylistTrack>,
 ) -> PlaylistDetail {
-    let summary = summary(row, user_id, admin);
+    let summary = summary(row, user_id, admin, now_ms);
     PlaylistDetail {
         id: summary.id,
         name: summary.name,
@@ -189,6 +241,22 @@ fn detail(
         can_delete: summary.can_delete,
         owner_name: summary.owner_name,
         is_redacted: false,
+        kind: summary.kind,
+        rotation: summary.rotation,
+    }
+}
+
+/// The 403 for a change to a list on rotation.
+pub(super) fn rotation_read_only() -> CollectionsError {
+    CollectionsError::Forbidden {
+        message: "Lists on rotation are made by the app and can't be changed".to_owned(),
+    }
+}
+
+/// The 403 for a change to a list Discover keeps for its owner's apps.
+fn discover_list_read_only() -> CollectionsError {
+    CollectionsError::Forbidden {
+        message: "Discover makes this playlist for your apps; it can't be changed".to_owned(),
     }
 }
 
@@ -244,10 +312,44 @@ fn to_entry(input: &TrackInput) -> Result<NewEntry, CollectionsError> {
     })
 }
 
+/// One row of an import, in file order.
+enum Planned<'a> {
+    /// It matched a live track, by id.
+    Matched(&'a import::ParsedEntry, String),
+    /// It names a title and an artist the library lacks, so it is kept.
+    Kept(&'a import::ParsedEntry),
+}
+
+/// The entry an unmatched row becomes: the names and numbers the file
+/// gave, with no source.
+fn kept_entry(entry: &import::ParsedEntry) -> NewEntry {
+    NewEntry {
+        track_name: entry.title.trim().to_owned(),
+        artist_name: entry.artist.trim().to_owned(),
+        album_name: entry.album.trim().to_owned(),
+        album_id: None,
+        artist_id: None,
+        track_source_id: None,
+        cover_url: None,
+        source_type: String::new(),
+        available_sources: None,
+        format: None,
+        track_number: entry.track_number,
+        disc_number: entry.disc_number,
+        duration: None,
+        plex_rating_key: None,
+        library_file_id: None,
+        recording_mbid: None,
+        spotify_track_id: None,
+        isrc: entry.isrc.clone(),
+        spotify_album_id: None,
+    }
+}
+
 /// The playlist entry for one matched library track: the file's names, its
 /// album's artwork when the album has some, its local id and its recording
 /// id, as a local track the web UI adds.
-fn import_entry(track: &PlayerTrack) -> NewEntry {
+pub(in crate::collections) fn import_entry(track: &PlayerTrack) -> NewEntry {
     let cover_url = track.cover_available.then(|| {
         let version = track
             .art_version
@@ -282,13 +384,13 @@ fn import_entry(track: &PlayerTrack) -> NewEntry {
 }
 
 impl CollectionsService<'_> {
-    fn playlists(&self) -> &PlaylistStore {
+    pub(super) fn playlists(&self) -> &PlaylistStore {
         &self.state.stores.playlists
     }
 
     /// Ok when the caller owns the playlist. Otherwise private plus
     /// non-owner (or gone) is 404, public plus non-owner is 403.
-    async fn require_owner(
+    pub(super) async fn require_owner(
         &self,
         user_id: &str,
         playlist_id: &str,
@@ -308,8 +410,9 @@ impl CollectionsService<'_> {
     }
 
     /// The outcome of an owner-scoped write. A write that found nothing
-    /// answers as [`Self::require_owner`] does, and 404 for the caller's
-    /// own playlist (the entry is gone).
+    /// answers as [`Self::require_owner`] does, 403 for the caller's own
+    /// list on rotation (nobody changes one), and 404 for another of their
+    /// own (the entry is gone).
     async fn found<T>(
         &self,
         user_id: &str,
@@ -320,6 +423,21 @@ impl CollectionsService<'_> {
             Written::Done(value) => Ok(value),
             Written::Missing => {
                 self.require_owner(user_id, playlist_id).await?;
+                if rotation::store::idea_of(&self.state.db, user_id, playlist_id)
+                    .await?
+                    .is_some()
+                {
+                    return Err(rotation_read_only());
+                }
+                if self
+                    .playlists()
+                    .owned_by(user_id)
+                    .get(playlist_id)
+                    .await?
+                    .is_some_and(|row| row.app_kept())
+                {
+                    return Err(discover_list_read_only());
+                }
                 Err(CollectionsError::NotFound)
             }
         }
@@ -381,20 +499,25 @@ impl CollectionsService<'_> {
     }
 
     /// The native list: full summaries plus redacted stubs. `admin` adds the
-    /// private playlists with no owner, which only an admin can act on.
+    /// private playlists with no owner, which only an admin can act on. The
+    /// lists Discover keeps for the caller's apps are left out: the web UI
+    /// does not show them.
     pub async fn list_playlists(
         &self,
         user_id: &str,
         admin: bool,
     ) -> Result<PlaylistListResponse, CollectionsError> {
+        let now = self.state.db.now_ms();
         let playlists = self
             .playlists()
             .visible_to(user_id)
             .list(admin)
             .await?
             .into_iter()
+            // The lists Discover keeps for apps are for apps alone.
+            .filter(|listed| !matches!(listed, Listed::Readable(row) if kind(row) == PlaylistKind::Discover))
             .map(|listed| match listed {
-                Listed::Readable(row) => PlaylistListItem::Full(summary(&row, user_id, admin)),
+                Listed::Readable(row) => PlaylistListItem::Full(summary(&row, user_id, admin, now)),
                 Listed::Hidden {
                     id,
                     owner_id,
@@ -538,7 +661,7 @@ impl CollectionsService<'_> {
             .visible_to(user_id)
             .tracks(playlist_id)
             .await?;
-        Ok(detail(&row, user_id, admin, tracks))
+        Ok(detail(&row, user_id, admin, self.state.db.now_ms(), tracks))
     }
 
     /// The stub the caller's list shows for a playlist they may not read.
@@ -623,7 +746,7 @@ impl CollectionsService<'_> {
             .await
             .map_err(library_error)?;
         let index = import::ImportIndex::new(identities);
-        let mut matched: Vec<(&import::ParsedEntry, String)> = Vec::new();
+        let mut planned: Vec<Planned> = Vec::new();
         let mut seen = HashSet::new();
         let mut unmatched = Vec::new();
         for entry in &entries {
@@ -634,17 +757,33 @@ impl CollectionsService<'_> {
                 unmatched.push(import::unmatched(entry, Reason::NamesNothing));
                 continue;
             }
-            let Some(id) = index.find(entry) else {
-                unmatched.push(import::unmatched(entry, Reason::NoMatch));
-                continue;
-            };
-            if !seen.insert(id.to_owned()) {
-                unmatched.push(import::unmatched(entry, Reason::Duplicate));
+            if let Some(id) = index.find(entry) {
+                if !seen.insert(id.to_owned()) {
+                    unmatched.push(import::unmatched(entry, Reason::Duplicate));
+                    continue;
+                }
+                planned.push(Planned::Matched(entry, id.to_owned()));
                 continue;
             }
-            matched.push((entry, id.to_owned()));
+            // A row that names a title and an artist becomes an entry with
+            // no source, so an import can carry songs the library lacks,
+            // unless the import asked for library songs only.
+            if !body.library_only
+                && !entry.title.trim().is_empty()
+                && !entry.artist.trim().is_empty()
+            {
+                planned.push(Planned::Kept(entry));
+                continue;
+            }
+            unmatched.push(import::unmatched(entry, Reason::NoMatch));
         }
-        let ids: Vec<String> = matched.iter().map(|(_, id)| id.clone()).collect();
+        let ids: Vec<String> = planned
+            .iter()
+            .filter_map(|planned| match planned {
+                Planned::Matched(_, id) => Some(id.clone()),
+                Planned::Kept(_) => None,
+            })
+            .collect();
         let tracks = self
             .state
             .items
@@ -655,42 +794,66 @@ impl CollectionsService<'_> {
             .into_iter()
             .map(|track| (track.id.clone(), track))
             .collect();
-        let mut new_entries = Vec::with_capacity(matched.len());
-        for (entry, id) in &matched {
-            match by_id.get(id) {
-                Some(track) => new_entries.push(import_entry(track)),
-                None => unmatched.push(import::unmatched(entry, Reason::NoMatch)),
+        let mut new_entries = Vec::with_capacity(planned.len());
+        let mut kept = 0_usize;
+        let mut kept_an_album = false;
+        for planned in planned {
+            match planned {
+                Planned::Matched(entry, id) => match by_id.get(&id) {
+                    Some(track) => new_entries.push(import_entry(track)),
+                    None => unmatched.push(import::unmatched(entry, Reason::NoMatch)),
+                },
+                Planned::Kept(entry) => {
+                    let entry = kept_entry(entry);
+                    kept_an_album |= !entry.album_name.is_empty();
+                    new_entries.push(entry);
+                    kept += 1;
+                }
             }
         }
-        let matched = new_entries.len();
-        let (playlist_id, _) = self
-            .playlists()
-            .owned_by(user_id)
-            .create_with(&name, new_entries)
-            .await?;
+        let matched = new_entries.len() - kept;
+        let playlists = self.playlists();
+        let owned = playlists.owned_by(user_id);
+        // A kept song that names its album is looked up in the background.
+        let (playlist_id, _) = if kept_an_album {
+            owned
+                .create_identifying(&name, new_entries, &self.state.jobs)
+                .await?
+        } else {
+            owned.create_with(&name, new_entries).await?
+        };
         Ok(ImportPlaylistResponse {
             playlist_id,
             name,
             matched,
+            kept,
             unmatched,
             over_limit,
         })
     }
 
-    /// Replace a playlist's entries with `entries` and, when `name` is
-    /// given, rename it, as one write.
-    pub async fn replace_with_entries(
+    /// Rewrite the `served` entries of a playlist (the ones a player app
+    /// was shown) as `entries` and, when `name` is given, rename it, as one
+    /// write. Entries the app was not shown stay where they are, and a
+    /// served entry of a file still listed keeps its id.
+    pub async fn rewrite_served(
         &self,
         user_id: &str,
         playlist_id: &str,
         name: Option<&str>,
+        served: Vec<String>,
         entries: Vec<NewEntry>,
     ) -> Result<SavedPlaylist, CollectionsError> {
         let name = name.map(clean_name).transpose()?;
         let written = self
             .playlists()
             .owned_by(user_id)
-            .replace_named(playlist_id, name.as_deref(), entries.clone())
+            .rewrite_served_named(
+                playlist_id,
+                name.as_deref(),
+                served.clone(),
+                entries.clone(),
+            )
             .await?;
         if let Written::Missing = written
             && let Some(row) = self.editor_row(user_id, playlist_id).await?
@@ -699,7 +862,7 @@ impl CollectionsService<'_> {
             let written = self
                 .playlists()
                 .editable_by(user_id)
-                .replace_entries(playlist_id, entries)
+                .rewrite_served(playlist_id, served, entries)
                 .await?;
             self.found_edit(user_id, playlist_id, written).await?;
             let row = self.readable_playlist(user_id, playlist_id).await?;
@@ -714,12 +877,20 @@ impl CollectionsService<'_> {
         self.found(user_id, playlist_id, written).await
     }
 
-    /// Create a playlist (native body).
+    /// Create a playlist (native body). A provenance only the app's own
+    /// lists carry is refused: a person never makes one of those.
     pub async fn create_playlist(
         &self,
         user_id: &str,
         body: &CreatePlaylistBody,
     ) -> Result<PlaylistDetail, CollectionsError> {
+        if body.source_ref.as_deref().is_some_and(|source| {
+            discover_lists::is_discover_list(source) || source.starts_with(WEEKLY_MIX_PREFIX)
+        }) {
+            return Err(CollectionsError::InvalidInput {
+                message: "That source is kept for playlists the app makes".to_owned(),
+            });
+        }
         let id = self
             .create_named(user_id, &body.name, body.source_ref.as_deref())
             .await?;
@@ -812,7 +983,7 @@ impl CollectionsService<'_> {
     ) -> Result<PlaylistSummary, CollectionsError> {
         self.set_public(user_id, playlist_id, public).await?;
         let row = self.readable_playlist(user_id, playlist_id).await?;
-        Ok(summary(&row, user_id, false))
+        Ok(summary(&row, user_id, false, self.state.db.now_ms()))
     }
 
     /// Flip visibility, reading nothing back.
@@ -1083,8 +1254,9 @@ impl CollectionsService<'_> {
     }
 
     /// Each entry's known sources. First, on the caller's own playlist, an
-    /// entry with no source yet whose album the library owns is pointed at
-    /// the library's copy, so an imported song plays once its album is in.
+    /// entry with no source yet whose album the library owns, or whose
+    /// exact recording it holds on proof, is pointed at the library's copy,
+    /// so an imported song plays once its album is in.
     pub async fn resolve_sources(
         &self,
         user_id: &str,

@@ -1,6 +1,7 @@
 //! Admin-UX wire shapes. Clean-slate v3; no v2 byte compatibility is kept.
 
-use droppedneedle_kernel::db::{CheckpointMode, JobState};
+use droppedneedle_kernel::db::{BackupKind, CheckpointMode};
+use droppedneedle_kernel::jobs::JobState;
 use droppedneedle_providers::{CallOutcome, RequestPriority};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -12,6 +13,8 @@ pub struct BackupView {
     pub name: String,
     /// File size in bytes.
     pub size_bytes: u64,
+    /// Why it was taken, from the manifest; manual without one.
+    pub kind: BackupKind,
     /// Hex SHA-256 from the manifest, when a manifest sits beside it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
@@ -32,11 +35,26 @@ pub struct BackupView {
 pub struct BackupListResponse {
     /// Backups on disk, oldest first.
     pub backups: Vec<BackupView>,
-    /// Rolling retention: the directory keeps this many.
-    pub keep: u32,
+    /// How many of each kind the folder keeps.
+    pub keep: BackupKeep,
     /// True when the database sits on a filesystem held in memory (tmpfs
     /// or ramfs): it and these backups are lost when the server restarts.
     pub database_in_memory: bool,
+}
+
+/// How many backups of each kind are kept.
+#[derive(Debug, Clone, Copy, Serialize, ToSchema)]
+pub struct BackupKeep {
+    /// The newest nightly backup of each of this many newest days that
+    /// hold one.
+    pub daily: u32,
+    /// The newest nightly backup of each of this many newest weeks that
+    /// hold one.
+    pub weekly: u32,
+    /// Backups taken before an upgrade, the newest for each schema version.
+    pub pre_upgrade: u32,
+    /// The newest backups taken by hand.
+    pub manual: u32,
 }
 
 /// What one backup run produced.
@@ -54,30 +72,7 @@ pub struct BackupRunResponse {
     pub duration_ms: u64,
 }
 
-/// One pre-restore verification check.
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct RestoreCheck {
-    /// Check name, e.g. `manifest-sha256`.
-    pub name: String,
-    /// Whether the check passed.
-    pub passed: bool,
-    /// Plain-language detail.
-    pub detail: String,
-}
-
-/// Pre-restore verification report. Read-only: nothing here writes or moves
-/// the live database (the actual restore stays an offline CLI).
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct RestoreReport {
-    /// Backup file name the report covers.
-    pub backup: String,
-    /// True when every check passed.
-    pub ok: bool,
-    /// True when an offline restore of this backup should succeed.
-    pub restorable: bool,
-    /// Per-check results.
-    pub checks: Vec<RestoreCheck>,
-}
+pub use droppedneedle_kernel::db::restore_report::{RestoreCheck, RestoreReport};
 
 /// Provider data and image cache counters.
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -89,10 +84,18 @@ pub struct CacheStatsResponse {
     /// Whether the provider cache file is working. When it is not, every
     /// provider answer is fetched each time.
     pub provider_data_on: bool,
+    /// Provider facts Discover keeps in the database (similar artists,
+    /// listener counts, album lists), in rows.
+    pub kept_facts: u64,
     /// Cover and artist images on disk.
     pub cover_images: u64,
     /// Their total size in bytes.
     pub cover_bytes: u64,
+    /// The image cache's size bound in bytes.
+    pub cover_limit_bytes: u64,
+    /// Whether the bound is worked out from the library, rather than set
+    /// by `COVER_CACHE_MAX_SIZE_MB`.
+    pub cover_limit_automatic: bool,
     /// Size of the database file in bytes, 0 when it cannot be read.
     pub database_bytes: u64,
     /// Size of its write-ahead log in bytes, 0 when there is none.

@@ -1,6 +1,6 @@
-//! The statements of the database runtime: the loop liveness rows, the planner
-//! statistics, and the checks run on a database file before it is opened or
-//! after it is copied.
+//! The statements of the database runtime: the planner statistics, the
+//! health check's read, and the checks run on a database file before it is
+//! opened or after it is copied.
 
 use super::time::Millis;
 
@@ -20,19 +20,6 @@ crate::sql! {
              VALUES (?1, ?2, CAST(strftime('%s','now') AS INTEGER)) \
              ON CONFLICT(chain) DO UPDATE SET version = excluded.version, \
              applied_at = excluded.applied_at";
-    /// Forget every loop row: the supervisor rebuilds them at each start.
-    pub(super) CLEAR_LOOPS = "DELETE FROM durable_loops";
-    /// Write one loop's row as it stands now.
-    pub(super) PUT_LOOP = "INSERT INTO durable_loops (name, state, last_heartbeat_at, last_error, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT (name) DO UPDATE SET
-                     state = excluded.state,
-                     last_heartbeat_at = excluded.last_heartbeat_at,
-                     last_error = excluded.last_error,
-                     updated_at = excluded.updated_at";
-    /// Every loop row in name order.
-    pub(super) ALL_LOOPS = "SELECT name, state, last_heartbeat_at, last_error, updated_at
-                 FROM durable_loops ORDER BY name";
     /// What the last planner statistics run recorded.
     pub(super) LAST_ANALYZE = "SELECT analyzed_at, indexed_tracks FROM db_planner_stats WHERE singleton = 1";
     /// Whether SQLite holds planner statistics at all.
@@ -66,8 +53,17 @@ crate::sql! {
     pub(super) UNDO_NAMED_IN_FOLDER = "SELECT DISTINCT r.sha256 FROM library_publish_blob_refs r \
              WHERE NOT EXISTS (SELECT 1 FROM library_publish_blobs b WHERE b.sha256 = r.sha256) \
              ORDER BY r.sha256";
+    /// The health check's one read: it reads the file's first page.
+    pub(super) HEALTH_PROBE = "SELECT EXISTS(SELECT 1 FROM sqlite_schema)";
     /// Foreign-key violations in a database copy.
     pub(super) FOREIGN_KEY_VIOLATIONS = "SELECT COUNT(*) FROM pragma_foreign_key_check";
+    /// Whether any settings section is stored.
+    pub(crate) ANY_SETTINGS = "SELECT EXISTS(SELECT 1 FROM config_sections)";
+    /// Whether any account exists.
+    pub(crate) ANY_ACCOUNT = "SELECT EXISTS(SELECT 1 FROM auth_users)";
+    /// The tables a file holds, leaving out SQLite's own.
+    pub(crate) TABLE_COUNT = "SELECT count(*) FROM sqlite_master WHERE type = 'table' \
+        AND name NOT LIKE 'sqlite_%'";
     /// What the last planner statistics run recorded.
     pub(super) row LastAnalyze for [LAST_ANALYZE] {
         analyzed_at: Millis,

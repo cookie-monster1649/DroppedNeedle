@@ -4,16 +4,17 @@ import type { components } from '$lib/api/v3/openapi';
 import {
 	applyEffects,
 	createAppMutation,
-	discoverHomeChanged,
 	discoveryBatchChanged,
 	discoveryBatchesChanged,
 	downloadsChanged,
 	type Effect,
 	libraryCountsChanged,
-	recommendationsChanged
+	pickHeard,
+	recommendationsChanged,
+	tuningsChanged
 } from '$lib/queries/effects';
 import { authStore } from '$lib/stores/authStore.svelte';
-import { discoverQueueDeck } from '$lib/features/discover/state/discoverQueueDeck.svelte';
+import { type FeedbackTarget, undoDiscoverFeedback } from './feedback';
 import { toastStore } from '$lib/stores/toast';
 import type {
 	DiscoveryBatchDetailV3,
@@ -23,65 +24,86 @@ import type {
 export type DiscoveryBatchCreateV3 = components['schemas']['DiscoveryBatchCreate'];
 export type DiscoveryBatchRemoveResultV3 = components['schemas']['DiscoveryBatchRemoveResult'];
 
-export interface IgnoreDiscoveryV3Item {
-	releaseGroupMbid: string;
-	artistMbid: string;
-	releaseName: string;
-	artistName: string;
-}
-
-export const createIgnoreDiscoveryV3Mutation = () =>
+/** Takes back one thing the caller told Discover, from the list of them. */
+export const createUndoDiscoverFeedbackMutation = () =>
 	createAppMutation(() => ({
-		mutationFn: (item: IgnoreDiscoveryV3Item) =>
-			api.v3.POST(v3('/api/v3/discover/queue/ignore'), {
-				release_group_mbid: item.releaseGroupMbid,
-				artist_mbid: item.artistMbid,
-				release_name: item.releaseName,
-				artist_name: item.artistName
-			}),
-		onSuccess: (_data, item) => {
-			discoverQueueDeck.removeByMbid(item.releaseGroupMbid);
-			toastStore.show({
-				message: "We'll show fewer recommendations like this.",
-				type: 'info'
-			});
-		},
+		mutationFn: ({ target, mbid }: { target: FeedbackTarget; mbid: string }) =>
+			undoDiscoverFeedback(target, mbid),
 		effects: () => [recommendationsChanged(authStore.user?.id)],
-		onError: () => toastStore.show({ message: "Couldn't save that preference.", type: 'error' })
+		onError: () => toastStore.show({ message: "Couldn't undo that.", type: 'error' })
 	}));
 
-export const createUnhideDiscoveryV3Mutation = () =>
+export type TuningKindV3 = components['schemas']['TuningKind'];
+
+/** "Less from this": one of the caller's artists counts for less in their picks. */
+export const createLessFromSeedMutation = () =>
 	createAppMutation(() => ({
-		mutationFn: (releaseGroupMbid: string) =>
+		mutationFn: (artistMbid: string) =>
+			api.v3.POST(v3('/api/v3/discover/tunings'), {
+				kind: 'less_from_seed',
+				target: artistMbid
+			}),
+		effects: () => [tuningsChanged(authStore.user?.id)],
+		onError: () => toastStore.show({ message: "Couldn't save that.", type: 'error' })
+	}));
+
+/** "Not this source": turns one source off for the caller's picks, or on again. */
+export const createNotThisSourceMutation = () =>
+	createAppMutation(() => ({
+		mutationFn: async ({ source, on }: { source: string; on: boolean }) => {
+			if (on)
+				await api.v3.DELETE(
+					v3('/api/v3/discover/tunings/{kind}/{target}', {
+						path: { kind: 'not_this_source', target: source }
+					})
+				);
+			else
+				await api.v3.POST(v3('/api/v3/discover/tunings'), {
+					kind: 'not_this_source',
+					target: source
+				});
+		},
+		effects: () => [tuningsChanged(authStore.user?.id)],
+		onError: () => toastStore.show({ message: "Couldn't save that.", type: 'error' })
+	}));
+
+/**
+ * Takes back one way the caller tuned Discover, or with `group` the whole
+ * statement about a taste group that it is part of.
+ */
+export const createUndoTuningMutation = () =>
+	createAppMutation(() => ({
+		mutationFn: ({
+			kind,
+			target,
+			group = false
+		}: {
+			kind: TuningKindV3;
+			target: string;
+			group?: boolean;
+		}) =>
 			api.v3.DELETE(
-				v3('/api/v3/discover/queue/ignored/{release_group_mbid}', {
-					path: { release_group_mbid: releaseGroupMbid }
+				v3('/api/v3/discover/tunings/{kind}/{target}', {
+					path: { kind, target },
+					...(group ? { query: { group: true } } : {})
 				})
 			),
-		effects: () => [recommendationsChanged(authStore.user?.id)],
-		onError: () => toastStore.show({ message: "Couldn't un-hide that album.", type: 'error' })
+		effects: () => [tuningsChanged(authStore.user?.id)],
+		onError: () => toastStore.show({ message: "Couldn't undo that.", type: 'error' })
 	}));
 
-export const createRefreshDiscoverV3Mutation = () =>
-	createAppMutation(() => ({
-		mutationFn: () => api.v3.POST(v3('/api/v3/discover/refresh')),
-		effects: () => [discoverHomeChanged(authStore.user?.id)]
-	}));
+export type PickEventV3 = components['schemas']['DiscoverPickEventRequest'];
 
-export const createQueuePreviewV3Mutation = () =>
+/**
+ * Tells the pick record what the person saw happen to a pick: shown, its
+ * sample started, or its album opened from the card. A sample marks the
+ * pick heard on the week; nothing on the page waits on it.
+ */
+export const createPickEventMutation = () =>
 	createAppMutation(() => ({
 		retry: false,
-		effects: () => [],
-		mutationFn: ({ mbid, signal }: { mbid: string; signal: AbortSignal }) =>
-			api.v3.POST(
-				v3('/api/v3/discover/queue/preview/{release_group_mbid}', {
-					path: { release_group_mbid: mbid }
-				}),
-				undefined,
-				{
-					signal
-				}
-			)
+		effects: (_, { event }) => (event === 'sampled' ? [pickHeard(authStore.user?.id)] : []),
+		mutationFn: (event: PickEventV3) => api.v3.POST(v3('/api/v3/discover/picks/events'), event)
 	}));
 
 // Sweep only what the API result says changed:

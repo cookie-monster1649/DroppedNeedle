@@ -25,6 +25,8 @@ use crate::artwork::ArtistImageCandidate;
 use crate::artwork::cache::ImageCredit;
 use crate::artwork::warm::WarmTargets;
 use crate::collections::state::AutoDownloadState;
+use crate::discover::facts::MeteredSource;
+use droppedneedle_kernel::runtime_config::sections::MbSourceMode;
 
 /// Most discography pages fetched per artist.
 const MAX_RELEASE_GROUP_PAGES: u32 = 10;
@@ -69,7 +71,7 @@ pub struct ArtistDetail {
 impl ArtistDetail {
     fn from_wire(artist: MbArtist) -> Self {
         let mut tags: Vec<_> = artist.tags.iter().collect();
-        tags.sort_by(|left, right| right.count.unwrap_or(0).cmp(&left.count.unwrap_or(0)));
+        tags.sort_by_key(|left| std::cmp::Reverse(left.count.unwrap_or(0)));
         let mut seen = HashSet::new();
         let tags = tags
             .into_iter()
@@ -137,6 +139,11 @@ pub struct ReleaseGroupItem {
     pub first_release_date: Option<String>,
     /// Credited artist name, for "more by" rows.
     pub artist_name: Option<String>,
+    /// MusicBrainz ids of every credited artist, in credit order. Empty
+    /// when not known: lists kept before these were read, and groups found
+    /// through the artist's releases.
+    #[serde(default)]
+    pub credited_artist_mbids: Vec<String>,
 }
 
 impl ReleaseGroupItem {
@@ -145,6 +152,11 @@ impl ReleaseGroupItem {
             .artist_credit
             .first()
             .map(|_| mapping::first_credit(&group.artist_credit).0);
+        let credited_artist_mbids = group
+            .artist_credit
+            .iter()
+            .map(|credit| credit.artist.id.to_ascii_lowercase())
+            .collect();
         Self {
             id: group.id,
             title: group.title,
@@ -152,6 +164,7 @@ impl ReleaseGroupItem {
             secondary_types: group.secondary_types,
             first_release_date: group.first_release_date,
             artist_name,
+            credited_artist_mbids,
         }
     }
 }
@@ -167,6 +180,10 @@ pub struct ReleaseGroupList {
     /// Release groups MusicBrainz lists for the artist, before filtering.
     #[serde(default)]
     pub total: u64,
+    /// Whether the walker is still fetching the rest. Such a list is never
+    /// stored.
+    #[serde(skip)]
+    pub walking: bool,
 }
 
 /// A discography split into the three sections the pages show, each
@@ -291,8 +308,9 @@ impl Catalog {
                         &["aliases", "tags", "url-rels"],
                         Criticality::IdentityCritical,
                     )
-                    .await
-                    .map_err(mb_error)?;
+                    .await;
+                catalog.count_page(priority).await;
+                let found = found.map_err(mb_error)?;
                 Ok(match found {
                     None => Fetched::Missing,
                     Some(lookup) => Fetched::Found(ArtistDetail::from_wire(lookup.entity)),
@@ -487,6 +505,24 @@ impl Catalog {
             .await
     }
 
+    /// Whether background MusicBrainz reads still have room under today's
+    /// ceiling. Only official MusicBrainz is metered; mirrors/BrainzMash
+    /// always have room.
+    pub(super) async fn has_background_mb_budget(&self) -> bool {
+        let official = self
+            .upstream()
+            .settings()
+            .musicbrainz()
+            .is_some_and(|settings| settings.source_mode == MbSourceMode::Official);
+        if !official {
+            return true;
+        }
+        crate::discover::facts::plan::room(self.facts())
+            .await
+            .unwrap_or(0)
+            > 0
+    }
+
     /// TheAudioDB images as a settled answer: `Some(None)` when AudioDB has
     /// none (or is off), `None` when it could not answer, so nothing was
     /// cached and the caller may ask again soon. AudioDB is asked at
@@ -502,6 +538,7 @@ impl Catalog {
             return Some(None);
         };
         let fallback = advanced.audiodb_name_search_fallback;
+        let catalog = self.clone();
         let (mbid, name) = (mbid.to_owned(), name.to_owned());
         let answer = self
             .upstream()
@@ -512,8 +549,31 @@ impl Catalog {
                 priority,
                 move |priority| async move {
                     let mut found = client.artist_by_mbid(&mbid, priority).await?;
-                    if found.is_none() && fallback && !name.is_empty() {
-                        found = client.search_artist(&name, priority).await?;
+                    if found.is_none() && fallback {
+                        let resolved_name = if !name.is_empty() {
+                            Some(name)
+                        } else if priority.is_user_facing()
+                            || catalog.has_background_mb_budget().await
+                        {
+                            match catalog.artist_detail(&mbid, priority).await {
+                                Ok(Some(detail)) if !detail.name.is_empty() => Some(detail.name),
+                                Ok(_) => None,
+                                Err(_) => {
+                                    return Err(ProviderError::Unavailable {
+                                        provider: droppedneedle_providers::audiodb::SOURCE,
+                                        retry_after: None,
+                                    });
+                                }
+                            }
+                        } else {
+                            return Err(ProviderError::Unavailable {
+                                provider: droppedneedle_providers::audiodb::SOURCE,
+                                retry_after: None,
+                            });
+                        };
+                        if let Some(resolved_name) = resolved_name {
+                            found = client.search_artist(&resolved_name, priority).await?;
+                        }
                     }
                     Ok::<_, ProviderError>(match found {
                         Some(artist) => Fetched::Found(ArtistImages {
@@ -606,13 +666,50 @@ impl Catalog {
         let fetched = self
             .cached(&key, BIOGRAPHY, priority, move |priority| async move {
                 let wiki = catalog.upstream().wikidata();
-                let description = match &detail.wiki_url {
-                    Some(url) => wiki.get_bio_extract(url, BIO_LANGUAGE, priority).await,
-                    None => Ok(None),
-                };
-                let image = match &detail.wikidata_id {
-                    Some(id) => wiki.get_artist_image(id, priority).await,
-                    None => Ok(None),
+                // When wiki_url points at the same Wikidata entity as wikidata_id,
+                // read sitelink and P18 claim in one EntityData round-trip instead
+                // of making a second wbgetclaims call.
+                let shared_qid = detail
+                    .wiki_url
+                    .as_deref()
+                    .and_then(droppedneedle_providers::wikidata::extract_wikidata_id)
+                    .filter(|qid| detail.wikidata_id.as_deref() == Some(qid.as_str()));
+                let (description, image) = if let Some(qid) = shared_qid {
+                    match wiki
+                        .entity_sitelink_and_image(&qid, BIO_LANGUAGE, priority)
+                        .await
+                    {
+                        Ok((title, maybe_p18)) => {
+                            let description = match title {
+                                Some(title) => {
+                                    wiki.wikipedia_extract(&title, BIO_LANGUAGE, priority).await
+                                }
+                                None => Ok(None),
+                            };
+                            let image = match maybe_p18 {
+                                Some(Some(filename)) => {
+                                    wiki.commons_image(&filename, priority).await
+                                }
+                                Some(None) => Ok(None),
+                                None => wiki.get_artist_image(&qid, priority).await,
+                            };
+                            (description, image)
+                        }
+                        Err(error) => {
+                            let image = wiki.get_artist_image(&qid, priority).await;
+                            (Err(error), image)
+                        }
+                    }
+                } else {
+                    let description = match &detail.wiki_url {
+                        Some(url) => wiki.get_bio_extract(url, BIO_LANGUAGE, priority).await,
+                        None => Ok(None),
+                    };
+                    let image = match &detail.wikidata_id {
+                        Some(id) => wiki.get_artist_image(id, priority).await,
+                        None => Ok(None),
+                    };
+                    (description, image)
                 };
                 let failed = description.is_err() || image.is_err();
                 if let Some(error) = description.as_ref().err().or(image.as_ref().err()) {
@@ -660,8 +757,9 @@ impl Catalog {
                         0,
                         Criticality::IdentityCritical,
                     )
-                    .await
-                    .map_err(mb_search_error)?;
+                    .await;
+                catalog.count_page(priority).await;
+                let page = page.map_err(mb_search_error)?;
                 if page.count == 0 && page.items.is_empty() {
                     return catalog.release_groups_of_releases(&artist, priority).await;
                 }
@@ -678,6 +776,7 @@ impl Catalog {
                         items,
                         complete: true,
                         total,
+                        walking: false,
                     }));
                 }
                 // The first page stands in, unstored, until the walker
@@ -687,11 +786,25 @@ impl Catalog {
                     items,
                     complete: false,
                     total,
+                    walking: true,
                 }))
             },
         )
         .await
         .map(Option::unwrap_or_default)
+    }
+
+    /// An artist's discography at `priority`, through the row the artist
+    /// page reads; `None` while the walker is still fetching a large one.
+    /// One found through the artist's releases answers its first page of
+    /// releases: no walker reads more of them.
+    pub(crate) async fn complete_release_groups(
+        &self,
+        mbid: &str,
+        priority: RequestPriority,
+    ) -> Result<Option<Vec<ReleaseGroupItem>>, CatalogError> {
+        let list = self.release_groups(mbid, priority).await?;
+        Ok((!list.walking).then_some(list.items))
     }
 
     /// The discography of an artist credited on no release group: the
@@ -707,8 +820,9 @@ impl Catalog {
         let (client, _) = self.upstream().musicbrainz(priority);
         let page = client
             .browse_artist_releases(artist, MAX_PAGE_LIMIT, 0, Criticality::IdentityCritical)
-            .await
-            .map_err(mb_search_error)?;
+            .await;
+        self.count_page(priority).await;
+        let page = page.map_err(mb_search_error)?;
         let complete = page.count <= page.releases.len() as u64;
         let mut seen = HashSet::new();
         let items: Vec<ReleaseGroupItem> = page
@@ -717,22 +831,43 @@ impl Catalog {
             .filter_map(|release| release.release_group)
             .filter(|group| seen.insert(group.id.to_ascii_lowercase()))
             .map(ReleaseGroupItem::from_wire)
+            // The artist is credited on the release, not on its group, so
+            // the group's credit reads as not known.
+            .map(|item| ReleaseGroupItem {
+                credited_artist_mbids: Vec::new(),
+                ..item
+            })
             .collect();
         let list = ReleaseGroupList {
             total: items.len() as u64,
             items,
             complete,
+            walking: false,
         };
-        Ok(if complete {
-            Fetched::Found(list)
-        } else {
-            Fetched::Partial(list)
-        })
+        // Cache the first page even when the artist has >100 release-level
+        // credits (no walker runs for releases, so leaving it unstored would
+        // re-fetch MusicBrainz on every visit).
+        Ok(Fetched::Found(list))
+    }
+
+    /// Count one discography page read at `priority` against Discover's
+    /// daily ceiling on background reads, while the official MusicBrainz
+    /// service answers them. A page a person waits on is not counted.
+    async fn count_page(&self, priority: RequestPriority) {
+        let official = self
+            .upstream()
+            .settings()
+            .musicbrainz()
+            .is_some_and(|settings| settings.source_mode == MbSourceMode::Official);
+        if official && !priority.is_user_facing() {
+            self.facts().count_read(MeteredSource::MusicBrainz, 1).await;
+        }
     }
 
     /// Fetch the rest of a large discography at background priority and
     /// cache the whole list. One walker per artist; a failure logs and
-    /// stores nothing, so the next visit tries again.
+    /// stores nothing, so the next visit tries again. Each page is counted
+    /// against Discover's daily ceiling.
     fn spawn_discography_walker(
         &self,
         artist: String,
@@ -789,8 +924,9 @@ impl Catalog {
                     offset,
                     Criticality::IdentityCritical,
                 )
-                .await
-                .map_err(mb_search_error)?;
+                .await;
+            self.count_page(RequestPriority::BackgroundSync).await;
+            let page = page.map_err(mb_search_error)?;
             if page.items.is_empty() {
                 break;
             }
@@ -806,6 +942,7 @@ impl Catalog {
             items,
             complete: true,
             total,
+            walking: false,
         };
         let bytes = serde_json::to_vec(&list)
             .map_err(|error| CatalogError::Internal(format!("discography encode: {error}")))?;

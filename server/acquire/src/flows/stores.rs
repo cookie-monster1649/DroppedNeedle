@@ -14,6 +14,7 @@ use rusqlite::{Connection, OptionalExtension, Params, params_from_iter};
 
 use super::sql;
 use crate::db::AcquireDb;
+use crate::held::store::HeldRows;
 use droppedneedle_kernel::db::statement::ListLen;
 use droppedneedle_kernel::db::{Db, DbError};
 use droppedneedle_kernel::runtime_config::sections::{DownloadPolicy, tier_rank};
@@ -303,10 +304,11 @@ impl UpgradeWorklist {
     /// than its back-off.
     pub async fn list_resting(&self, now: i64) -> Result<HashSet<String>, StoreFailure> {
         let mut resting: HashSet<String> = read(self.db.db(), "upgrades.held_groups", |conn| {
-            read_rows(conn, sql::HELD_GROUPS.text(), [], |row| row.get(0))
+            HeldRows::new(conn).open_albums()
         })
         .await?
         .into_iter()
+        .map(|(_, group)| group)
         .collect();
         let rows: Vec<(String, String, i64)> = read(self.db.db(), "upgrades.history", |conn| {
             read_rows(conn, sql::UPGRADE_HISTORY.text(), [], |row| {
@@ -439,6 +441,47 @@ impl LibraryPresence {
                 false
             }
         }
+    }
+
+    /// Subset of `mbids` held in the library, read in one database snapshot.
+    /// On a catalog read failure, logs and returns only the in-memory marks.
+    pub async fn owned_set(&self, mbids: &[String]) -> HashSet<String> {
+        let mut owned = HashSet::new();
+        let mut to_check = Vec::new();
+        {
+            let marked = self.mbids.lock().ok();
+            for mbid in mbids {
+                if marked.as_ref().is_some_and(|set| set.contains(mbid)) {
+                    owned.insert(mbid.clone());
+                } else {
+                    to_check.push(mbid.clone());
+                }
+            }
+        }
+        to_check.sort();
+        to_check.dedup();
+        if to_check.is_empty() {
+            return owned;
+        }
+        match self
+            .catalog
+            .read("acquire.edition.library_holds_many", move |conn| {
+                let mut found = Vec::new();
+                for mbid in to_check {
+                    if droppedneedle_library::identity::reads::group_owned(conn, mbid.trim())? {
+                        found.push(mbid);
+                    }
+                }
+                Ok::<_, DbError>(found)
+            })
+            .await
+        {
+            Ok(found) => owned.extend(found),
+            Err(error) => {
+                tracing::warn!(%error, "library presence batch unreadable");
+            }
+        }
+        owned
     }
 }
 

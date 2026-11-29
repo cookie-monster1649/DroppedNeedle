@@ -9,7 +9,12 @@ import {
 	libraryActivityChanged,
 	libraryOperationsChanged,
 	localChanged,
+	anyRequestChanged,
 	newReleasesChanged,
+	pendingApprovalsChanged,
+	playlistChanged,
+	playlistRequestStatesChanged,
+	playlistSyncChanged,
 	playlistsChanged,
 	requestsChanged,
 	searchJobChanged,
@@ -61,12 +66,17 @@ const albumOr = (title: string | undefined, fallback: string) => title || fallba
  * search jobs, cache sync and now-playing.
  */
 export const EVENT_TABLE: { [N in ServerEventName]: EventEntry<N> } = {
+	'stream.hello': {},
 	'activity.changed': {
 		handle: (data, { activity }) => activity.receive(data)
 	},
 	snapshot: {},
 	'downloads.changed': {
-		effects: (_, { userId }) => [downloadsChanged(userId), requestsChanged(userId)]
+		effects: (_, { userId }) => [
+			downloadsChanged(userId),
+			requestsChanged(userId),
+			playlistRequestStatesChanged()
+		]
 	},
 	'cache.sync': {},
 	wanted_new_candidates: {
@@ -97,6 +107,7 @@ export const EVENT_TABLE: { [N in ServerEventName]: EventEntry<N> } = {
 		})
 	},
 	request_imported: {
+		effects: (_, { userId }) => [requestsChanged(userId), playlistRequestStatesChanged()],
 		toast: (data) => ({
 			id: `request-imported:${data.event_id}`,
 			message: `${albumOr(data.album_title, 'An album')} is now in your library.`,
@@ -105,6 +116,14 @@ export const EVENT_TABLE: { [N in ServerEventName]: EventEntry<N> } = {
 	},
 	playlist_imported: {
 		effects: (_, { userId }) => [playlistsChanged(userId)]
+	},
+	playlist_sync_changed: {
+		effects: (data, { userId }) => [
+			playlistSyncChanged(userId, data.playlist_id),
+			playlistChanged(userId, data.playlist_id),
+			anyRequestChanged(),
+			pendingApprovalsChanged(userId)
+		]
 	},
 	drop_import_updated: {
 		effects: (_, { userId }) => [dropImportsChanged(userId)]
@@ -123,8 +142,21 @@ export const EVENT_TABLE: { [N in ServerEventName]: EventEntry<N> } = {
 	download_progress: {},
 	search_job_updated: {
 		effects: (data, { userId }) => [searchJobChanged(userId, data.job_id)]
+	},
+	requests_decided: {
+		effects: (_, { userId }) => [requestsChanged(userId), playlistRequestStatesChanged()],
+		toast: (data) => ({
+			id: `requests-decided:${data.event_id}`,
+			message: decidedMessage(data),
+			type: data.approved > 0 ? 'success' : 'info'
+		})
 	}
 };
+
+function decidedMessage(data: ServerEventData<'requests_decided'>): string {
+	const total = data.approved + data.rejected;
+	return `${data.name}: ${data.approved} of ${total} ${total === 1 ? 'album' : 'albums'} approved.`;
+}
 
 function mixMessage(data: ServerEventData<'personal_mix_refreshed'>): string {
 	if (data.skipped) {
@@ -336,8 +368,8 @@ export function createEventDispatcher(mux: MuxEventStream = muxEventStream) {
 		for (const listener of [...(live.get(name) ?? [])]) listener(data);
 	}
 
-	function reconnected(): void {
-		if (session) void applyEffects(...reconnectEffects(session));
+	function reconnected(stale = true): void {
+		if (session && stale) void applyEffects(...reconnectEffects(session));
 	}
 
 	function stop(): void {

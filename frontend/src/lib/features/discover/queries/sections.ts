@@ -1,10 +1,13 @@
 import type {
-	BecauseYouListenTo,
 	ChartSection,
+	DailyMix,
+	Gap,
+	NewReleaseSheet,
+	OwnShelves,
 	PageSection,
 	SectionKey,
+	SectionState,
 	SectionZone,
-	TopPicksSection,
 	WeeklyExploration
 } from './types';
 
@@ -31,22 +34,40 @@ export function shelfOf(sections: Sections, key: SectionKey): ChartSection | nul
 	return contentOf(sections, key, 'shelf')?.shelf ?? null;
 }
 
-/** A section of several shelves (Daily Mixes, radio). */
+/** A section of several shelves (radio). */
 export function shelvesOf(sections: Sections, key: SectionKey): ChartSection[] {
 	return contentOf(sections, key, 'shelves')?.shelves ?? [];
 }
 
-/** The "because you listen to" shelves. */
-export function becauseOf(sections: Sections): BecauseYouListenTo[] {
-	return contentOf(sections, 'because_you_listen_to', 'because')?.entries ?? [];
+/** The person's Daily Mixes, one for each of their tastes. */
+export function mixesOf(sections: Sections): DailyMix[] {
+	return contentOf(sections, 'daily_mixes', 'mixes')?.mixes ?? [];
 }
 
-/** Top Picks. */
-export function picksOf(sections: Sections): TopPicksSection | null {
-	return contentOf(sections, 'top_picks', 'picks')?.picks ?? null;
+/** New from your artists: the newest of the person's new releases. */
+export function newReleasesOf(sections: Sections): NewReleaseSheet | null {
+	return contentOf(sections, 'new_from_your_artists', 'new_releases')?.new_releases ?? null;
+}
+
+/** Gaps in artists you collect. */
+export function gapsOf(sections: Sections): Gap[] {
+	return contentOf(sections, 'gaps_in_your_artists', 'gaps')?.gaps ?? [];
+}
+
+/** From your shelves: the person's own albums in two lists. */
+export function ownShelvesOf(sections: Sections): OwnShelves | null {
+	return contentOf(sections, 'from_your_shelves', 'own_shelves')?.own_shelves ?? null;
 }
 
 /** The weekly exploration playlist. */
 export function weeklyOf(sections: Sections): WeeklyExploration | null {
 	return contentOf(sections, 'weekly_exploration', 'weekly')?.weekly ?? null;
+}
+
+/** How section `key` stands, when it is not plainly built. */
+export function stateOf(
+	states: SectionState[] | null | undefined,
+	key: SectionKey
+): SectionState | null {
+	return states?.find((state) => state.key === key) ?? null;
 }

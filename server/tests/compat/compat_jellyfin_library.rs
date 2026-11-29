@@ -1,8 +1,8 @@
 //! The Jellyfin wire contract over the whole app and a library its own
 //! scanner filled: gates and system routes, login, the query dialects of
 //! Finamp, Jellify and Manet, pictures, both favourite dialects, played
-//! markers, audio routes, PlaybackInfo, session reports, playlists and
-//! token transports.
+//! markers, audio routes, PlaybackInfo, session reports and how each
+//! playback ended, playlists and token transports.
 //!
 //! The rig is given no ffmpeg, so nothing transcodes and every answer is
 //! the same on a host with ffmpeg and one without. The transcoding rig is
@@ -19,7 +19,7 @@ use axum::http::{HeaderMap, StatusCode};
 use droppedneedle_auth::compat_auth::jellyfin::server_id;
 use serde_json::{Value, json};
 
-use crate::common::compat::{CompatApp, PLAYER, named};
+use crate::common::compat::{CompatApp, PLAYER, named, rest};
 use droppedneedle_compat::jellyfin::{Access, ROUTES, Verb};
 
 struct Reply {
@@ -707,6 +707,59 @@ async fn browse_query_dialects() {
     rig.stop().await;
 }
 
+/// Once sound analysis covers the library, Similar and both InstantMix
+/// routes answer the library's tracks that sound like the item, in a
+/// station's walking order: a track seeds itself, an album and an artist
+/// their tracks. Airbag sits at 0 degrees with the rest around it
+/// (Paranoid Android far off), so every seed walks the same way. An unknown
+/// id is still an empty result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn similar_and_instant_mix_answer_by_sound() {
+    let rig = CompatApp::start("jf-sound").await;
+    let auth = finamp(&rig.secret);
+    for (title, degrees) in [
+        ("Airbag", 0.0),
+        ("Teardrop", 5.0),
+        ("One", -6.0),
+        ("Song A", 10.0),
+        ("桃源へ", -12.0),
+        ("Paranoid Android", 60.0),
+    ] {
+        rig.plant_sound(title, degrees).await;
+    }
+    rig.set_sound_analysis(true).await;
+    let airbag = track_id(&rig, &auth, "Airbag").await;
+    let ok_computer = album_id(&rig, &auth, "OK Computer").await;
+    let radiohead = artist_id(&rig, &auth, "Radiohead").await;
+    let walked = ["Teardrop", "Song A", "One", "桃源へ"];
+    for uri in [
+        format!("/jellyfin/Items/{airbag}/Similar"),
+        format!("/jellyfin/Items/{airbag}/InstantMix?Limit=10"),
+        format!("/jellyfin/Items/{ok_computer}/InstantMix"),
+        format!("/jellyfin/Artists/{radiohead}/InstantMix"),
+    ] {
+        let page = json(&rig, &uri, &auth).await;
+        let got: Vec<&str> = page["Items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item["Name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(got, walked, "{uri}");
+    }
+    let limited = json(
+        &rig,
+        &format!("/jellyfin/Items/{airbag}/InstantMix?Limit=2"),
+        &auth,
+    )
+    .await;
+    assert_eq!(limited["Items"].as_array().map(Vec::len), Some(2));
+    let none = "f".repeat(32);
+    let empty = json(&rig, &format!("/jellyfin/Items/{none}/InstantMix"), &auth).await;
+    assert_eq!(empty["Items"], json!([]), "{empty}");
+    rig.stop().await;
+}
+
 /// An artist matched to MusicBrainz sends that id as `MusicBrainzArtist`,
 /// on the artist and on its tracks. (An album's ids are pinned by
 /// `an_album_sends_the_accepted_ids_else_its_tags`.)
@@ -1351,6 +1404,155 @@ async fn session_reports_drive_presence_and_scrobbles() {
     rig.stop().await;
 }
 
+/// The player's playback events, oldest first: (track, app, time heard,
+/// how it ended, whether it counted).
+fn playback_events(rig: &CompatApp) -> Vec<(String, String, i64, String, bool)> {
+    rig.app
+        .db()
+        .prepare(
+            "SELECT track_name, client, listened_ms, ended_by, counted \
+             FROM media_playback_events ORDER BY rowid",
+        )
+        .expect("events query")
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
+        .expect("events read")
+        .collect::<Result<_, _>>()
+        .expect("events decode")
+}
+
+/// A player app's stop records how the playback ended, beside what it
+/// did before and with the same answer:
+/// - Jellyfin: a stop at 30% is `stopped` at its position and counts no
+///   play, one at 95% is `finished` and counts the play, a failed stop is
+///   `failed` and counts nothing, a stop with no position is `unknown`
+///   and counts, as before, and a position past the track's end is held
+///   to its length;
+/// - Subsonic: a `reportPlayback` stop is recorded under the app,
+///   while one with `ignoreScrobble` and a `scrobble` call record nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_reports_record_how_each_playback_ended() {
+    let rig = CompatApp::start("jf-playback-events").await;
+    // Three minutes each, as the stops' run time says: the fixtures are
+    // under a second long.
+    rig.app
+        .seed("UPDATE local_tracks SET duration_seconds = 180.0")
+        .await;
+    let auth = finamp(&rig.secret);
+    let runtime = 1_800_000_000_i64;
+    for (name, body) in [
+        (
+            "Paranoid Android",
+            json!({"PositionTicks": 540_000_000_i64, "RunTimeTicks": runtime}),
+        ),
+        (
+            "One",
+            json!({"PositionTicks": 1_710_000_000_i64, "RunTimeTicks": runtime}),
+        ),
+        (
+            "Teardrop",
+            json!({"Failed": true, "PositionTicks": 100_000_000_i64}),
+        ),
+        ("Song A", json!({})),
+        ("Airbag", json!({"PositionTicks": 3_000_000_000_i64})),
+    ] {
+        let mut body = body;
+        body["ItemId"] = json!(track_id(&rig, &auth, name).await);
+        let stopped = send(
+            &rig,
+            "POST",
+            "/jellyfin/Sessions/Playing/Stopped",
+            Some(&auth),
+            Some(body),
+        )
+        .await;
+        assert_eq!(stopped.bare(), (204, 0), "{name}");
+    }
+    let event = |name: &str, client: &str, heard: i64, ended_by: &str, counted: bool| {
+        (
+            name.to_owned(),
+            client.to_owned(),
+            heard,
+            ended_by.to_owned(),
+            counted,
+        )
+    };
+    assert_eq!(
+        playback_events(&rig),
+        [
+            event("Paranoid Android", "jellyfin", 54_000, "stopped", false),
+            event("One", "jellyfin", 171_000, "finished", true),
+            event("Teardrop", "jellyfin", 10_000, "failed", false),
+            event("Song A", "jellyfin", 0, "unknown", true),
+            event("Airbag", "jellyfin", 180_000, "finished", true),
+        ]
+    );
+    let played = |name: &'static str| {
+        let rig = &rig;
+        let auth = auth.clone();
+        async move { play_count(rig, &auth, &track_id(rig, &auth, name).await).await }
+    };
+    for (name, plays) in [
+        ("Paranoid Android", 0),
+        ("One", 1),
+        ("Teardrop", 0),
+        ("Song A", 1),
+        ("Airbag", 1),
+    ] {
+        assert_eq!(played(name).await, plays, "{name}");
+    }
+
+    let subsonic = rig.subsonic_auth("events");
+    let ask = |call: String| {
+        let rig = &rig;
+        let subsonic = subsonic.clone();
+        async move {
+            let (status, body) = rig
+                .app
+                .call_through_busy("GET", &rest(&call, &subsonic), &[], None)
+                .await;
+            assert_eq!(status, StatusCode::OK, "{call}: {body}");
+            assert_eq!(
+                body["subsonic-response"]["status"],
+                json!("ok"),
+                "{call}: {body}"
+            );
+            body
+        }
+    };
+    let found = ask("search3?query=Airbag".to_owned()).await;
+    let airbag = named(
+        &found["subsonic-response"]["searchResult3"]["song"],
+        "title",
+        "Airbag",
+    )["id"]
+        .as_str()
+        .expect("song id")
+        .to_owned();
+    let stop = |ignore: bool| {
+        format!(
+            "reportPlayback?mediaId={airbag}&mediaType=song&positionMs=0&state=stopped\
+             &ignoreScrobble={ignore}"
+        )
+    };
+    ask(stop(true)).await;
+    ask(format!("scrobble?id={airbag}&submission=true")).await;
+    assert_eq!(playback_events(&rig).len(), 5, "neither records an event");
+    ask(stop(false)).await;
+    assert_eq!(
+        playback_events(&rig)[5],
+        event("Airbag", "subsonic", 0, "stopped", true)
+    );
+    rig.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn playlists_create_add_move_remove() {
     let rig = CompatApp::start("jf-playlists").await;
@@ -1960,5 +2162,174 @@ async fn a_private_playlist_answers_only_its_owner() {
     );
     assert_eq!(get(&rig, &uri, Some(&carol)).await.bare(), (404, 0));
     assert_eq!(json(&rig, &uri, &auth).await["Name"], "Mine");
+    rig.stop().await;
+}
+
+/// No Jellyfin list answers more than 20,000 items, whatever its `Limit`
+/// says, and its total still counts every match, so an app that pages gets
+/// the rest. A scoped list asked for everything with `Limit=0` (an album
+/// artist's tracks) stops at the same cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_stops_at_the_cap_and_counts_every_match() {
+    const TRACKS: usize = 20_001;
+    let rig = CompatApp::unscanned("jf-list-cap").await;
+    // One album artist with a hundred tracks to an album: an album's
+    // credit counts are worked out again for each track added to it.
+    rig.app
+        .seed(format!(
+            "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, \
+             updated_at) VALUES ('art-big', 'Big Band', 'big band', 'group', 1, 1); \
+             INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, \
+             album_artist_name, album_artist_name_folded, album_artist_id, year, \
+             grouping_source, created_at, updated_at) \
+             WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n \
+             WHERE i < {TRACKS} / 100) \
+             SELECT printf('alb-%03d', i), 'root', printf('big-%03d', i), \
+             printf('Volume %03d', i), printf('volume %03d', i), 'Big Band', 'big band', \
+             'art-big', 2000, 'automatic', 1, 1 FROM n; \
+             INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, \
+             path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, \
+             artist_name, artist_name_folded, album_title, album_title_folded, \
+             album_artist_name, album_artist_name_folded, track_number, duration_seconds, \
+             file_format, ingest_source, imported_at, membership_source) \
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {TRACKS}) \
+             SELECT printf('trk-%05d', i), printf('alb-%03d', i / 100), 'root', \
+             printf('/music/big/%05d.flac', i), printf('big/%05d.flac', i), \
+             printf('h%05d', i), 1000, 1, 'r1', printf('Track %05d', i), \
+             printf('track %05d', i), 'Big Band', 'big band', printf('Volume %03d', i / 100), \
+             printf('volume %03d', i / 100), 'Big Band', 'big band', i % 100 + 1, 60.0, \
+             'flac', 'scan', i, 'automatic' FROM n; \
+             INSERT INTO local_track_artists (local_track_id, position, local_artist_id, role) \
+             SELECT id, 0, 'art-big', 'main' FROM local_tracks WHERE id LIKE 'trk-%';"
+        ))
+        .await;
+    rig.jellyfin_ids_caught_up().await;
+    let auth = finamp(&rig.secret);
+    let items = |page: &Value| page["Items"].as_array().expect("item list").len();
+
+    let asked_for_all = json(
+        &rig,
+        "/jellyfin/Items?IncludeItemTypes=Audio&Recursive=true&Limit=1000000",
+        &auth,
+    )
+    .await;
+    assert_eq!(items(&asked_for_all), 20_000);
+    assert_eq!(asked_for_all["TotalRecordCount"], TRACKS);
+
+    let rest = json(
+        &rig,
+        "/jellyfin/Items?IncludeItemTypes=Audio&Recursive=true&StartIndex=20000&Limit=100",
+        &auth,
+    )
+    .await;
+    assert_eq!(items(&rest), 1);
+    assert_eq!(rest["Items"][0]["Name"], "Track 20001");
+    assert_eq!(rest["TotalRecordCount"], TRACKS);
+
+    let band = artist_id(&rig, &auth, "Big Band").await;
+    let everything = json(
+        &rig,
+        &format!(
+            "/jellyfin/Items?IncludeItemTypes=Audio&Recursive=true&Limit=0&AlbumArtistIds={band}"
+        ),
+        &auth,
+    )
+    .await;
+    assert_eq!(items(&everything), 20_000);
+    assert_eq!(everything["TotalRecordCount"], TRACKS);
+    rig.stop().await;
+}
+
+/// Finamp's "Download library" sends no `Limit`, and Jellyfin then answers
+/// every match: its album and artist calls under the library view, and
+/// its `Ids` batches, get every item, not the first 100. A list under an
+/// artist still gets 100. Its call for
+/// loose tracks (`Recursive=false` under the library view) answers none,
+/// as only artists sit there in Jellyfin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finamps_library_download_gets_every_item() {
+    const ALBUMS: usize = 150;
+    let rig = CompatApp::unscanned("jf-finamp-download").await;
+    rig.app
+        .seed(format!(
+            "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, \
+             updated_at) \
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {ALBUMS}) \
+             SELECT printf('art-%03d', i), printf('Band %03d', i), printf('band %03d', i), \
+             'group', 1, 1 FROM n; \
+             INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, \
+             album_artist_name, album_artist_name_folded, album_artist_id, year, \
+             grouping_source, created_at, updated_at) \
+             SELECT printf('alb-%03d', substr(id, 5)), 'root', printf('key-%s', id), \
+             printf('Album %s', substr(id, 5)), printf('album %s', substr(id, 5)), \
+             display_name, folded_name, id, 2000, 'automatic', 1, 1 FROM local_artists \
+             WHERE id LIKE 'art-%'; \
+             INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, \
+             path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, \
+             artist_name, artist_name_folded, album_title, album_title_folded, \
+             album_artist_name, album_artist_name_folded, track_number, duration_seconds, \
+             file_format, ingest_source, imported_at, membership_source) \
+             SELECT printf('trk-%s', substr(id, 5)), id, 'root', \
+             printf('/music/%s/01.flac', id), printf('%s/01.flac', id), printf('h-%s', id), \
+             1000, 1, 'r1', 'Song', 'song', album_artist_name, album_artist_name_folded, \
+             title, title_folded, album_artist_name, album_artist_name_folded, 1, 60.0, \
+             'flac', 'scan', 1, 'automatic' FROM local_albums WHERE id LIKE 'alb-%'; \
+             INSERT INTO local_track_artists (local_track_id, position, local_artist_id, role) \
+             SELECT id, 0, printf('art-%s', substr(id, 5)), 'main' FROM local_tracks \
+             WHERE id LIKE 'trk-%';"
+        ))
+        .await;
+    rig.jellyfin_ids_caught_up().await;
+    let auth = finamp(&rig.secret);
+    let views = json(&rig, "/jellyfin/UserViews", &auth).await;
+    let library = views["Items"][0]["Id"]
+        .as_str()
+        .expect("view id")
+        .to_owned();
+    let user = &rig.user_id;
+    let listed = |kind: &str, recursive: &str| {
+        format!(
+            "/jellyfin/Users/{user}/Items?ParentId={library}&IncludeItemTypes={kind}\
+             &Recursive={recursive}"
+        )
+    };
+    let items = |page: &Value| page["Items"].as_array().expect("item list").clone();
+
+    let albums = json(&rig, &listed("MusicAlbum", "true"), &auth).await;
+    assert_eq!(items(&albums).len(), ALBUMS);
+    assert_eq!(albums["TotalRecordCount"], ALBUMS);
+
+    let ids = items(&albums)
+        .iter()
+        .map(|album| album["Id"].as_str().expect("album id").to_owned())
+        .collect::<Vec<_>>()
+        .join(",");
+    let batch = json(&rig, &format!("/jellyfin/Items?Ids={ids}"), &auth).await;
+    assert_eq!(items(&batch).len(), ALBUMS);
+
+    let artists = json(&rig, &listed("MusicArtist", "true"), &auth).await;
+    assert!(
+        items(&artists).len() > 100,
+        "{}",
+        artists["TotalRecordCount"]
+    );
+
+    // A parent the list does not narrow by (an artist, as Music Assistant
+    // sends for an artist's albums) keeps the page of 100.
+    let artist = items(&artists)[0]["Id"]
+        .as_str()
+        .expect("artist id")
+        .to_owned();
+    let under_artist = json(
+        &rig,
+        &format!("/jellyfin/Users/{user}/Items?ParentId={artist}&IncludeItemTypes=MusicAlbum"),
+        &auth,
+    )
+    .await;
+    assert_eq!(items(&under_artist).len(), 100);
+
+    let loose = json(&rig, &listed("Audio", "false"), &auth).await;
+    assert_eq!(items(&loose).len(), 0);
+    assert_eq!(loose["TotalRecordCount"], 0);
     rig.stop().await;
 }

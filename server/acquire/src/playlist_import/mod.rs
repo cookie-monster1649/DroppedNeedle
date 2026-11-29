@@ -1380,7 +1380,7 @@ fn pick_editions(carried: &[Vec<String>]) -> Vec<String> {
         }
     }
     // A stable sort keeps the first listed ahead in a tie.
-    votes.sort_by(|a, b| b.1.cmp(&a.1));
+    votes.sort_by_key(|vote| std::cmp::Reverse(vote.1));
     votes.into_iter().map(|(edition, _)| edition).collect()
 }
 

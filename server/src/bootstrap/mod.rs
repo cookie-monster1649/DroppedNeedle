@@ -17,9 +17,9 @@ mod outbound;
 pub mod platform;
 mod serve;
 mod setup_code;
-pub(crate) mod sql;
 pub mod upgrade_progress;
 
+use droppedneedle_kernel::problems_ring::RecentProblems;
 use std::{fmt::Display, future::Future, sync::Arc, time::Duration};
 
 use axum::Router;
@@ -86,7 +86,9 @@ use droppedneedle_kernel::{
     runtime_config::crypto::CryptoError,
 };
 use droppedneedle_library::wiring::{LibraryServices, LibrarySetup};
+use droppedneedle_media::history::{HistoryParts, HistoryStore};
 use droppedneedle_media::playback::listening::ListeningStore;
+use droppedneedle_media::playback::sqlite::PlaybackStore;
 use droppedneedle_media::{
     MediaSetup,
     remotes::{
@@ -256,6 +258,7 @@ pub async fn run(
     config: AppConfig,
     outbound: Outbound,
     tool: ToolCommand,
+    recent: RecentProblems,
     signal: impl Future<Output = ()> + Send + 'static,
 ) -> Result<Stopped, BootError> {
     // One signal for both servers, so a stop between them is not lost.
@@ -282,7 +285,7 @@ pub async fn run(
             }
         }
     };
-    let built = build_on(config, outbound, lock, code).await?;
+    let built = build_on(config, outbound, lock, code, recent).await?;
     Ok(serve(listener, built.router, built.background, signal).await)
 }
 
@@ -297,7 +300,8 @@ pub async fn build(config: AppConfig) -> Result<(Router, Background), BootError>
 /// Build the production graph and start its background work, reaching
 /// every outside service with an address fixed in code at the one
 /// `outbound` gives. A v2 folder, or one an upgrade left halfway, is
-/// refused.
+/// refused. Its recent problems ring is a new one that no subscriber
+/// feeds: a test that wants it filled installs its layer.
 pub async fn build_with(config: AppConfig, outbound: Outbound) -> Result<Built, BootError> {
     let lock = match claim(&config).await? {
         Claimed::App(lock) => lock,
@@ -308,17 +312,19 @@ pub async fn build_with(config: AppConfig, outbound: Outbound) -> Result<Built, 
             interrupted: true, ..
         } => return Err(BootRefusal::Interrupted.into()),
     };
-    build_on(config, outbound, lock, None).await
+    build_on(config, outbound, lock, None, RecentProblems::new()).await
 }
 
 /// [`build_with`] under `data_lock`, both of a server's locks. `setup_seed`
 /// is upgrade mode's unused sign-in code, which first-admin setup asks for
-/// when it needs a code at all.
+/// when it needs a code at all. `recent` is the ring the log's subscriber
+/// feeds, which the admin's recent problems read.
 pub(crate) async fn build_on(
     config: AppConfig,
     outbound: Outbound,
     data_lock: DataLock,
     setup_seed: Option<OneTimeCode>,
+    recent: RecentProblems,
 ) -> Result<Built, BootError> {
     // The key, the database, the supervisor, the settings and the one
     // event hub: every bundle below publishes into it from the moment it
@@ -372,7 +378,7 @@ pub(crate) async fn build_on(
         prod_auth,
         &providers,
         Arc::new(ConfiguredPlexServer::new(
-            http.shared().clone(),
+            http.same_host_redirects().clone(),
             config_store.live(),
             InstallIds::new(config_store.clone()),
         )),
@@ -383,6 +389,31 @@ pub(crate) async fn build_on(
     // The one listening store: discovery, wrapped, the Weekly Mix,
     // playback reporting and the listening settings all hold it.
     let listening = ListeningStore::new(db.clone(), crypto.clone(), p.clock.clone());
+    // The one playback store: media reports and scrobbles through it, and
+    // Discover's forget removes how a person's plays ended through it.
+    let playback = Arc::new(PlaybackStore::new(
+        db.clone(),
+        p.ids.clone(),
+        listening.clone(),
+        queues.queue().clone(),
+    ));
+    // Discover's kept facts and its count of background reads, which a
+    // person's ListenBrainz history reads draw on too.
+    let kept_facts =
+        droppedneedle_catalog::discover::facts::KeptFacts::new(db.clone(), p.clock.clone());
+    // The one listening history store: uploads land through the media
+    // routes, a link imports through ListenBrainz's export, its jobs read
+    // them in and keep them current, and Discover's forget removes them.
+    let history = Arc::new(HistoryStore::new(
+        p,
+        HistoryParts {
+            jobs: queues.queue().clone(),
+            job_clock: queues.clock(),
+            listening: listening.clone(),
+            listenbrainz: providers.listenbrainz.clone(),
+            budget: Arc::new(kept_facts.clone()),
+        },
+    ));
     // Read live so turning ListenBrainz, Last.fm or lyrics on or off takes effect
     // at once.
     let lyrics = OnlineLyrics::new(&providers, config_store.live());
@@ -397,7 +428,7 @@ pub(crate) async fn build_on(
     let catalog_inputs = CatalogInputs {
         covers_dir: config.cache_dir.join("covers"),
         cover_cache_max_bytes: config.cover_cache_max_bytes,
-        http: http.shared().clone(),
+        http: http.same_host_redirects().clone(),
         providers: providers.clone(),
         listening: listening.clone(),
         youtube_quota_path: config.cache_dir.join(QUOTA_FILE_NAME),
@@ -408,8 +439,12 @@ pub(crate) async fn build_on(
     let local = LocalCatalog::new(db.clone());
     let collections_db = CollectionsDb::new(db.clone(), p.clock.clone());
     let collections = Stores::new(&collections_db);
-    let collections_state =
-        CollectionsState::over(collections_db, collections.clone(), local.clone());
+    let collections_state = CollectionsState::over(
+        collections_db,
+        collections.clone(),
+        local.clone(),
+        queues.queue().clone(),
+    );
     // The artist and album pages, with the follow state, plugin purchase
     // links and details. The artwork service names artist images through
     // it, and the library plans covers through that service.
@@ -426,6 +461,7 @@ pub(crate) async fn build_on(
             purchase_links: Arc::new(PluginPurchaseLinks(plugin_host.clone())),
             details: Arc::new(PluginDetailsSource(plugin_host.clone())),
             cover_warm: cover_warm.clone(),
+            facts: kept_facts,
         },
     );
     let artwork = droppedneedle_catalog::wiring::artwork(p, &catalog_inputs, catalog.clone());
@@ -498,6 +534,10 @@ pub(crate) async fn build_on(
             library_files: LibraryFiles::new(db.clone(), library.core.root_source()),
             download_readiness: Arc::new(acquire.readiness.clone()),
             cover_warm,
+            jobs: queues.queue().clone(),
+            playback: playback.clone(),
+            history: history.clone(),
+            sound: library.sound.search().clone(),
         },
     );
     // Your Weekly Mix: one builder behind the refresh route, the daily
@@ -516,13 +556,140 @@ pub(crate) async fn build_on(
         outbound.ffmpeg.clone(),
         &providers,
         mix_hooks.clone(),
-        listening.clone(),
-        queues.queue().clone(),
+        playback,
         queues.clock(),
+        history,
     )
     .map_err(stage("media setup"))?;
     // Startup recovery before serving traffic. Re-running after a clean
     // shutdown is a no-op: nothing destructive repeats.
+    run_startup_recovery(&acquire, &library_services).await?;
+    let compat = CompatSetup::build(CompatDeps::over_reads(
+        p,
+        auth.users.clone(),
+        media.playback.clone(),
+        media.stream.engine.clone(),
+        library.scans.clone(),
+        &catalog_setup,
+        library.sound.clone(),
+    ));
+    let concerts = droppedneedle_catalog::concerts::ConcertsSetup::from_platform(p, &providers);
+    let precache_sources = jobs::catalog_precache(&catalog_setup, config_store, listening.clone());
+    let handlers = build_job_handlers(
+        p,
+        &media,
+        &library,
+        &catalog_setup,
+        &acquire,
+        cover_warm_jobs,
+        album_cleanup,
+    );
+    let jobs = JobsSetup::build(
+        p,
+        jobs::LoopBackends {
+            checkpoint: runtime.checkpoint().clone(),
+            media: media.jobs(p),
+            watcher: concerts.sweep(),
+            precache_sources,
+            mixer: mix_hooks,
+            demand: Arc::new(droppedneedle_catalog::discover::demand::ContentDemand(
+                catalog_setup.discover.content.clone(),
+            )),
+        },
+        queues,
+        scans.clone(),
+        handlers,
+    );
+    let appearance = AppearanceStore::new(db.clone(), p.clock.clone());
+    let disk = crate::admin::disk::disk_watch(p);
+    let admin = AdminSetup::new(
+        auth.users.clone(),
+        acquire.requests.quota.clone(),
+        providers.clone(),
+        db.clone(),
+        runtime.backups().clone(),
+        runtime.checkpoint().clone(),
+        supervisor.clone(),
+        jobs.precache_trigger(),
+        covers,
+        appearance.clone(),
+        disk.clone(),
+        recent,
+    );
+    let settings = build_settings_and_effects(
+        p,
+        supervisor,
+        &outbound,
+        &library,
+        &providers,
+        &auth,
+        &catalog_setup,
+        &acquire,
+        &jobs,
+        appearance,
+    );
+    let plugins = PluginsSetup::build(p, plugin_host, plugin_ticks, providers.github_repos.clone());
+    plugins.sync_ticks().await;
+
+    // Attribution and scrobble drains: they deliver what is queued and end
+    // on the stop, or once the app drops its queue handles.
+    supervisor
+        .one_shot(droppedneedle_media::MEDIA_WORKERS, move |ctx| async move {
+            media_workers.run(ctx.token().clone()).await;
+            Ok(())
+        })
+        .map_err(|error| stage("media workers")(error.to_string()))?;
+
+    let grace = config.shutdown_grace;
+    // Every publishing bundle took the hub when it was built, so what the
+    // loops started above (plugin sync, settings effects, media drains)
+    // and the ones started below publish reaches open streams.
+    let setup = Arc::new(crate::setup::SetupFinder::new(
+        http.lan_probe().clone(),
+        outbound.setup_candidates.clone(),
+        outbound.setup_mounts.clone(),
+        acquire.setup_folders.clone(),
+        db.clone(),
+        config_store.live(),
+    ));
+    let state = AppState::new(
+        p.ids.clone(),
+        config.clone(),
+        auth,
+        catalog_setup,
+        media,
+        acquire,
+        library_services,
+        compat,
+        admin,
+        settings,
+        setup,
+        jobs.clone(),
+        plugins,
+        concerts,
+        events.clone(),
+    );
+    spawn_background_loops(p, supervisor, &state, &jobs, &providers, &runtime, disk)?;
+
+    let router = create_app_with_web(state.clone(), web);
+    Ok(Built {
+        router,
+        state,
+        background: Background::new(
+            grace,
+            supervisor.clone(),
+            events.clone(),
+            runtime,
+            cache_db,
+            data_lock,
+        ),
+    })
+}
+
+async fn run_startup_recovery(
+    acquire: &AcquireSetup,
+    library_services: &LibraryServices,
+) -> Result<(), BootError> {
     let recovery = wait_out_busy(
         "acquire recovery",
         droppedneedle_acquire::wiring::RecoveryError::is_busy,
@@ -542,14 +709,6 @@ pub(crate) async fn build_on(
         publish_bundles = library_recovery.publish_recoveries.len(),
         "library recovery complete"
     );
-    let compat = CompatSetup::build(CompatDeps::over_reads(
-        p,
-        auth.users.clone(),
-        media.playback.clone(),
-        media.stream.engine.clone(),
-        library.scans.clone(),
-        &catalog_setup,
-    ));
     // Durable quota overrides back into the live ledger. A failure warns
     // instead of stopping the boot; the admin can re-save.
     match wait_out_busy(
@@ -562,16 +721,24 @@ pub(crate) async fn build_on(
         Ok(loaded) => tracing::info!(loaded, "quota overrides reloaded"),
         Err(error) => tracing::warn!(%error, "quota overrides failed to reload; defaults apply"),
     }
-    let concerts = droppedneedle_catalog::concerts::ConcertsSetup::from_platform(p, &providers);
-    let precache_sources = jobs::catalog_precache(&catalog_setup, config_store, listening.clone());
-    let playlist_links = catalog_setup.collections.clone();
-    // Every kind that can be enqueued, so none waits with nothing to run
-    // it. Library Management queues the media-server rescans after a run,
-    // sent through media's connection resolver; pages queue their image
-    // warms, run through the artwork service.
-    let handlers = media
+    Ok(())
+}
+
+/// Every durable job kind that can be enqueued, so none waits with nothing to
+/// run it.
+fn build_job_handlers(
+    p: &Platform,
+    media: &MediaSetup,
+    library: &LibrarySetup,
+    catalog_setup: &CatalogSetup,
+    acquire: &AcquireSetup,
+    cover_warm_jobs: Arc<droppedneedle_catalog::artwork::warm::CoverWarmJobs>,
+    album_cleanup: Arc<AcquireAlbumCleanup>,
+) -> Handlers {
+    media
         .scrobble_jobs()
         .into_iter()
+        .chain(media.history_jobs())
         .fold(Handlers::default(), |handlers, (spec, handler)| {
             handlers.with(spec, handler)
         })
@@ -579,8 +746,8 @@ pub(crate) async fn build_on(
             droppedneedle_media::remotes::refresh::SPEC,
             Arc::new(droppedneedle_media::remotes::refresh::RefreshJobs::new(
                 media.remotes.service.resolver().clone(),
-                http.shared().clone(),
-                config_store.live(),
+                p.http.same_host_redirects().clone(),
+                p.settings.live(),
             )),
         )
         .with(
@@ -593,44 +760,78 @@ pub(crate) async fn build_on(
         )
         .with(droppedneedle_catalog::artwork::warm::SPEC, cover_warm_jobs)
         .with(
+            droppedneedle_catalog::discover::record::outcomes::SPEC,
+            Arc::new(
+                droppedneedle_catalog::discover::record::outcomes::OutcomeJobs::new(
+                    p.db.clone(),
+                    p.clock.clone(),
+                ),
+            ),
+        )
+        .with(
+            droppedneedle_catalog::discover::facts::job::SPEC,
+            catalog_setup.discover.facts.clone(),
+        )
+        .with(
+            droppedneedle_catalog::discover::listening::fresh::SPEC,
+            catalog_setup.discover.fresh.clone(),
+        )
+        .with(
+            droppedneedle_catalog::discover::engine::jobs::SPEC,
+            catalog_setup.discover.taste.clone(),
+        )
+        .with(
+            droppedneedle_catalog::discover::engine::pool::SPEC,
+            catalog_setup.discover.pool.clone(),
+        )
+        .with(
+            droppedneedle_catalog::discover::engine::weekly::SPEC,
+            catalog_setup.discover.weekly.clone(),
+        )
+        .with(
+            droppedneedle_catalog::discover::mixes::SPEC,
+            catalog_setup.discover.mixes.clone(),
+        )
+        .with(
+            droppedneedle_catalog::discover::engine::app_lists::SPEC,
+            catalog_setup.discover.app_lists.clone(),
+        )
+        .with(
             droppedneedle_acquire::imports::jobs::SPEC,
             acquire.spotify_import_jobs.clone(),
         )
-        .with(library_removal::SPEC, album_cleanup);
-    let jobs = JobsSetup::build(
-        p,
-        jobs::LoopBackends {
-            checkpoint: runtime.checkpoint().clone(),
-            media: media.jobs(p),
-            watcher: concerts.sweep(),
-            precache_sources,
-            mixer: mix_hooks,
-            demand: Arc::new(droppedneedle_catalog::discover::demand::ContentDemand(
-                catalog_setup.discover.content.clone(),
-            )),
-        },
-        queues,
-        scans.clone(),
-        handlers,
-    );
-    let appearance = AppearanceStore::new(db.clone(), p.clock.clone());
-    let admin = AdminSetup::new(
-        auth.users.clone(),
-        acquire.requests.quota.clone(),
-        providers.clone(),
-        db.clone(),
-        runtime.backups().clone(),
-        runtime.checkpoint().clone(),
-        jobs.precache_trigger(),
-        covers,
-        appearance.clone(),
-    );
+        .with(
+            droppedneedle_catalog::collections::identify_job::SPEC,
+            acquire.playlist_identify_jobs.clone(),
+        )
+        .with(
+            droppedneedle_catalog::collections::rotation::job::SPEC,
+            droppedneedle_catalog::collections::rotation::job::RefreshJobs::new(
+                catalog_setup.collections.clone(),
+            ),
+        )
+        .with(library_removal::SPEC, album_cleanup)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_settings_and_effects(
+    p: &Platform,
+    supervisor: &droppedneedle_kernel::jobs::Supervisor,
+    outbound: &Outbound,
+    library: &LibrarySetup,
+    providers: &Arc<Providers>,
+    auth: &AuthSetup,
+    catalog_setup: &CatalogSetup,
+    acquire: &AcquireSetup,
+    jobs: &JobsSetup,
+    appearance: AppearanceStore,
+) -> SettingsSetup {
     let download_worker = acquire.worker.clone();
     let roots_library = library.scans.clone();
     // Each section's declared effects run after every committed change to
     // it, whoever saved it; settings routes wait for them before answering.
     let (effects, effects_runner) = Effects::new(
-        config_store.clone(),
+        p.settings.clone(),
         Arc::new(LiveSaveEffects::new(
             jobs.events_kick(),
             Arc::new(move || download_worker.wake()),
@@ -646,48 +847,29 @@ pub(crate) async fn build_on(
     {
         tracing::warn!("the settings effects loop was already running");
     }
-    let settings = SettingsSetup::build(
+    SettingsSetup::build(
         p,
         effects,
-        &outbound,
+        outbound,
         library.management_settings.clone(),
-        SettingsSetup::live_probes(p, &providers),
+        SettingsSetup::live_probes(p, providers),
         auth.users.lastfm.clone(),
         library.bins.clone(),
         appearance,
-    );
-    let plugins = PluginsSetup::build(p, plugin_host, plugin_ticks, providers.github_repos.clone());
-    plugins.sync_ticks().await;
+        acquire.deemix.clone(),
+        crate::settings::section_prefs::queue_through(catalog_setup.discover.due.clone()),
+    )
+}
 
-    // Attribution and scrobble drains: they deliver what is queued and end
-    // on the stop, or once the app drops its queue handles.
-    supervisor
-        .one_shot(droppedneedle_media::MEDIA_WORKERS, move |ctx| async move {
-            media_workers.run(ctx.token().clone()).await;
-            Ok(())
-        })
-        .map_err(|error| stage("media workers")(error.to_string()))?;
-
-    let grace = config.shutdown_grace;
-    // Every publishing bundle took the hub when it was built, so what the
-    // loops started above (plugin sync, settings effects, media drains)
-    // and the ones started below publish reaches open streams.
-    let state = AppState::new(
-        p.ids.clone(),
-        config.clone(),
-        auth,
-        catalog_setup,
-        media,
-        acquire,
-        library_services,
-        compat,
-        admin,
-        settings,
-        jobs.clone(),
-        plugins,
-        concerts,
-        events.clone(),
-    );
+fn spawn_background_loops(
+    p: &Platform,
+    supervisor: &droppedneedle_kernel::jobs::Supervisor,
+    state: &AppState,
+    jobs: &JobsSetup,
+    providers: &Arc<Providers>,
+    runtime: &droppedneedle_kernel::db::DbRuntime,
+    disk: droppedneedle_kernel::disk::DiskWatch,
+) -> Result<(), BootError> {
     state
         .acquire
         .spawn_loops(supervisor)
@@ -705,30 +887,32 @@ pub(crate) async fn build_on(
         .start_loops(supervisor)
         .map_err(|error| stage("catalog loops")(error.to_string()))?;
     // `activity.changed` and `downloads.changed` for every open stream.
-    droppedneedle_kernel::events::revisions::start(supervisor, events.clone(), db.clone())
+    droppedneedle_kernel::events::revisions::start(supervisor, p.events.clone(), p.db.clone())
         .map_err(|error| stage("event loops")(error.to_string()))?;
-    droppedneedle_kernel::events::downloads::start(supervisor, events.clone(), db.clone())
+    droppedneedle_kernel::events::downloads::start(supervisor, p.events.clone(), p.db.clone())
         .map_err(|error| stage("event loops")(error.to_string()))?;
     jobs.spawn_loops().map_err(stage("jobs loops"))?;
+    // Fork: the playlist linker.
+    droppedneedle_catalog::collections::linker::spawn_playlist_linker(
+        supervisor,
+        &state.catalog.collections,
+    )
+    .map_err(|_| stage("jobs loops")("the playlist linker is already running".to_owned()))?;
     jobs::spawn_provider_cache_sweep(supervisor, providers.cache.clone()).map_err(|_| {
         stage("jobs loops")("the provider cache sweep is already running".to_owned())
     })?;
-    droppedneedle_catalog::collections::linker::spawn_playlist_linker(supervisor, &playlist_links)
-        .map_err(|_| stage("jobs loops")("the playlist linker is already running".to_owned()))?;
-
-    let router = create_app_with_web(state.clone(), web);
-    Ok(Built {
-        router,
-        state,
-        background: Background::new(
-            grace,
-            supervisor.clone(),
-            events.clone(),
-            runtime,
-            cache_db,
-            data_lock,
-        ),
-    })
+    jobs::spawn_sound_analysis(
+        supervisor,
+        &state.library_services,
+        state.media.transcodes_running(),
+    )
+    .map_err(|_| stage("library loops")("the sound analysis loop is already running".to_owned()))?;
+    crate::admin::backups::NightlyBackup::new(runtime.backups().clone(), p)
+        .spawn_on(supervisor)
+        .map_err(|_| stage("jobs loops")("the nightly backup is already running".to_owned()))?;
+    disk.spawn_on(supervisor)
+        .map_err(|_| stage("jobs loops")("the disk watch is already running".to_owned()))?;
+    Ok(())
 }
 
 /// What the library calls outside itself. Completed scans refresh the library's

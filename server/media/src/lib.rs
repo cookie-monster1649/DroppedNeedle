@@ -8,11 +8,15 @@
 //! database through the one playback store. Remote attribution and
 //! now-playing reports drain through [`MediaWorkers`], one job on the loop
 //! supervisor. Scrobbles wait as jobs on the jobs table; their handlers are
-//! [`MediaSetup::scrobble_jobs`], registered by the builder.
+//! [`MediaSetup::scrobble_jobs`], registered by the builder. A person's
+//! ListenBrainz history, imported from an export file or through
+//! ListenBrainz's export and kept current with their link, is kept by the
+//! one [`history::HistoryStore`] and read in by its job kinds.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+pub mod history;
 pub mod playback;
 pub mod remotes;
 pub mod stream;
@@ -24,9 +28,11 @@ use std::sync::Arc;
 
 use axum::extract::FromRef;
 
+use crate::history::HistoryStore;
+use crate::history::import::{self as history_import, ImportJobs};
+use crate::history::sync::{self as history_sync, SyncJobs};
 use crate::playback::PlaybackDeps;
 use crate::playback::forwarding::{Courier, NowPlayingSender, NowPlayingWorker, ScrobbleJobs};
-use crate::playback::listening::ListeningStore;
 use crate::playback::listening_routes::{ListeningDeps, MixGrants};
 use crate::playback::presence::PresenceRegistry;
 use crate::playback::report::ScrobbleDedup;
@@ -51,7 +57,7 @@ use crate::stream::transcode::{FfmpegTranscoder, OutFormat, ProcessSpawner, Tran
 use droppedneedle_auth::users::UsersDeps;
 use droppedneedle_kernel::clock::Clock;
 use droppedneedle_kernel::jobs::CancellationToken;
-use droppedneedle_kernel::jobs::queue::{JobHandler, JobQueue, KindSpec};
+use droppedneedle_kernel::jobs::queue::{JobHandler, KindSpec};
 use droppedneedle_kernel::mount::Routes;
 use droppedneedle_kernel::platform::Platform;
 use droppedneedle_kernel::runtime_config::Live;
@@ -75,8 +81,12 @@ pub struct MediaSetup {
     pub playback: PlaybackDeps,
     /// Listening-settings route deps.
     pub listening: ListeningDeps,
+    /// Each person's imported listening history.
+    pub history: Arc<HistoryStore>,
     /// The scrobble job handlers, one per service.
     scrobble_jobs: Vec<(KindSpec, Arc<dyn JobHandler>)>,
+    /// The ffmpeg jobs' gate, for how many run now.
+    transcodes: Arc<TranscodeGate>,
 }
 
 /// The media drains' name on the supervisor.
@@ -101,11 +111,23 @@ pub struct MediaWorkers {
     resolver: Arc<ConnectionResolver>,
     clock: Arc<dyn Clock>,
     now_playing: NowPlayingWorker,
+    playback: Arc<PlaybackStore>,
 }
 
+/// First wait after boot before pruning old playback events, and the daily
+/// cadence between subsequent sweeps.
+const PLAYBACK_EVENTS_RETENTION_FIRST: std::time::Duration =
+    std::time::Duration::from_secs(15 * 60);
+const PLAYBACK_EVENTS_RETENTION_EVERY: std::time::Duration =
+    std::time::Duration::from_secs(24 * 3_600);
+
 impl MediaWorkers {
-    /// Drain both until `stop` is cancelled.
+    /// Drain attribution, now-playing reports, and daily playback-event
+    /// retention until `stop` is cancelled.
     pub async fn run(self, stop: CancellationToken) {
+        let retention_clock = Arc::clone(&self.clock);
+        let retention_store = Arc::clone(&self.playback);
+        let retention_stop = stop.clone();
         tokio::join!(
             run_report_worker(
                 self.reports,
@@ -115,7 +137,34 @@ impl MediaWorkers {
                 stop.clone(),
             ),
             self.now_playing.run(stop),
+            run_playback_event_retention(retention_store, retention_clock, retention_stop),
         );
+    }
+}
+
+async fn run_playback_event_retention(
+    playback: Arc<PlaybackStore>,
+    clock: Arc<dyn Clock>,
+    stop: CancellationToken,
+) {
+    tokio::select! {
+        () = stop.cancelled() => return,
+        () = tokio::time::sleep(PLAYBACK_EVENTS_RETENTION_FIRST) => {}
+    }
+    loop {
+        match playback.prune_old_events(clock.now_ms()).await {
+            Ok(pruned) if pruned > 0 => {
+                tracing::info!(pruned, "pruned old playback events");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "playback event retention sweep failed");
+            }
+        }
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(PLAYBACK_EVENTS_RETENTION_EVERY) => {}
+        }
     }
 }
 
@@ -130,7 +179,10 @@ impl MediaSetup {
     ) -> Arc<ConnectionResolver> {
         Arc::new(ConnectionResolver::over(
             platform,
-            Arc::new(PlexTokenProbe::new(platform.http.shared().clone(), plextv)),
+            Arc::new(PlexTokenProbe::new(
+                platform.http.same_host_redirects().clone(),
+                plextv,
+            )),
         ))
     }
 
@@ -151,9 +203,11 @@ impl MediaSetup {
     /// client and the one Last.fm client of `providers`, and that
     /// ListenBrainz client checks a link before it is stored; `mix` is the
     /// personal-mix standing grant the listening settings report and feed;
-    /// `listening` is the app's one listening store, which reporting reads
-    /// and the listening settings save through. Scrobbles wait on `jobs`, whose clock `jobs_clock` measures their
-    /// window.
+    /// `store` is the app's one playback store, whose listening store
+    /// reporting reads and the listening settings save through, and whose
+    /// jobs queue scrobbles wait on; `jobs_clock` measures their window;
+    /// `history` is the app's one listening history store, whose uploads
+    /// the listening routes take.
     #[allow(clippy::too_many_arguments)]
     pub fn build(
         platform: &Platform,
@@ -165,13 +219,15 @@ impl MediaSetup {
         ffmpeg: Option<PathBuf>,
         providers: &droppedneedle_providers::Providers,
         mix: Arc<dyn MixGrants>,
-        listening: ListeningStore,
-        jobs: JobQueue,
+        store: Arc<PlaybackStore>,
         jobs_clock: Arc<dyn Clock>,
+        history: Arc<HistoryStore>,
     ) -> Result<(Self, MediaWorkers), String> {
         let (db, app_config, config) = (&platform.db, &platform.config, &*platform.settings);
-        let (http_factory, ids) = (&platform.http, platform.ids.clone());
-        let http = http_factory.shared().clone();
+        let http_factory = &platform.http;
+        // A media server token rides in a header or the query, so its
+        // clients follow a redirect only on the same host.
+        let http = http_factory.same_host_redirects().clone();
         crate::stream::plugin_url::sweep_stale_spools(&app_config.temp_dir);
         let library = LibraryFiles::new(db.clone(), library_roots);
         let download = DownloadState::new(library.clone(), config.live());
@@ -193,7 +249,8 @@ impl MediaSetup {
         // is never run.
         let spawner =
             ProcessSpawner::with_path(ffmpeg.clone().unwrap_or_else(|| PathBuf::from("ffmpeg")));
-        let transcoder = FfmpegTranscoder::new(spawner, Arc::new(TranscodeGate::new()));
+        let transcodes = Arc::new(TranscodeGate::new());
+        let transcoder = FfmpegTranscoder::new(spawner, transcodes.clone());
         let gateway = Gateway::new(
             library,
             PluginStreams {
@@ -209,7 +266,6 @@ impl MediaSetup {
         let stream = StreamState {
             engine: Arc::new(gateway),
         };
-        let store = Arc::new(PlaybackStore::new(db.clone(), ids, listening, jobs));
         let (queue, rx) = ReportQueue::channel();
         let courier = Courier::new(
             providers.listenbrainz.clone(),
@@ -226,9 +282,10 @@ impl MediaSetup {
             verifier: Arc::new(providers.listenbrainz.clone()),
             mix,
             presence: presence.clone(),
+            history: history.clone(),
         };
         let playback = PlaybackDeps {
-            store,
+            store: store.clone(),
             sinks: Arc::new(now_playing),
             lastfm_switch: users.lastfm_switch.clone(),
             remotes: Arc::new(queue),
@@ -244,6 +301,7 @@ impl MediaSetup {
             resolver,
             clock: platform.clock.clone(),
             now_playing: NowPlayingWorker::new(slots, courier.clone()),
+            playback: store,
         };
         Ok((
             Self {
@@ -252,7 +310,9 @@ impl MediaSetup {
                 download,
                 playback,
                 listening,
+                history,
                 scrobble_jobs: ScrobbleJobs::handlers(&courier),
+                transcodes,
             },
             worker,
         ))
@@ -264,14 +324,36 @@ impl MediaSetup {
         self.scrobble_jobs.clone()
     }
 
+    /// The listening history import and read kinds and their handlers, for
+    /// the builder to register with the jobs table.
+    pub fn history_jobs(&self) -> Vec<(KindSpec, Arc<dyn JobHandler>)> {
+        vec![
+            (
+                history_import::SPEC,
+                Arc::new(ImportJobs::new(self.history.clone())),
+            ),
+            (
+                history_sync::SPEC,
+                Arc::new(SyncJobs::new(self.history.clone())),
+            ),
+        ]
+    }
+
+    /// How many ffmpeg transcodes run now, read each time it is called:
+    /// someone is playing through one while it answers above zero.
+    pub fn transcodes_running(&self) -> impl Fn() -> usize + Send + Sync + 'static {
+        let gate = self.transcodes.clone();
+        move || gate.active()
+    }
+
     /// What the jobs bundle reads from media: the presence registry the
     /// playback routes write, the bundle's connection resolver and MBID
-    /// index, and the platform's outbound client and clock.
+    /// index, the platform's same-host client and its clock.
     pub fn jobs(&self, platform: &Platform) -> MediaJobs {
         MediaJobs::new(
             self.playback.presence.clone(),
             self.remotes.service.resolver().clone(),
-            platform.http.shared().clone(),
+            platform.http.same_host_redirects().clone(),
             platform.clock.clone(),
             self.remotes.service.index().clone(),
         )
@@ -285,6 +367,7 @@ pub fn routes() -> Routes<MediaSetup> {
         .merge(stream::download::routes())
         .merge(playback::routes())
         .merge(playback::listening_routes::routes())
+        .merge(playback::listening_routes::history_routes())
 }
 
 impl FromRef<MediaSetup> for RemotesDeps {
@@ -314,6 +397,12 @@ impl FromRef<MediaSetup> for PlaybackDeps {
 impl FromRef<MediaSetup> for ListeningDeps {
     fn from_ref(setup: &MediaSetup) -> Self {
         setup.listening.clone()
+    }
+}
+
+impl FromRef<MediaSetup> for Arc<HistoryStore> {
+    fn from_ref(setup: &MediaSetup) -> Self {
+        setup.history.clone()
     }
 }
 

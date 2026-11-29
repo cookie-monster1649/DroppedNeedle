@@ -117,6 +117,24 @@ impl TestApp {
         Self::launch(tag, outbound, AppConfig::with_test_hooks, |_| {}).await
     }
 
+    /// As [`TestApp::start_hooked_with`], with the deployment config also
+    /// passed through `configure` before the app builds.
+    // Only some test binaries use it.
+    #[allow(dead_code)]
+    pub async fn start_hooked_configured(
+        tag: &str,
+        outbound: bootstrap::Outbound,
+        configure: impl FnOnce(AppConfig) -> AppConfig,
+    ) -> Self {
+        Self::launch(
+            tag,
+            outbound,
+            |config| configure(config.with_test_hooks()),
+            |_| {},
+        )
+        .await
+    }
+
     /// As [`TestApp::start`], with the deployment config passed through
     /// `configure` before the app builds: `AppConfig::with_test_hooks` mounts
     /// the `__test__` failure routes.
@@ -214,6 +232,9 @@ impl TestApp {
                 Err(error) => panic!("the app builds: {error:?}"),
             }
         };
+        // Boxed before the next await, so the boot future does not carry
+        // the state and neither does every journey future holding it.
+        let state = Box::new(state);
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("loopback binds");
@@ -230,7 +251,7 @@ impl TestApp {
             .with_subscriber(warnings),
         ));
         self.router = Some(router);
-        self.state = Some(Box::new(state));
+        self.state = Some(state);
         self.stop = Some(stop);
     }
 

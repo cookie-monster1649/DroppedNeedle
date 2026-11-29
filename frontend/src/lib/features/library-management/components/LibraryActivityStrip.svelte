@@ -41,10 +41,30 @@
 
 	onMount(() => {
 		if (now !== undefined) return;
-		const timer = window.setInterval(() => {
+		let timer: number | null = null;
+		const startTimer = () => {
+			if (timer !== null || document.hidden) return;
 			currentTime = Date.now() / 1000;
-		}, 60_000);
-		return () => window.clearInterval(timer);
+			timer = window.setInterval(() => {
+				currentTime = Date.now() / 1000;
+			}, 60_000);
+		};
+		const stopTimer = () => {
+			if (timer !== null) {
+				window.clearInterval(timer);
+				timer = null;
+			}
+		};
+		const onVisibility = () => {
+			if (document.hidden) stopTimer();
+			else startTimer();
+		};
+		startTimer();
+		document.addEventListener('visibilitychange', onVisibility);
+		return () => {
+			stopTimer();
+			document.removeEventListener('visibilitychange', onVisibility);
+		};
 	});
 
 	$effect(() => {
@@ -177,9 +197,9 @@
 					aria-label={`${expanded ? 'Hide' : 'Show'} ${additional.length} other ${additional.length === 1 ? 'task' : 'tasks'}`}
 					onclick={() => (expanded = !expanded)}
 				>
-					<span class="max-sm:hidden"
-						>+{additional.length} other {additional.length === 1 ? 'task' : 'tasks'}</span
-					>
+					<span class="max-sm:hidden">
+						+{additional.length} other {additional.length === 1 ? 'task' : 'tasks'}
+					</span>
 					<ChevronDown
 						class={`h-4 w-4 transition-transform motion-reduce:transition-none${expanded ? ' rotate-180' : ''}`}
 					/>

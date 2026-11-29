@@ -25,7 +25,6 @@ use super::reasons::{self, ItemReason};
 use super::service::{JobSpec, Management};
 use super::sql::{AlbumFile, AutomaticDueRow, SkippedRow};
 use super::{planner, profile, store, takeover};
-use crate::clock::LibraryClock as _;
 use crate::edition::status;
 use crate::identify::models::AlbumIdentity;
 use crate::jobs::{ManagementPhase, OperationState};
@@ -329,10 +328,14 @@ fn retag_followed(conn: &Connection, album_id: &str) -> rusqlite::Result<bool> {
 /// Look again at the skipped albums whose reason may have gone (`None`
 /// wakes every one).
 pub fn wake(conn: &Connection, code: Option<&str>, now: f64) -> rusqlite::Result<usize> {
-    conn.execute(
+    let changed = conn.execute(
         crate::management::sql::WAKE.text(),
         params![crate::clock::ms(now), code],
-    )
+    )?;
+    if changed > 0 {
+        droppedneedle_kernel::db::notify_on_commit(crate::jobs::MANAGEMENT_WAKEUP);
+    }
+    Ok(changed)
 }
 
 /// A file's place and stat signature: changes when the file is moved,
@@ -755,16 +758,37 @@ impl Management {
             return Ok(Gate::Closed(Verdict::Park("ACTIVATION_STALE")));
         }
         let activated_at = assignment.activation_confirmed_at.unwrap_or(0.0);
-        let mut states = Vec::new();
-        for file in &files {
-            states.push(
-                self.parts
-                    .db
-                    .read_blocking("management.track_state", |conn| {
-                        Ok::<_, ManagementError>(store::track_state(conn, &file.id)?)
-                    })?,
-            );
-        }
+        let manage_unconfirmed = planner::manage_unconfirmed(&self.parts);
+        let (states, excluded, held, retag_is_followed, custom_active, match_gate) = self
+            .parts
+            .db
+            .read_blocking("management.automatic_gate", |conn| {
+                let mut states = Vec::with_capacity(files.len());
+                for file in &files {
+                    states.push(store::track_state(conn, &file.id)?);
+                }
+                let excluded = conn
+                    .query_row(
+                        crate::management::sql::AUTOMATIC_GATE.text(),
+                        params![album_id],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                let held = takeover::is_marked(conn, album_id)?
+                    && !(passing_hand_back && hand_back_stamped(conn, album_id)?);
+                let retag_is_followed = retag_followed(conn, album_id)?;
+                let custom_active = super::custom::active(conn, album_id)?.is_some();
+                let match_gate = planner::match_gate(conn, album_id, manage_unconfirmed)?;
+                Ok::<_, ManagementError>((
+                    states,
+                    excluded,
+                    held,
+                    retag_is_followed,
+                    custom_active,
+                    match_gate,
+                ))
+            })?;
         let restored = states
             .iter()
             .flatten()
@@ -772,17 +796,6 @@ impl Management {
         if restored {
             return Ok(Gate::Closed(Verdict::Park("RESTORED")));
         }
-        let excluded = self.parts.db.read_blocking("management.excluded", |conn| {
-            Ok::<_, ManagementError>(
-                conn.query_row(
-                    crate::management::sql::AUTOMATIC_GATE.text(),
-                    params![album_id],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some(),
-            )
-        })?;
         if excluded {
             return Ok(Gate::Closed(Verdict::Park("EXCLUDED")));
         }
@@ -794,28 +807,13 @@ impl Management {
         }
         // The only place an automatic file write starts: an album the app
         // stepped back from waits here until a person hands it back.
-        let held = self
-            .parts
-            .db
-            .read_blocking("management.is_marked", |conn| {
-                Ok::<_, ManagementError>(
-                    takeover::is_marked(conn, album_id)?
-                        && !(passing_hand_back && hand_back_stamped(conn, album_id)?),
-                )
-            })?;
         if held {
             return Ok(Gate::Closed(Verdict::Park(takeover::TAKEN_OVER)));
         }
         // A scan followed the album across a retag made outside the app,
         // over an edition someone chose. A record the app wrote since does
         // not cancel it: that write took the retagged bytes as they were.
-        if self
-            .parts
-            .db
-            .read_blocking("management.automatic_gate_retag_followed", |conn| {
-                Ok::<_, ManagementError>(retag_followed(conn, album_id)?)
-            })?
-        {
+        if retag_is_followed {
             return Ok(Gate::Follow);
         }
         let Some(identity) = self.parts.identify_store.album_identity(album_id)? else {
@@ -825,13 +823,7 @@ impl Management {
         // says so.
         let custom = identity.release_mbid.is_none()
             && identity.release_group_mbid.is_some()
-            && self
-                .parts
-                .db
-                .read_blocking("management.custom_edition", |conn| {
-                    Ok::<_, ManagementError>(super::custom::active(conn, album_id)?)
-                })?
-                .is_some();
+            && custom_active;
         if custom && !assignment.automatic_custom_editions {
             return Ok(Gate::Closed(Verdict::Park("CUSTOM_EDITION")));
         }
@@ -839,9 +831,11 @@ impl Management {
         if !custom && (identity.release_mbid.is_none() || identity.release_group_mbid.is_none()) {
             return Ok(Gate::Closed(Verdict::Park("RELEASE_NOT_SELECTED")));
         }
-        let mut mapping = Vec::new();
-        for file in &files {
-            match identities.track_identity(&file.id)? {
+        let track_ids: Vec<String> = files.iter().map(|file| file.id.clone()).collect();
+        let track_identities = identities.track_identities(&track_ids)?;
+        let mut mapping = Vec::with_capacity(files.len());
+        for (file, track_identity) in files.iter().zip(track_identities) {
+            match track_identity {
                 Some(track)
                     if track.recording_mbid.is_some() && track.release_track_mbid.is_some() =>
                 {
@@ -854,14 +848,7 @@ impl Management {
                 _ => return Ok(Gate::NotYet(Verdict::Wait("TRACK_NOT_MAPPED"))),
             }
         }
-        let manage_unconfirmed = planner::manage_unconfirmed(&self.parts);
-        let gate = self
-            .parts
-            .db
-            .read_blocking("management.match_gate", |conn| {
-                Ok::<_, ManagementError>(planner::match_gate(conn, album_id, manage_unconfirmed)?)
-            })?;
-        if gate.is_some() {
+        if match_gate.is_some() {
             // Confirming the match, or turning on "Also manage unconfirmed
             // matches", looks at the album again.
             return Ok(Gate::Closed(Verdict::Park("UNCONFIRMED_MATCH")));
@@ -1001,18 +988,20 @@ impl Management {
                 relative_path: &file.relative_path,
             })
             .collect();
+        let organized_pins = OrganizedPins {
+            profile_id: &pinned.profile.id,
+            profile_revision: &revisions.profile,
+            older_profile_revisions: profile::pre_migration_revisions(&pinned.profile),
+            naming_revision: &revisions.naming,
+            tagging_scripts: organized::script_pins(&pinned.tagging_scripts),
+            expected_root: None,
+        };
         // A library whose places cannot be read now has nothing organized.
         let managed = match sandbox.as_ref() {
             Some(sandbox) => self.already_organized(
                 album_id,
                 &at,
-                &OrganizedPins {
-                    profile_id: &pinned.profile.id,
-                    profile_revision: &revisions.profile,
-                    naming_revision: &revisions.naming,
-                    tagging_scripts: organized::script_pins(&pinned.tagging_scripts),
-                    expected_root: None,
-                },
+                &organized_pins,
                 sandbox,
                 &mut AppliedScripts::default(),
             )?,
@@ -1075,18 +1064,8 @@ impl Management {
         // and is left when the retries are used.
         let mut retry = None;
         if let (Some(retries), Some(sandbox)) = (retries, sandbox.as_ref())
-            && let Some(last_run) = self.organized_but_for_sources(
-                album_id,
-                &at,
-                &OrganizedPins {
-                    profile_id: &pinned.profile.id,
-                    profile_revision: &revisions.profile,
-                    naming_revision: &revisions.naming,
-                    tagging_scripts: organized::script_pins(&pinned.tagging_scripts),
-                    expected_root: None,
-                },
-                sandbox,
-            )?
+            && let Some(last_run) =
+                self.organized_but_for_sources(album_id, &at, &organized_pins, sandbox)?
         {
             // The last retry's preview may still wait to be applied (the
             // database was busy, or the library was off when it was

@@ -19,7 +19,8 @@
 	import PlaylistExportModal from '$lib/features/playlists/components/PlaylistExportModal.svelte';
 	import { toastStore } from '$lib/stores/toast';
 	import { formatTotalDurationSec, formatRelativeTime } from '$lib/utils/formatting';
-	import { getSourceColor, getSourceLabel } from '$lib/utils/sources';
+	import { getSourceColor, getSourceLabel, playlistSourceType } from '$lib/utils/sources';
+	import { changeDay } from './rotationIdeas';
 	import { withBasePath } from '$lib/utils/basePath';
 	import PlaylistMosaic from '$lib/media/PlaylistMosaic.svelte';
 	import ContextMenu from '$lib/ui/ContextMenu.svelte';
@@ -43,8 +44,10 @@
 		RefreshCw,
 		RefreshCwOff,
 		Bell,
-		BellOff
+		BellOff,
+		Radio
 	} from 'lucide-svelte';
+	import { startRadio } from '$lib/features/player/playback/launchRadio';
 	import JellyfinIcon from '$lib/media/icons/JellyfinIcon.svelte';
 	import NavidromeIcon from '$lib/media/icons/NavidromeIcon.svelte';
 	import PlexIcon from '$lib/media/icons/PlexIcon.svelte';
@@ -108,7 +111,13 @@
 			.toUpperCase() || '?'
 	);
 
-	let sourceType = $derived(playlist.source_ref?.split(':')[0] ?? null);
+	let sourceType = $derived(playlistSourceType(playlist));
+	// "Made from your library · until Mon 30 Nov" on a list on rotation.
+	let rotationFact = $derived(
+		playlist.rotation
+			? `Made from your library${playlist.rotation.always_on ? '' : ` · until ${changeDay(playlist.rotation.next_change_at)}`}`
+			: null
+	);
 	let sourceColor = $derived(sourceType ? getSourceColor(sourceType) : null);
 	let sourceLabel = $derived(sourceType ? getSourceLabel(sourceType) : null);
 
@@ -246,7 +255,13 @@
 	);
 
 	const menuItems = $derived.by(() => {
-		const items: MenuItem[] = [];
+		const items: MenuItem[] = [
+			{
+				label: 'Start radio',
+				icon: Radio,
+				onclick: () => void startRadio({ seed_type: 'playlist', seed_id: playlist.id })
+			}
+		];
 		if (spotifySync.state) {
 			const on = spotifySync.state.enabled;
 			items.push({
@@ -327,6 +342,7 @@
 			<VinylSleeve class="pl-hero__sleeve">
 				<div class="group relative">
 					<PlaylistMosaic
+						playlistId={playlist.id}
 						coverUrls={playlist.cover_urls}
 						customCoverUrl={coverDisplayUrl}
 						size="w-full aspect-square"
@@ -425,7 +441,9 @@
 							<span>{durationText}</span>
 						{/if}
 						<span aria-hidden="true">·</span>
-						{#if sourceType && sourceLabel}
+						{#if rotationFact}
+							<span>{rotationFact}</span>
+						{:else if sourceType && sourceLabel}
 							<span class="inline-flex items-center gap-2" style:--pl-source={sourceColor}>
 								<span class="pl-hero__source" aria-hidden="true">
 									{#if sourceType === 'jellyfin'}
@@ -438,7 +456,9 @@
 										<SpotifyIcon class="size-3.5" />
 									{/if}
 								</span>
-								Imported from {sourceLabel}
+								{sourceType === 'weekly_mix'
+									? 'Made by DroppedNeedle'
+									: `Imported from ${sourceLabel}`}
 							</span>
 						{:else}
 							<span>Created {formatRelativeTime(new Date(playlist.created_at))}</span>

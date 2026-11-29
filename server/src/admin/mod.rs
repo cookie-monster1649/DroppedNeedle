@@ -10,19 +10,25 @@
 pub mod backups;
 pub mod cache;
 pub mod custom_css;
+pub mod disk;
 pub mod error;
 pub mod handlers;
 pub mod models;
+pub mod problems;
 pub mod queues;
 pub mod quota;
 pub(crate) mod sql;
+pub mod support;
 pub mod system;
 
+use droppedneedle_kernel::disk::DiskWatch;
+use droppedneedle_kernel::problems_ring::RecentProblems;
 use std::sync::Arc;
 
 use crate::appearance::store::AppearanceStore;
 use droppedneedle_auth::users::UsersDeps;
 use droppedneedle_kernel::db::{BackupService, CheckpointService, Db};
+use droppedneedle_kernel::jobs::Supervisor;
 use droppedneedle_kernel::mount::{Routes, routes};
 use droppedneedle_providers::{ProviderCacheStore, Providers};
 
@@ -68,12 +74,18 @@ pub struct AdminSetup {
     pub backups: Arc<BackupService>,
     /// Checkpoint service for health observability.
     pub checkpoint: CheckpointService,
+    /// The loop supervisor, whose memory holds every loop's liveness.
+    pub supervisor: Supervisor,
     /// Precache trigger on the loop supervisor.
     pub precache: crate::bootstrap::jobs::PrecacheTrigger,
     /// Cover and artist image cache, for its stats and clears.
     pub covers: droppedneedle_catalog::artwork::cache::ArtworkCache,
     /// Each person's appearance, for the custom CSS summary and switch.
     pub appearance: AppearanceStore,
+    /// The free-space watch's latest reading, for the problems list.
+    pub disk: DiskWatch,
+    /// The server's recent warnings and errors.
+    pub recent: RecentProblems,
 }
 
 impl AdminSetup {
@@ -88,12 +100,17 @@ impl AdminSetup {
         db: Db,
         backups: Arc<BackupService>,
         checkpoint: CheckpointService,
+        supervisor: Supervisor,
         precache: crate::bootstrap::jobs::PrecacheTrigger,
         covers: droppedneedle_catalog::artwork::cache::ArtworkCache,
         appearance: AppearanceStore,
+        disk: DiskWatch,
+        recent: RecentProblems,
     ) -> Self {
         Self {
             appearance,
+            disk,
+            recent,
             users,
             quota,
             cache: providers.cache.clone(),
@@ -101,6 +118,7 @@ impl AdminSetup {
             db: AdminDb::new(db),
             backups,
             checkpoint,
+            supervisor,
             precache,
             covers,
         }

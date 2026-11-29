@@ -62,6 +62,9 @@ pub struct AlbumView {
     pub total_size_bytes: i64,
     /// Most common track format, when any track exists.
     pub format: Option<String>,
+    /// Rounded average bitrate, kbps, of indexed tracks in the album's primary
+    /// format, when any track has a positive bitrate.
+    pub bit_rate: Option<i64>,
     /// Release year, when known.
     pub year: Option<i64>,
     /// True for compilations and various-artists sets.
@@ -113,6 +116,7 @@ impl From<(AlbumRecord, bool, bool)> for AlbumView {
             total_duration_seconds: album.total_duration_seconds,
             total_size_bytes: album.total_size_bytes,
             format: album.format,
+            bit_rate: album.bit_rate,
             year: album.year,
             is_compilation: album.is_compilation,
             cover_available: album.cover_available,
@@ -353,15 +357,129 @@ pub enum RatingMode {
     AtMost,
 }
 
-/// Album list query. Unknown `sort` values fail with INVALID_INPUT.
+/// Where a page of the album, artist or track list starts, and how long it
+/// is. A page starts at the top, after a cursor, or at a position.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ListPageQuery {
+    /// Page size, default 50: 1-200 albums or artists, 1-500 tracks.
+    pub limit: Option<i64>,
+    /// The `next` of the page before, with the same filters, sort and
+    /// order. Absent for the first page. Not with `offset` or `seed`.
+    pub after: Option<String>,
+    /// The position of the page's first row in the list, from 0, with the
+    /// same filters, sort and order. At or past the end the page is empty.
+    /// The page's `next` reads on from it. Not with `after`.
+    pub offset: Option<i64>,
+    /// The shuffle `sort=random` reads. Without one, a first page draws its
+    /// own and its `next` carries it on; pass the same seed with every
+    /// `offset` to read one shuffle by position. Not with `after`.
+    pub seed: Option<u32>,
+}
+
+/// The first letter a name-sorted list files a row under, by the folded
+/// text the list sorts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub enum LetterKey {
+    /// No text, or a first character before `a`: digits, spaces and most
+    /// punctuation.
+    #[serde(rename = "#")]
+    Hash,
+    A,
+    B,
+    C,
+    D,
+    E,
+    F,
+    G,
+    H,
+    I,
+    J,
+    K,
+    L,
+    M,
+    N,
+    O,
+    P,
+    Q,
+    R,
+    S,
+    T,
+    U,
+    V,
+    W,
+    X,
+    Y,
+    Z,
+    /// A first character after `z`: other scripts, curly quotes, `{`, `~`,
+    /// and letters folding keeps, such as `æ`.
+    #[serde(rename = "other")]
+    Other,
+}
+
+impl LetterKey {
+    /// Every letter in ascending list order. The store counts rows per
+    /// letter in this order.
+    pub const ALL: [LetterKey; 28] = [
+        Self::Hash,
+        Self::A,
+        Self::B,
+        Self::C,
+        Self::D,
+        Self::E,
+        Self::F,
+        Self::G,
+        Self::H,
+        Self::I,
+        Self::J,
+        Self::K,
+        Self::L,
+        Self::M,
+        Self::N,
+        Self::O,
+        Self::P,
+        Self::Q,
+        Self::R,
+        Self::S,
+        Self::T,
+        Self::U,
+        Self::V,
+        Self::W,
+        Self::X,
+        Self::Y,
+        Self::Z,
+        Self::Other,
+    ];
+}
+
+/// One letter of a list's index: where its rows start and how many there
+/// are.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct LetterBucket {
+    /// The letter.
+    pub key: LetterKey,
+    /// The position of the letter's first row in the list, from 0: the
+    /// `offset` that reads it.
+    pub position: u64,
+    /// The letter's rows, which follow one another from `position`.
+    pub count: u64,
+}
+
+/// The letter index of a list sorted by a name, in the list's own order:
+/// `#`, A to Z, then `other` ascending, the other way round descending.
+/// Letters with no rows are left out, and a list sorted by anything else
+/// has none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct LetterIndex {
+    /// The letters holding rows, in the list's order.
+    pub letters: Vec<LetterBucket>,
+}
+
+/// Album list filters and order. Unknown `sort` values fail with
+/// INVALID_INPUT.
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct AlbumQuery {
-    /// Page size, 1-200. Default 50.
-    pub limit: Option<i64>,
-    /// The `next` of the page before, with the same sort and order.
-    /// Absent for the first page.
-    pub after: Option<String>,
     /// Default `name`.
     pub sort: Option<AlbumListSort>,
     /// Default `asc`.
@@ -521,15 +639,10 @@ pub struct ArtistPage {
     pub next: Option<String>,
 }
 
-/// Artist list query.
+/// Artist list filters and order.
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct ArtistQuery {
-    /// Page size, 1-200. Default 50.
-    pub limit: Option<i64>,
-    /// The `next` of the page before, with the same scope, sort and
-    /// order. Absent for the first page.
-    pub after: Option<String>,
     /// Default `name`.
     pub sort: Option<ArtistListSort>,
     /// Default `asc`.
@@ -679,17 +792,24 @@ pub struct TrackListPage {
     pub total: u64,
     /// Pass as `after` for the next page; absent on the last page.
     pub next: Option<String>,
+    /// The caller's listening history, keyed by track ID, when requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub play_stats: Option<HashMap<String, TrackPlayStat>>,
 }
 
-/// Track list query.
+/// One listener's recorded plays of a local track.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct TrackPlayStat {
+    /// Number of plays, including zero for an unplayed track.
+    pub play_count: u64,
+    /// Time of the most recent play in Unix seconds, or null for an unplayed track.
+    pub last_played: Option<f64>,
+}
+
+/// Track list filters and order.
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct TrackQuery {
-    /// Page size, 1-500. Default 50.
-    pub limit: Option<i64>,
-    /// The `next` of the page before, with the same sort and order.
-    /// Absent for the first page.
-    pub after: Option<String>,
     /// Default `title`.
     pub sort: Option<TrackListSort>,
     /// Default `asc`.
@@ -715,6 +835,9 @@ pub struct TrackQuery {
     /// Only the caller's favourites. Without `sort`, the newest favourite
     /// comes first, and `order=asc` puts the oldest first.
     pub favorites: Option<bool>,
+    /// Include the caller's play count and most recent play time for each track on this page.
+    #[serde(default)]
+    pub include_play_stats: bool,
 }
 
 /// Library totals. Track and size totals count streamable tracks only.
@@ -779,6 +902,37 @@ pub struct AlbumFormatCount {
 pub struct AlbumFormatCounts {
     /// Formats by descending album count, name tiebreak.
     pub items: Vec<AlbumFormatCount>,
+}
+
+/// The name an album page asks unlinked copies for.
+#[derive(Debug, Clone, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct UnlinkedCopiesQuery {
+    /// Album title, as the album page shows it.
+    pub title: String,
+    /// Album artist name, as the album page shows it.
+    pub artist: String,
+}
+
+/// A library album with no MusicBrainz match that shares an album page's
+/// title and album artist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct UnlinkedCopy {
+    /// Local album id.
+    pub id: String,
+    /// Album title, as the files name it.
+    pub title: String,
+    /// Indexed tracks.
+    pub track_count: u64,
+    /// Most common track format, lowercase; null without indexed tracks.
+    pub format: Option<String>,
+}
+
+/// The unlinked copies of one album name, oldest first, three at most.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct UnlinkedCopies {
+    /// Matching copies; empty when the library has none.
+    pub copies: Vec<UnlinkedCopy>,
 }
 
 /// One suggested track, tagged with why it was picked.
@@ -987,8 +1141,9 @@ pub struct LibraryStatusTrack {
 pub struct LibraryAlbumStatus {
     /// True when at least one streamable track is held.
     pub in_library: bool,
-    /// The local album id holding the tracks, or the asked id when none.
-    pub album_id: String,
+    /// The local album the id names or that holds the tracks; null when no
+    /// local album does.
+    pub album_id: Option<String>,
     /// Held streamable tracks.
     pub track_count: u64,
     /// Held tracks by album, disc and track.

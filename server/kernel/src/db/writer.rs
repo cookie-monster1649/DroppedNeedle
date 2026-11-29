@@ -43,10 +43,10 @@
 //! A bulk write ([`Lane::Bulk`]) is a background write for fairness and
 //! budget, and the one class the WAL can hold: while the checkpoint service
 //! says the WAL is too large or stalled ([`WalHold`]), no bulk turn is
-//! granted. Requests, job writes and durable writes carry on, including the
-//! job loop's own heartbeats. The hold ends by itself: while a bulk write is
-//! held, a relief thread runs a checkpoint pass every second, and the pass
-//! that clears the state starts the held writes. Shutdown lifts the hold.
+//! granted. Requests, job writes and durable writes carry on. The hold ends
+//! by itself: while a bulk write is held, a relief thread runs a checkpoint
+//! pass every second, and the pass that clears the state starts the held
+//! writes. Shutdown lifts the hold.
 //!
 //! A durable write ([`WriteLane::write_durable`]) is a blocking write whose
 //! commit is synced to disk before it returns. It keeps its place in the
@@ -125,6 +125,10 @@ pub const FOREGROUND_WAIT_LIMIT: Duration = Duration::from_secs(5);
 pub const WATCH_TICK: Duration = Duration::from_secs(1);
 /// How often a write that still holds the lane is named in the log again.
 pub const HOLDER_LOG_EVERY: Duration = Duration::from_secs(30);
+/// A write holding the lane this long is stuck, and the health check fails.
+/// Writes abort within seconds and bulk work is chunked, so only a commit
+/// on a disk that stopped answering holds the lane this long.
+pub const STUCK_AFTER: Duration = Duration::from_secs(120);
 /// Progress-handler granularity: the abort check runs every 10k VM ops.
 const PROGRESS_OPS: std::os::raw::c_int = 10_000;
 /// Largest chunk a bulk write commits at once.
@@ -138,7 +142,7 @@ pub const WAIT_BUCKET_BOUNDS_MS: [u64; 7] = [1, 5, 25, 100, 250, 1_000, 5_000];
 pub enum Lane {
     /// Request path. Never held by the WAL, never starved by jobs.
     Foreground,
-    /// Job state: heartbeats, transitions, outbox rows, the download
+    /// Job state: lease heartbeats, transitions, outbox rows, the download
     /// journal. Yields to foreground bursts and is never held by the WAL.
     Background,
     /// Many rows at once: the chunked writes. Shares the background side of
@@ -282,6 +286,8 @@ pub struct LaneLimits {
     pub foreground_wait: Duration,
     /// How often the watch thread wakes.
     pub watch_tick: Duration,
+    /// How long one write may hold the lane before the health check fails.
+    pub stuck_after: Duration,
 }
 
 impl Default for LaneLimits {
@@ -297,6 +303,7 @@ impl Default for LaneLimits {
             },
             foreground_wait: FOREGROUND_WAIT_LIMIT,
             watch_tick: WATCH_TICK,
+            stuck_after: STUCK_AFTER,
         }
     }
 }
@@ -390,6 +397,7 @@ struct Outcome<R, E> {
     value: Result<R, Failure<E>>,
     changes: u64,
     elapsed: Duration,
+    topics: Vec<&'static str>,
 }
 
 /// Why a transaction committed nothing.
@@ -533,6 +541,18 @@ struct Holder {
     logged_at: Option<Instant>,
 }
 
+/// The lane as the health check reads it.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::db) struct LaneHealth {
+    /// The lane takes no more writes: it shut down, or the thread that runs
+    /// async writes has ended.
+    pub closed: bool,
+    /// The write holding the turn and how long it has held it.
+    pub holder: Option<(&'static str, Duration)>,
+    /// How long a write may hold the turn before it counts as stuck.
+    pub stuck_after: Duration,
+}
+
 /// An async write and the turn it was granted, on its way to the lane's
 /// thread.
 struct Granted {
@@ -592,6 +612,11 @@ struct Shared {
     /// closes, so every receiver sees the end. Kept apart from `state`:
     /// announcing a commit never touches the turn-taking.
     commits: Mutex<Option<watch::Sender<u64>>>,
+    /// Shared per-topic wakeup senders fired after a write commits.
+    topics: Arc<Mutex<std::collections::HashMap<String, watch::Sender<u64>>>>,
+    /// Shared per-job-kind wakeup senders so separate `JobQueue` handles over
+    /// the same database wake each other's runners.
+    job_wakes: Arc<Mutex<std::collections::HashMap<&'static str, watch::Sender<u64>>>>,
 }
 
 /// The lane's bookkeeping. Locked briefly, never while a closure runs.
@@ -667,6 +692,19 @@ impl Shared {
     fn announce_commit(&self) {
         if let Some(commits) = self.commits().as_ref() {
             commits.send_modify(|count| *count = count.wrapping_add(1));
+        }
+    }
+
+    /// Fire post-commit topic wakeups requested inside the committed write.
+    fn notify_topics(&self, topics: &[&'static str]) {
+        if topics.is_empty() {
+            return;
+        }
+        let mut map = self.topics.lock().unwrap_or_else(PoisonError::into_inner);
+        for &topic in topics {
+            map.entry(topic.to_owned())
+                .or_insert_with(|| watch::channel(0).0)
+                .send_modify(|revision| *revision = revision.wrapping_add(1));
         }
     }
 
@@ -1074,13 +1112,17 @@ impl Turn {
                 })),
                 changes: 0,
                 elapsed: Duration::ZERO,
+                topics: Vec::new(),
             };
         };
         let outcome = connection.transact(budget, name, durable, op);
         // `Ok` only once the lane's commit went through: a rollback, an
         // abort or a panic never gets here with one.
-        if outcome.value.is_ok() && outcome.changes > 0 {
-            self.shared.announce_commit();
+        if outcome.value.is_ok() {
+            if outcome.changes > 0 {
+                self.shared.announce_commit();
+            }
+            self.shared.notify_topics(&outcome.topics);
         }
         // `elapsed` runs from before `BEGIN`, so it includes the wait for
         // the file lock, which the abort budget does not count, and for a
@@ -1164,6 +1206,8 @@ impl WriteLane {
                 idle: Arc::new(LaneIdle::default()),
                 hold: Arc::new(WalHold::default()),
                 commits: Mutex::new(Some(watch::channel(0).0)),
+                topics: Arc::new(Mutex::new(std::collections::HashMap::new())),
+                job_wakes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             }),
         })
     }
@@ -1184,6 +1228,24 @@ impl WriteLane {
         Arc::clone(&self.shared.hold)
     }
 
+    /// Whether the lane is closed and which write holds the turn, read
+    /// under the lane's lock for an instant.
+    pub(in crate::db) fn health(&self) -> LaneHealth {
+        let state = self.shared.state();
+        LaneHealth {
+            closed: state.closed
+                || state
+                    .runner_thread
+                    .as_ref()
+                    .is_some_and(JoinHandle::is_finished),
+            holder: state
+                .holder
+                .as_ref()
+                .map(|holder| (holder.name, holder.since.elapsed())),
+            stuck_after: self.shared.limits.stuck_after,
+        }
+    }
+
     /// Moves after each write that committed a changed row; closed once
     /// the lane has shut down.
     pub(crate) fn commits(&self) -> watch::Receiver<u64> {
@@ -1197,6 +1259,20 @@ impl WriteLane {
     /// closures knows it.
     pub(crate) fn database(&self) -> LaneId {
         self.shared.id
+    }
+
+    /// Shared post-commit topic wakeup channels for this database.
+    pub(crate) fn topic_wakeups(
+        &self,
+    ) -> Arc<Mutex<std::collections::HashMap<String, watch::Sender<u64>>>> {
+        Arc::clone(&self.shared.topics)
+    }
+
+    /// Shared per-job-kind wakeup channels for this database.
+    pub(crate) fn job_wakes(
+        &self,
+    ) -> Arc<Mutex<std::collections::HashMap<&'static str, watch::Sender<u64>>>> {
+        Arc::clone(&self.shared.job_wakes)
     }
 
     /// How long admissions have waited for their turn so far.
@@ -1682,7 +1758,8 @@ pub fn apply_connection_pragmas(connection: &Connection) -> Result<(), DbError> 
          PRAGMA mmap_size={mmap};
          PRAGMA temp_store=MEMORY;
          PRAGMA cache_size={cache};
-         PRAGMA wal_autocheckpoint={checkpoint};",
+         PRAGMA wal_autocheckpoint={checkpoint};
+         PRAGMA journal_size_limit=67108864;",
         mmap = crate::db::MMAP_SIZE,
         cache = crate::db::CACHE_SIZE_KIB,
         checkpoint = crate::db::WAL_AUTOCHECKPOINT,
@@ -1748,11 +1825,12 @@ impl WriterConnection {
                 value: Err(Failure::Connection(error)),
                 changes: 0,
                 elapsed: started.elapsed(),
+                topics: Vec::new(),
             };
         }
         let before = self.connection.total_changes();
         let (clock, watch, lane) = (&self.clock, &self.watch, self.lane);
-        let value = if durable {
+        let ran = if durable {
             // The guard is dropped when this arm ends or unwinds, after the
             // transaction inside it has committed or rolled back.
             match FullSync::set(&mut self.connection, name) {
@@ -1764,10 +1842,15 @@ impl WriterConnection {
         } else {
             run_transaction(&mut self.connection, clock, budget.abort, watch, lane, op)
         };
+        let (value, topics) = match ran {
+            Ok((value, topics)) => (Ok(value), topics),
+            Err(error) => (Err(error), Vec::new()),
+        };
         Outcome {
             value,
             changes: self.connection.total_changes().saturating_sub(before),
             elapsed: started.elapsed(),
+            topics,
         }
     }
 
@@ -1840,7 +1923,7 @@ fn run_transaction<R, E: std::fmt::Display>(
     watch: &TxWatch,
     lane: LaneId,
     op: impl FnOnce(&Transaction) -> Result<R, E>,
-) -> Result<R, Failure<E>> {
+) -> Result<(R, Vec<&'static str>), Failure<E>> {
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(Failure::Sql)?;
@@ -1848,9 +1931,11 @@ fn run_transaction<R, E: std::fmt::Display>(
     // file lock.
     let armed = clock.arm(abort_after);
     watch.begin();
-    let value = {
-        let _inside = scope::enter_write(lane);
-        op(&transaction)
+    let (value, hooks, topics) = {
+        let mut inside = scope::enter_write(lane);
+        let value = op(&transaction);
+        let (hooks, topics) = inside.take_commit_actions();
+        (value, hooks, topics)
     };
     if armed.fired() {
         return Err(Failure::TimedOut);
@@ -1861,7 +1946,10 @@ fn run_transaction<R, E: std::fmt::Display>(
     let value = value.map_err(Failure::Op)?;
     let _allowed = watch.allow_commit();
     transaction.commit().map_err(Failure::Sql)?;
-    Ok(value)
+    for hook in hooks {
+        hook();
+    }
+    Ok((value, topics))
 }
 
 /// What the commit and rollback hooks on the write connection share with

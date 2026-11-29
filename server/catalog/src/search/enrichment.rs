@@ -10,6 +10,8 @@
 //! one degradation note for its source: counts are optional, so they
 //! never fail a search.
 
+use std::time::Duration;
+
 use futures_util::stream::{self, StreamExt as _};
 
 use droppedneedle_auth::users::UsersDeps;
@@ -20,7 +22,10 @@ use droppedneedle_kernel::runtime_config::sections::ListenBrainzSettings;
 use droppedneedle_media::playback::listening::ListeningStore;
 use droppedneedle_providers::lastfm::{LastFmClient, LastFmCredentials};
 use droppedneedle_providers::listenbrainz::ListenBrainzClient;
-use droppedneedle_providers::{ProviderCacheStore, ProviderError, Providers, RequestPriority};
+use droppedneedle_providers::{
+    CacheKey, Fetched, Policy, ProviderCacheStore, ProviderError, Providers, RequestPriority,
+    Source as CacheSource,
+};
 
 use super::models::{
     AlbumEnrichment, AlbumEnrichmentRequest, ArtistEnrichment, ArtistEnrichmentRequest,
@@ -34,10 +39,13 @@ use droppedneedle_kernel::runtime_config::sections::ListenSource;
 /// Per-row lookups in flight at once: one small batch never presses a
 /// provider harder than this.
 const IN_FLIGHT: usize = 2;
-/// Top release groups summed into one artist's ListenBrainz count.
-const ARTIST_TOP_RELEASES: usize = 5;
 /// The fixed message of a degraded source.
 const DEGRADED_MESSAGE: &str = "Enrichment temporarily unavailable";
+/// Cached Last.fm search listener/play counts: 24h found, 6h missing.
+const LASTFM_COUNT_POLICY: Policy = Policy {
+    fresh: Duration::from_secs(24 * 3_600),
+    miss: Duration::from_secs(6 * 3_600),
+};
 
 /// Search-result counts over the ListenBrainz and Last.fm clients, with
 /// both settings read on every call.
@@ -174,48 +182,30 @@ impl SearchCounts {
         }
     }
 
-    /// Each artist's count is the sum of its top release groups, from the
-    /// artist's kept rows.
+    /// One anonymous batch call answers every artist count no kept row holds.
     async fn listenbrainz_artists(
         &self,
-        user_id: &str,
+        _user_id: &str,
         artists: Vec<ArtistEnrichmentRequest>,
         notes: &mut Notes,
     ) -> Vec<ArtistEnrichment> {
-        let lender = &self.lender(user_id);
-        let outcomes: Vec<_> = stream::iter(
-            artists
-                .iter()
-                .map(|item| async move {
-                    shared::artist_albums(
-                        &self.cache,
-                        &self.listenbrainz,
-                        &item.musicbrainz_id,
-                        ARTIST_TOP_RELEASES,
-                        lender,
-                        RequestPriority::UserInitiated,
-                    )
-                    .await
-                })
-                .collect::<Vec<_>>(),
+        let mbids: Vec<String> = artists
+            .iter()
+            .map(|item| item.musicbrainz_id.clone())
+            .collect();
+        let outcome = shared::artist_listen_counts(
+            &self.cache,
+            &self.listenbrainz,
+            &mbids,
+            RequestPriority::UserInitiated,
         )
-        .buffered(IN_FLIGHT)
-        .collect()
         .await;
+        let counts = notes.keep(outcome).unwrap_or_default();
         artists
             .into_iter()
-            .zip(outcomes)
-            .map(|(item, outcome)| {
-                let count = match notes.keep(outcome) {
-                    Some(top) if !top.is_empty() => {
-                        Some(top.iter().map(|row| row.listen_count).sum())
-                    }
-                    _ => None,
-                };
-                ArtistEnrichment {
-                    listen_count: count,
-                    ..bare_artist(item)
-                }
+            .map(|item| ArtistEnrichment {
+                listen_count: counts.get(&item.musicbrainz_id).copied(),
+                ..bare_artist(item)
             })
             .collect()
     }
@@ -250,7 +240,7 @@ impl SearchCounts {
     }
 
     /// Each artist's Last.fm listeners, by MusicBrainz id and then, when
-    /// Last.fm does not know the id, by name.
+    /// Last.fm does not know the id, by name, cached in `ProviderCacheStore`.
     async fn lastfm_artists(
         &self,
         creds: &LastFmCredentials,
@@ -262,18 +252,38 @@ impl SearchCounts {
                 .iter()
                 .map(|item| async move {
                     let priority = RequestPriority::UserInitiated;
-                    let name = item.name.trim();
-                    let by_id = self
-                        .lastfm
-                        .artist_info(creds, name, Some(&item.musicbrainz_id), priority)
-                        .await?;
-                    match by_id {
-                        Some(info) => Ok(Some(info)),
-                        None if !name.is_empty() => {
-                            self.lastfm.artist_info(creds, name, None, priority).await
-                        }
-                        None => Ok(None),
-                    }
+                    let name = item.name.trim().to_owned();
+                    let mbid = item.musicbrainz_id.clone();
+                    let key = CacheKey::hashed(
+                        CacheSource::LastFm,
+                        "search_artist_listeners",
+                        &[&mbid.to_ascii_lowercase(), &name.to_lowercase()],
+                    );
+                    let lastfm = self.lastfm.clone();
+                    let creds = creds.clone();
+                    self.cache
+                        .get_or_fetch(
+                            &key,
+                            LASTFM_COUNT_POLICY,
+                            priority,
+                            move |priority| async move {
+                                let by_id = lastfm
+                                    .artist_info(&creds, &name, Some(&mbid), priority)
+                                    .await?;
+                                let info = match by_id {
+                                    Some(info) => Some(info),
+                                    None if !name.is_empty() => {
+                                        lastfm.artist_info(&creds, &name, None, priority).await?
+                                    }
+                                    None => None,
+                                };
+                                Ok::<_, ProviderError>(match info.and_then(|info| info.listeners) {
+                                    Some(count) => Fetched::Found(count),
+                                    None => Fetched::Missing,
+                                })
+                            },
+                        )
+                        .await
                 })
                 .collect::<Vec<_>>(),
         )
@@ -284,18 +294,16 @@ impl SearchCounts {
             .into_iter()
             .zip(outcomes)
             .map(|(item, outcome)| ArtistEnrichment {
-                listen_count: notes
-                    .keep(outcome)
-                    .flatten()
-                    .and_then(|info| info.listeners),
+                listen_count: notes.keep(outcome).flatten(),
                 ..bare_artist(item)
             })
             .collect()
     }
 
-    /// Each album's Last.fm play count, by artist and album name: the
-    /// request carries a release-group id, which Last.fm does not key
-    /// albums by. A row without both names stays without a count.
+    /// Each album's Last.fm play count, by artist and album name, cached in
+    /// `ProviderCacheStore`: the request carries a release-group id, which
+    /// Last.fm does not key albums by. A row without both names stays without
+    /// a count.
     async fn lastfm_albums(
         &self,
         creds: &LastFmCredentials,
@@ -306,12 +314,35 @@ impl SearchCounts {
             albums
                 .iter()
                 .map(|item| async move {
-                    let (artist, album) = (item.artist_name.trim(), item.album_name.trim());
+                    let (artist, album) = (
+                        item.artist_name.trim().to_owned(),
+                        item.album_name.trim().to_owned(),
+                    );
                     if artist.is_empty() || album.is_empty() {
                         return Ok(None);
                     }
-                    self.lastfm
-                        .album_info(creds, artist, album, None, RequestPriority::UserInitiated)
+                    let key = CacheKey::hashed(
+                        CacheSource::LastFm,
+                        "search_album_playcount",
+                        &[&artist.to_lowercase(), &album.to_lowercase()],
+                    );
+                    let lastfm = self.lastfm.clone();
+                    let creds = creds.clone();
+                    self.cache
+                        .get_or_fetch(
+                            &key,
+                            LASTFM_COUNT_POLICY,
+                            RequestPriority::UserInitiated,
+                            move |priority| async move {
+                                let info = lastfm
+                                    .album_info(&creds, &artist, &album, None, priority)
+                                    .await?;
+                                Ok::<_, ProviderError>(match info.and_then(|info| info.playcount) {
+                                    Some(count) => Fetched::Found(count),
+                                    None => Fetched::Missing,
+                                })
+                            },
+                        )
                         .await
                 })
                 .collect::<Vec<_>>(),
@@ -323,10 +354,7 @@ impl SearchCounts {
             .into_iter()
             .zip(outcomes)
             .map(|(item, outcome)| AlbumEnrichment {
-                listen_count: notes
-                    .keep(outcome)
-                    .flatten()
-                    .and_then(|info| info.playcount),
+                listen_count: notes.keep(outcome).flatten(),
                 ..bare_album(item)
             })
             .collect()

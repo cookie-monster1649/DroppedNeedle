@@ -2,7 +2,7 @@
 //! connect-a-service cards.
 
 use super::super::listening::LovedTrack;
-use super::library::{HomeAlbum, HomeArtist, Play};
+use super::library::{HomeAlbum, HomeArtist, Play, PlayedAlbum};
 use crate::discover::listening::{ArtistRow, ListenSource};
 use crate::discover::listening::{LastFmChartAlbum, RankedAlbum};
 use crate::discover::models::{
@@ -75,6 +75,27 @@ pub fn your_albums(albums: &[HomeAlbum]) -> Option<ChartSection> {
     )
 }
 
+/// Milestone Anniversaries: library albums turning 10, 20, 25, ... years
+/// old in `this_year`, oldest first.
+pub fn anniversaries(albums: &[HomeAlbum], this_year: i64) -> Option<ChartSection> {
+    let mut sorted: Vec<&HomeAlbum> = albums.iter().collect();
+    let age = |row: &HomeAlbum| this_year - row.year.unwrap_or(this_year);
+    sorted.sort_by(|a, b| age(b).cmp(&age(a)).then(b.year.cmp(&a.year)));
+    shelf(
+        "Milestone Anniversaries",
+        SectionKind::Albums,
+        sorted
+            .into_iter()
+            .take(ANNIVERSARY_ROWS)
+            .map(|row| SectionItem::Album(library_album(row)))
+            .collect(),
+        Some(ShelfSource::Library),
+    )
+}
+
+/// Albums Milestone Anniversaries shows.
+pub const ANNIVERSARY_ROWS: usize = 12;
+
 /// Your Artists: the library artists with the most albums.
 pub fn your_artists(artists: &[HomeArtist]) -> Option<ChartSection> {
     shelf(
@@ -140,6 +161,24 @@ pub fn popular_albums(rows: &[RankedAlbum]) -> Option<ChartSection> {
 /// Your Top Albums from ListenBrainz (this month).
 pub fn your_top_albums(rows: &[RankedAlbum]) -> Option<ChartSection> {
     ranked_albums("Your Top Albums", rows)
+}
+
+/// Your Top Albums from the user's own plays in DroppedNeedle, each with
+/// their plays.
+pub fn your_top_albums_local(rows: &[PlayedAlbum]) -> Option<ChartSection> {
+    shelf(
+        "Your Top Albums",
+        SectionKind::Albums,
+        rows.iter()
+            .take(SHELF_SIZE)
+            .map(|row| {
+                let mut item = library_album(&row.album);
+                item.listen_count = Some(row.plays);
+                SectionItem::Album(item)
+            })
+            .collect(),
+        Some(ShelfSource::Local),
+    )
 }
 
 /// Your Top Albums from Last.fm (this month). Last.fm ids name releases,
@@ -233,11 +272,13 @@ fn prompt(
 
 /// The connect-a-service cards home shows: a download client when none is
 /// set up, and ListenBrainz and Last.fm while neither is linked. The
-/// ListenBrainz card shows only while its reads are on (`listenbrainz_on`).
+/// ListenBrainz card shows only while its reads are on (`listenbrainz_on`),
+/// the Last.fm card only while the server has Last.fm on (`lastfm_on`).
 pub fn service_prompts(
     listenbrainz: bool,
     listenbrainz_on: bool,
     download_client: bool,
+    lastfm_on: bool,
     lastfm: bool,
 ) -> Vec<ServicePrompt> {
     let mut prompts = Vec::new();
@@ -272,19 +313,21 @@ pub fn service_prompts(
                 ],
             ));
         }
-        prompts.push(prompt(
-            PromptService::Lastfm,
-            "Connect Last.fm",
-            "Track your listening, compare stats, and discover music that matches your taste.",
-            "FM",
-            "primary",
-            [
-                "Scrobbling",
-                "Global listener stats",
-                "Artist recommendations",
-                "Play history",
-            ],
-        ));
+        if lastfm_on {
+            prompts.push(prompt(
+                PromptService::Lastfm,
+                "Connect Last.fm",
+                "Track your listening, compare stats, and discover music that matches your taste.",
+                "FM",
+                "primary",
+                [
+                    "Scrobbling",
+                    "Global listener stats",
+                    "Artist recommendations",
+                    "Play history",
+                ],
+            ));
+        }
     }
     prompts
 }

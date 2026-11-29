@@ -114,7 +114,7 @@ pub struct DownloadTaskResponse {
     pub user_id: String,
     /// `album` or `track`.
     pub download_type: String,
-    /// `soulseek`, `usenet` or `plugin:<key>`.
+    /// `soulseek`, `usenet`, `deezer` or `plugin:<key>`.
     pub source: String,
     /// What started the download.
     pub origin: DispatchOrigin,
@@ -168,7 +168,8 @@ pub struct DownloadTaskResponse {
     pub attempt_total: i64,
     /// Whether another source may still be tried.
     pub has_next_source: bool,
-    /// Files of this task wait in the held list for a decision.
+    /// Files of this task, or of another task for the same ask, wait in
+    /// the held list for a decision.
     pub held_for_review: bool,
     pub wrong_product_verdict_at: Option<f64>,
     pub wrong_product_detail: Option<String>,
@@ -357,6 +358,13 @@ pub struct ClearDownloadsResponse {
     pub cleared: i64,
 }
 
+/// Quarantine clear outcome.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ClearQuarantineResponse {
+    /// Blocklist entries removed.
+    pub cleared: i64,
+}
+
 /// Stop-all-retries outcome.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct StopRetriesResponse {
@@ -375,9 +383,9 @@ pub struct RetryAllResponse {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct QuarantineEntry {
     pub id: i64,
-    /// `soulseek`, `usenet` or `plugin:<key>`.
+    /// `soulseek`, `usenet`, `deezer` or `plugin:<key>`.
     pub source: String,
-    /// The client label: `slskd`, `sabnzbd`, or the source for plugins.
+    /// The client label: `slskd`, `sabnzbd`, `deemix`, or the source for plugins.
     pub client_id: String,
     /// Soulseek peer, empty for other sources.
     pub username: String,
@@ -406,7 +414,9 @@ impl From<QuarantineRow> for QuarantineEntry {
             _ => (String::new(), row.identity.clone()),
         };
         let client_id = match &tag {
-            Some(tag @ (SourceTag::Soulseek | SourceTag::Usenet)) => tag.client().to_owned(),
+            Some(tag @ (SourceTag::Soulseek | SourceTag::Usenet | SourceTag::Deezer)) => {
+                tag.client().to_owned()
+            }
             _ => row.source.clone(),
         };
         Self {
@@ -719,6 +729,22 @@ pub async fn delete_quarantine_handler(
     Ok(Json(DownloadActionResponse { success: true }))
 }
 
+/// Remove every blocklist entry so every release may be tried again.
+/// Admin only. `POST /api/v3/downloads/quarantine/clear`.
+#[utoipa::path(
+    post,
+    tag = "downloads",
+    path = "/api/v3/downloads/quarantine/clear",
+    responses((status = 200, body = ClearQuarantineResponse))
+)]
+pub async fn clear_quarantine_handler(
+    State(state): State<DownloadsState>,
+    _admin: Admin,
+) -> Result<Json<ClearQuarantineResponse>, ApiError> {
+    let cleared = state.queue.clear_quarantine().await?;
+    Ok(Json(ClearQuarantineResponse { cleared }))
+}
+
 /// Import a failed or short-landed task's files again, right away, from
 /// the files its last download left on disk (no new search or download).
 /// `POST /api/v3/downloads/tasks/{task_id}/reimport`. Admin only. Missing
@@ -997,6 +1023,7 @@ pub fn routes() -> Routes<DownloadsRoutes> {
         .user(routes!(activity_summary_handler))
         .admin(routes!(list_quarantine_handler))
         .admin(routes!(delete_quarantine_handler))
+        .admin(routes!(clear_quarantine_handler))
 }
 
 // Manual album searches.

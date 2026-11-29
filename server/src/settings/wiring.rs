@@ -15,6 +15,7 @@
 
 use std::sync::Arc;
 
+use crate::admin::backups::SecondFolderSite;
 use crate::appearance::store::AppearanceStore;
 use crate::appearance::wiring::AppearanceSetup;
 use crate::bootstrap::Outbound;
@@ -26,14 +27,20 @@ use crate::settings::musicbrainz::MusicBrainzLifecycle;
 use crate::settings::section_prefs::SectionPrefs;
 use crate::settings::services::SettingsService;
 use crate::settings::verify::{LiveProbes, VerifyProbes};
+use droppedneedle_acquire::probes::DeemixChecks;
 use droppedneedle_auth::sqlite::LastFmLinks;
 use droppedneedle_catalog::metadata::library::LocalCatalog;
 use droppedneedle_kernel::mount::{Routes, routes};
 use droppedneedle_kernel::platform::Platform;
+use droppedneedle_kernel::runtime_config::secret_sections::TypedLibrary;
 use droppedneedle_kernel::runtime_config::settings_error::SettingsError;
 use droppedneedle_library::management::settings::service::LibraryManagementService;
+use droppedneedle_library::policy::OtherFolders;
 use droppedneedle_library::publish::bin::BinSource;
-use droppedneedle_library::settings_models::LibraryManagementSettingsResponse;
+use droppedneedle_library::removed_roots::RemovedRootCleanup;
+use droppedneedle_library::settings_models::{
+    LibraryManagementSettingsResponse, LibrarySettingsResponse,
+};
 use droppedneedle_providers::Providers;
 
 /// Everything the settings routers need, built once at boot.
@@ -46,11 +53,18 @@ pub struct SettingsSetup {
     policy: Arc<LibraryPolicyService>,
     /// Checks the recycle bin path the Library Management settings show.
     bins: BinSource,
+    /// The download and import folders the library settings warn a
+    /// library folder overlaps.
+    other_folders: OtherFolders,
     /// The scan history the schedule shows its last scan from.
     scans: Arc<LocalCatalog>,
     /// The appearance routes, which save the site section through the
     /// same service.
     appearance: AppearanceSetup,
+    /// Deemix's Test, on the session DroppedNeedle keeps with Deemix.
+    deemix: Arc<DeemixChecks>,
+    /// Checks and marks the second backups folder an admin saves.
+    second_folder: SecondFolderSite,
 }
 
 impl SettingsSetup {
@@ -62,7 +76,10 @@ impl SettingsSetup {
     /// section prefs read Last.fm links through `lastfm`, and the Library
     /// Management settings say through `bins` when the recycle bin path is
     /// not used. The appearance routes use `appearance`, the store the
-    /// admin routes share.
+    /// admin routes share, and Deemix's Test `deemix`, the checks on the
+    /// session the Deezer source keeps. A save of a person's section
+    /// switches queues their Discover app playlists' refresh through
+    /// `app_lists`.
     #[allow(clippy::too_many_arguments)]
     pub fn build(
         platform: &Platform,
@@ -73,6 +90,8 @@ impl SettingsSetup {
         lastfm: LastFmLinks,
         bins: BinSource,
         appearance: AppearanceStore,
+        deemix: Arc<DeemixChecks>,
+        app_lists: crate::settings::section_prefs::QueueAppLists,
     ) -> Self {
         let store = platform.settings.clone();
         let service = Arc::new(
@@ -83,6 +102,7 @@ impl SettingsSetup {
             policy: Arc::new(LibraryPolicyService::new(
                 service.clone(),
                 Arc::new(SqliteLibraryPolicyCatalog::new(platform.db.clone())),
+                RemovedRootCleanup::new(platform.db.clone(), platform.clock.clone(), store.live()),
             )),
             appearance: AppearanceSetup::build(platform, appearance, service.clone()),
             service,
@@ -92,17 +112,28 @@ impl SettingsSetup {
                 platform.db.clone(),
                 platform.clock.clone(),
                 lastfm,
+                app_lists,
             )),
             bins,
+            other_folders: OtherFolders::new(
+                droppedneedle_acquire::wiring::recycle_guard(
+                    &platform.settings,
+                    platform.config.imports_dir(),
+                    platform.config.slskd_downloads_path.clone(),
+                    platform.config.plugins_dir(),
+                ),
+                platform.settings.live(),
+            ),
             scans: Arc::new(LocalCatalog::new(platform.db.clone())),
+            deemix,
+            second_folder: SecondFolderSite::new(platform),
         }
     }
 
     /// The Verify probes production uses: keys are checked through the
-    /// clients in `providers` and the platform's shared HTTP client.
+    /// clients in `providers` and the platform's HTTP clients.
     pub fn live_probes(platform: &Platform, providers: &Providers) -> Arc<dyn VerifyProbes> {
         Arc::new(LiveProbes::new(
-            platform.http.shared().clone(),
             platform.http.same_host_redirects().clone(),
             platform.http.no_redirect().clone(),
             providers,
@@ -113,6 +144,51 @@ impl SettingsSetup {
     /// The wired section service.
     pub fn service(&self) -> &SettingsService {
         &self.service
+    }
+
+    /// The second backups folder's checks.
+    pub fn second_folder(&self) -> &SecondFolderSite {
+        &self.second_folder
+    }
+
+    /// Each settings section's key, whether it was ever saved, and whether
+    /// it reads now. States only, never values.
+    pub fn section_states(&self) -> Vec<(&'static str, bool, bool)> {
+        let unreadable = self.unreadable_sections();
+        droppedneedle_kernel::runtime_config::registry::SECTION_KEYS
+            .iter()
+            .map(|key| {
+                (
+                    *key,
+                    self.service.store.revision(key) > 0,
+                    unreadable.contains(key),
+                )
+            })
+            .collect()
+    }
+
+    /// The keys of the settings sections that do not read now.
+    pub fn unreadable_sections(&self) -> Vec<&'static str> {
+        droppedneedle_kernel::runtime_config::registry::unreadable_sections(&self.service.store)
+    }
+
+    /// What keeps the saved recycle bin from being used, if anything does,
+    /// with the saved bin path.
+    /// `None` too while the Library Management settings do not read, which
+    /// the unreadable sections already name. Blocking: it resolves paths.
+    pub fn recycle_bin_warning_blocking(
+        &self,
+    ) -> Option<(
+        droppedneedle_library::settings_models::RecycleBinWarning,
+        String,
+    )> {
+        let management = self
+            .service
+            .store
+            .get::<droppedneedle_kernel::runtime_config::sections::LibraryManagement>()
+            .ok()?;
+        let warning = self.bins.warning(&management.recycle_bin_path)?;
+        Some((warning, management.recycle_bin_path))
     }
 
     /// `response` with what keeps a recycle bin from being used, if
@@ -129,6 +205,33 @@ impl SettingsSetup {
             Err(error) => tracing::warn!(%error, "recycle bin check did not run"),
         }
         response
+    }
+
+    /// `response` with a warning for each library folder that overlaps a
+    /// download folder or the import folder.
+    pub async fn with_folder_warnings(
+        &self,
+        mut response: LibrarySettingsResponse,
+    ) -> LibrarySettingsResponse {
+        let warnings = self
+            .folder_warnings(response.settings.clone().into_inner())
+            .await;
+        response.warnings.extend(warnings);
+        response
+    }
+
+    /// A warning for each folder of `library` that overlaps a download
+    /// folder or the import folder. The check resolves paths, so it runs
+    /// on the blocking pool.
+    pub async fn folder_warnings(&self, library: TypedLibrary) -> Vec<String> {
+        let others = self.other_folders.clone();
+        match tokio::task::spawn_blocking(move || others.overlap_warnings(&library)).await {
+            Ok(warnings) => warnings,
+            Err(error) => {
+                tracing::warn!(%error, "library folder overlap check did not run");
+                Vec::new()
+            }
+        }
     }
 
     /// The library policy routes' service.
@@ -183,6 +286,11 @@ impl SettingsSetup {
     pub fn appearance(&self) -> &AppearanceSetup {
         &self.appearance
     }
+
+    /// Deemix's Test.
+    pub fn deemix(&self) -> &DeemixChecks {
+        &self.deemix
+    }
 }
 
 /// Every settings route: the section registry's, the hand-written
@@ -198,6 +306,8 @@ pub fn routes() -> Routes<SettingsSetup> {
         .admin(routes!(h::preview_library_policy_apply))
         .admin(routes!(h::get_restorable_library_roots))
         .admin(routes!(h::restore_library_roots))
+        .admin(routes!(h::get_removed_library_roots))
+        .admin(routes!(h::drop_removed_library_root_tracks))
         .admin(routes!(h::verify_jellyfin))
         .admin(routes!(h::verify_navidrome))
         .admin(routes!(h::verify_plex))
@@ -214,6 +324,7 @@ pub fn routes() -> Routes<SettingsSetup> {
         .admin(routes!(h::verify_musicbrainz))
         .admin(routes!(h::activate_brainzmash))
         .admin(routes!(h::test_slskd))
+        .admin(routes!(h::test_deemix))
         .admin(routes!(h::get_sabnzbd, h::put_sabnzbd))
         .admin(routes!(h::test_sabnzbd))
         .admin(routes!(h::get_nzbget, h::put_nzbget))

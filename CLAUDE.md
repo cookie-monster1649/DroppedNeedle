@@ -18,9 +18,10 @@ Maintainers may keep a gitignored local file that adds to this one.
   `server/src` (router, startup, state, admin and settings routes, the API
   document, the web UI), the migration tool in `server/tool` on top, and
   the mock servers in `server/testkit`. Integration tests are in
-  `server/tests/<binary>/`, sharing `server/tests/common`. `frontend/` is
-  the SvelteKit SPA, `sdk/python/` and `examples/plugins/` the plugin
-  helper and examples.
+  `server/tests/<binary>/`, sharing `server/tests/common`; the gates that
+  read the source as text are the test-only crate `server/gates`.
+  `frontend/` is the SvelteKit SPA, `sdk/python/` and `examples/plugins/`
+  the plugin helper and examples.
 - User-facing docs: `README.md`, `PLUGINS.md`, `docs/`, `CONTRIBUTING.md`.
 
 ## Ground rules
@@ -57,9 +58,9 @@ In every change:
   series, nothing unrelated in a commit.
 - **Before every commit and push**, read the diff and message as a stranger
   browsing the public repo would, and fix what you find. The Writing rules
-  apply. No leftovers: plans, summaries, reports or notes files,
-  narration comments, commented-out code, debug prints.
-  Nothing private: review notes, local config, credentials, test output.
+  apply. No leftovers: plans, summaries, reports or notes files, narration
+  comments, commented-out code, debug prints. Nothing private: review notes,
+  local config, credentials, test output.
 - Stage files by name. Never `git add -A` or `git add -f`: they sweep in stray
   and gitignored private files.
 
@@ -75,13 +76,22 @@ Run from the repo root. `make help` lists every target.
 - Focused run: `cd server && cargo test --test <binary> <module>`. The
   binaries are `library`, `acquire`, `compat`, `catalog`, `media` and
   `server` (everything else); the tool's are
-  `cargo test -p droppedneedle-tool --test tool <module>`.
+  `cargo test -p droppedneedle-tool --test tool <module>`; the source-text
+  gates run with `cargo test -p droppedneedle-gates [<module>]`, which
+  builds none of the server.
 - A crate's unit tests: `cargo test -p droppedneedle-<crate>`;
   `cargo test --lib` runs only the server crate's.
 - CI is path-filtered: `v3-ci.yml` runs on code changes and adds
-  `cargo audit`, `cargo deny check` and a container boot test,
-  `frontend-ci.yml` runs on `frontend/` changes. Green locally never excuses
-  red CI.
+  `cargo audit`, `cargo deny check` and a container boot test of a quicker
+  build of the same code (the `ci-e2e` profile); the release workflow boots
+  the shipping build before it publishes, and the dev image is built only
+  after CI passes on main. `frontend-ci.yml` runs on `frontend/` changes.
+  Green locally never excuses red CI.
+- The Rust version is `rust-toolchain.toml`'s channel; the image's AlmaLinux
+  8 builder installs it through rustup, `e2e-mocks.Dockerfile`'s `FROM rust:`
+  line and `rust-version` match it, and CI's pin check holds them equal. The
+  shipped binaries need glibc 2.28 at most; `server/scripts/glibc-floor.sh`
+  checks it in the image build.
 - Clippy rejects `unwrap`, `expect` and `panic!` outside tests. Eslint rejects
   raw `fetch` and hand-built `/api/v3` strings.
 - `make contract-check` and `make contract-write` take the document from the
@@ -112,10 +122,10 @@ Run from the repo root. `make help` lists every target.
   areas is one.
 - Wall time comes from the one kernel clock (`kernel/src/clock.rs`, passed
   in), never `SystemTime::now()` in an area; tests use the kernel's
-  `test_support::ManualClock`.
-  Files that still read the system clock are listed with a reason in
-  `server/clock-outside-kernel.txt`; `source_gates.rs` fails on any other
-  read and on a listed file that no longer reads it.
+  `test_support::ManualClock`. Files that still read the system clock are
+  listed with a reason in `server/clock-outside-kernel.txt`;
+  `source_gates.rs` fails on any other read and on a listed file that no
+  longer reads it.
 - Every route is registered through the mount API in
   `server/kernel/src/mount.rs`: documented routes with `routes!` over their
   `#[utoipa::path]`, one path per call, in a posture group (public, user,
@@ -127,7 +137,9 @@ Run from the repo root. `make help` lists every target.
   plugins, media, catalog, acquire, compat, then the server crate and the
   tool. A crate uses only crates below it, and Cargo refuses an upward
   import. A new `droppedneedle-*` dependency in a crate's `Cargo.toml` is
-  an architecture change and the maintainer's call.
+  an architecture change and the maintainer's call. Two test-only crates
+  sit outside the layers: the mock servers (`testkit`) and the source-text
+  gates (`gates`), which depend on no `droppedneedle-*` crate.
 - `/api/v3` is snake_case with no duty to v2 shapes. Types are generated,
   never hand-copied: after a route or type change run `make contract-write`,
   commit both generated files and update the frontend query hooks in the same
@@ -150,26 +162,38 @@ Run from the repo root. `make help` lists every target.
 - No handler's message survives at 5xx. Handlers return `ApiError`
   (`server/kernel/src/error.rs`), and the boundary in
   `server/src/middleware.rs` is the only place a 5xx body is written and
-  logged. A 5xx answers the fixed internal error with the request id,
-  except the closed list in `Unavailable` (server busy, media server down,
-  GitHub refusing, limiting or failing a plugin install, the server waiting
-  for its upgrade from v2), each with a fixed sentence. A compat 5xx gets
-  its protocol's failure shape. A message a user must read needs an honest
-  4xx or a new `Unavailable` row.
+  logged. A 5xx answers the fixed internal error with the request id, except
+  the closed list in `Unavailable` (server busy, media server down, GitHub
+  refusing, limiting or failing a plugin install, the server waiting for its
+  upgrade from v2, or a full disk), each with a fixed sentence. A compat 5xx
+  gets its protocol's failure shape. A message a user must read needs an
+  honest 4xx or a new `Unavailable` row.
+- A full disk is `DISK_FULL` (507, no `Retry-After`): the boundary, upgrade
+  mode's included, gives it instead of the fixed internal error while the
+  data or temp folder has under 64 MiB free. It reads that space through the
+  free-space probe it is built with, never from the error's text.
 - Request bodies and query strings are read through `ValidJson` and
   `ValidQuery` from `server/kernel/src/extract.rs`, never an area's own
   copy.
 - The app connect token step (`POST /api/v3/auth/app-connect/token`) is
   OAuth 2.0 (RFC 6749): a form body read by its own parser and the RFC's
   `{"error"}` shape at 400; its 5xx still go through the boundary.
+- A route an outside service sends the browser back to (the single
+  sign-on, Spotify and MusicBrainz callbacks) answers what its handler
+  decides with a redirect into the web UI, never a JSON body. The address
+  is the base path plus fixed text: a failure carries only a fixed code the
+  page turns into a sentence, never a value from the request or the outside
+  answer. The single sign-on callback's redirects are `no-store`, its codes
+  are `OidcFailure`, and its busy and internal faults still go to the
+  boundary.
 - A paged list answers the kernel's `Page<T>` (`server/kernel/src/page.rs`):
   an opaque cursor read through `PageRequest` (one that does not decode
   is a 400), a limit clamped to the list's maximum, `next_cursor` null on
   the last page, and a `total` only where the list counts rows. The
   library's lists use it; other areas move to it when they are next
   touched.
-- `server/tests/server/http_gate.rs` holds the one way in for errors and
-  extractors; an allowlist entry needs a reason beside it and is the
+- `server/gates/tests/gates/http_gate.rs` holds the one way in for errors
+  and extractors; an allowlist entry needs a reason beside it and is the
   maintainer's call.
 
 **Auth**
@@ -191,13 +215,13 @@ Run from the repo root. `make help` lists every target.
   service that needs an admin takes an `&Admin`, which only an admin
   principal from a request can make. A role check written as an `if` is a
   bug unless it depends on the request body or a setting; a check that a
-  resource belongs to the caller stays in the service
-  (`Principal::is_admin` for owner-or-admin). Auto-approve and quota skips
-  read `principal.role()` and are not access checks. Work done for a user
-  with no request builds its principal only through
-  `Principal::acting_for`, in the service doing the work, from the stored
-  row; it never proves a role and never signs a request in.
-  `server/tests/server/caller_shapes.rs` enforces this.
+  resource belongs to the caller stays in the service (`Principal::is_admin`
+  for owner-or-admin). Auto-approve and quota skips read `principal.role()`
+  and are not access checks. Work done for a user with no request builds its
+  principal only through `Principal::acting_for`, in the service doing the
+  work, from the stored row; it never proves a role and never signs a
+  request in. `caller_shapes.rs` in the gates crate and
+  `server/tests/server/caller_groups.rs` enforce this.
 - Compat APIs and the wrapped routes have their own credentials outside that
   gate. Never assume `/api` auth covers them.
 - A locked-out admin recovers from the host: stop the server, run
@@ -209,19 +233,19 @@ Run from the repo root. `make help` lists every target.
 **Database**
 - One SQLite file, WAL mode, local filesystem, opened only in
   `server/kernel/src/db/`; outside it only where
-  `server/tests/server/source_gates.rs` lists: the boot stamp probe, backup
-  checks, the offline tool and the test template. The same gate keeps
+  `server/gates/tests/gates/source_gates.rs` lists: the boot stamp probe,
+  backup checks, the offline tool and the test template. The same gate keeps
   hand-run transactions, pragmas, connection hooks, ATTACH/VACUUM and leaked
   values inside `db/`, and `Lane::Bulk` inside `db/` and the scan, whose
   writes may wait out a WAL hold. A journal write before a file moves is a
   durable write (`Durable`), so a publish step cannot place a file ahead of
-  its row. One server process per data directory, always: the writer
-  lane only orders writes within one process, so boot takes an exclusive
-  lock (`DataLock::server`) and a second server on the folder refuses to
-  start. A server started on v2 data holds only the server lock
-  (`DataLock::server_only`) until Continue takes the shared lock.
-  rusqlite is the only SQLite library (`source_gates.rs` refuses another in
-  the lock).
+  its row. One server process per data directory, always: the writer lane
+  only orders writes within one process, so boot takes an exclusive lock
+  (`DataLock::server`) and a second server on the folder refuses to start. A
+  server started on v2 data holds only the server lock
+  (`DataLock::server_only`) until Continue takes the shared lock. rusqlite
+  is the only SQLite library (`source_gates.rs` refuses another in the
+  lock).
 - One exception: provider answers are cached in `metadata-cache.db` (in
   `CACHE_DIR`, or beside `library.db` when that folder is refused), a
   throwaway file opened in `kernel/src/db/cache/` under a lock of its own,
@@ -230,17 +254,28 @@ Run from the repo root. `make help` lists every target.
   one that does not read, is deleted and rebuilt at start; rows otherwise
   carry across releases, and a release that must clear stale answers bumps
   `CACHE_VERSION`), a row that does not decode reads as a miss, it is never
-  backed up or exported, keeps its rows under 512 MB, and holds nothing that cannot be
-  fetched again. A cache key starts with its source and carries every value
-  that changes the answer, so no settings save clears it, and a lookup that
-  met any failure stores nothing.
+  backed up or exported, keeps its rows under 512 MB, and holds nothing that
+  cannot be fetched again. A cache key starts with its source and carries
+  every value that changes the answer, so no settings save clears it, and a
+  lookup that met any failure stores nothing.
+- A second exception: the provider facts Discover keeps (similar artists,
+  listener counts, album lists and band links, in
+  `catalog_artist_neighbours`, `catalog_artist_listeners`,
+  `catalog_artist_albums` and `catalog_band_links` with their
+  `catalog_fact_fetches` rows) live in `library.db`, written only by
+  `catalog/src/discover/facts/`. A reader at background priority reads their
+  rows only and records what is missing as wanted; background reads for them
+  go only through one job (`discover.facts`), and a reader a person waits on
+  may read one nobody has asked about and keep it, except band links, which
+  only that job reads. A band-link read is identity-critical: a MusicBrainz
+  that does not answer is a failure, never "no links". A failed read keeps
+  the rows. Clear provider data empties them; the read counter stays.
 - All writes go through the single writer lane, one transaction per atomic
-  change. No network calls inside one: writes run one at a time, so a slow one
-  stalls the rest.
-  The offline upgrade tool is the one exception: with the server stopped and the
-  data lock held, the importer writes on one connection, because it attaches
-  the export (which a transaction refuses) and a large section outlasts the
-  lane's time limit.
+  change. No network calls inside one: writes run one at a time, so a slow
+  one stalls the rest. The offline upgrade tool is the one exception: with
+  the server stopped and the data lock held, the importer writes on one
+  connection, because it attaches the export (which a transaction refuses)
+  and a large section outlasts the lane's time limit.
 - Reads go through the `Db`'s read pools. A read closure holds one
   connection and one snapshot for its whole length: on the request path it
   runs one statement, and statements share a closure only when they must
@@ -250,28 +285,29 @@ Run from the repo root. `make help` lists every target.
 - A write closure fails with the caller's own error type
   (`E: From<DbError>`); an outcome a caller branches on is a variant of that
   type, never the text of a database error. A chunked write commits chunk by
-  chunk: any prefix may be all that lands, so use it only where each chunk is
-  a complete change. Its error says how many rows committed, and a caller
+  chunk: any prefix may be all that lands, so use it only where each chunk
+  is a complete change. Its error says how many rows committed, and a caller
   resumes from there.
 - SQL text lives in the area's `sql.rs`, declared through `sql!`
   (statements, fragments, and families whose builders take only
   `sql_choice!`, `bool` or `ListLen` values);
-  `every_registered_statement_prepares` prepares each against the schema.
-  A crate with a `sql.rs` lists it and has a row in that test. A gate
-  (`raw_sql_stays_in_sql_files`) keeps raw SQL out of every other file;
-  its one permanent exception is the v2 export's bundle builder, which
-  builds each statement at run time from the columns the v2 database has.
-  A `sql!` block whose statements read a v2 database starts with
-  `schema = V2;` and is prepared against the v2 fixture.
+  `every_registered_statement_prepares` prepares each against the schema. A
+  crate with a `sql.rs` lists it and has a row in that test. A gate
+  (`raw_sql_stays_in_sql_files`) keeps raw SQL out of every other file; its
+  one permanent exception is the v2 export's bundle builder, which builds
+  each statement at run time from the columns the v2 database has. A `sql!`
+  block whose statements read a v2 database starts with `schema = V2;` and
+  is prepared against the v2 fixture.
 - A statement that answers more than one column is read through a `row` in its
   `sql!` block, whose fields the schema test holds to the statement's columns.
   A family's row names its builders (`row Name for family [builder]`).
 - `db::time` (`kernel/src/db/time.rs`) says what a stored time is: a row reads
   an `_at` column it turns into seconds as `Millis`, whose decode fails on
   anything but an integer, and the library converts it with `clock::at_secs`.
-- SQLite is built with its memory counters off (`SQLITE_DEFAULT_MEMSTATUS=0`), in
-  `.cargo/config.toml` and the Dockerfile: on every allocation they take one
-  process-wide mutex. `persist_schema` holds it.
+- SQLite is built with its memory counters off
+  (`SQLITE_DEFAULT_MEMSTATUS=0`), in `.cargo/config.toml` and the
+  Dockerfile: on every allocation they take one process-wide mutex.
+  `persist_schema` holds it.
 - Migrations are numbered and forward-only, starting from the v3 baseline
   in `server/migrations/`. One runner, keyed on `user_version`, applies each
   listed file above the stamp in number order, each in one transaction with
@@ -298,6 +334,39 @@ Run from the repo root. `make help` lists every target.
   checks it); a state column is backed by a Rust enum declared through the
   kernel's `spelled!`, with a CHECK listing exactly its values
   (`every_state_column_lists_exactly_its_enums_values`).
+- A person's plays go with their account: `library_play_history.user_id`
+  cascades from `auth_users`, and a new per-person table cascades the same
+  way.
+- How a playback ended lives in `media_playback_events`, written only
+  through `media/src/playback/events.rs` (the web player's
+  `POST /api/v3/playback/events` and compat stop reports). It sits beside
+  `library_play_history` and never counts as a play: no play count,
+  scrobble or statistic reads it.
+- A person's ListenBrainz history lives in `media_imported_listens`, written
+  only by `media/src/history/`: from an export ZIP they upload or, with a
+  ListenBrainz link, one asked for through ListenBrainz's export API
+  (`export.rs`), then kept current by `listens.sync`, each listen once by
+  its time and names. An imported listen is never a play: nothing writes
+  `library_play_history` from it, no play count, scrobble or statistic reads
+  it, and a listen in the same second as one of their plays here is not
+  kept. Every import write checks the person's `media_history_imports` row
+  still reads the same file, so a forget stops an import already under way.
+- "Forget my history" (`catalog/src/discover/forget.rs`) deletes a person's
+  pick record, how their plays ended, their imported ListenBrainz history
+  (its import marked `forgotten` and its jobs cancelled in the same write),
+  their Discover activity, their taste and candidate pool, their weekly sets
+  (and when their first set began waiting), their Daily Mixes, the playlists
+  Discover keeps for their apps and their saved pages, by user id and safe
+  to run again. It keeps plays, the library, requests and what the
+  person chose themselves: their answers to Discover, their tunings, their
+  Later pile, the artists they named, their set day and how far their picks
+  go. Every table with a column ending `user_id` is listed in
+  `server/forget-coverage.txt` as forgotten, kept (with its reason) or not
+  personal, and `persist_schema.rs` fails on one left out.
+- A list on rotation is a `catalog_playlists` row named by its row in
+  `catalog_rotation_lists`; only its refresh
+  (`catalog/src/collections/rotation/`) writes its songs, it is read-only
+  on the web and in apps, and it reads only the person's own data.
 - Every table has one owning area, listed in `server/table-owners.txt` and
   checked by a test. Only the owner writes and migrates it.
 - A read model derived from other tables (a summary table or a column) is
@@ -307,16 +376,55 @@ Run from the repo root. `make help` lists every target.
   source rows after each kind of write. Trigger guards compare OLD and NEW
   with `IS NOT` and fire only when a value the rule reads changed; a guard
   may also skip a refresh that can only add a reason the kept row already
-  has. The
-  tables it follows are never written with REPLACE, which removes rows
-  without firing their delete triggers.
+  has, and a delete trigger may skip its refresh while the row's account
+  is gone, when a trigger on the account's delete removes all of that
+  account's kept rows (SQLite runs a parent's cascades after removing its
+  row and before its AFTER DELETE trigger). The tables it follows are
+  never written with REPLACE, which removes rows without firing their
+  delete triggers.
+- A result Discover computes per person is not a read model, and the trigger
+  rule above does not apply to it. The taste build and the candidate pool
+  are rebuilt whole by their job and written only by `rebuild` in
+  `engine/taste_store.rs` and `engine/pool_store.rs`; the weekly set is
+  computed once and written only by `weekly_store::keep`, which never
+  replaces a week's set; each person's Daily Mixes are rebuilt whole once a
+  UTC day by the `discover.mixes` job and written only by `keep` in
+  `discover/mixes/store.rs`. Besides these, only Forget deletes their rows.
 
 **Background work and outbound HTTP**
 - Loops are cancellable, back off with jitter and re-read settings each
   iteration. A spawned task nobody awaits logs its own failure.
 - Every loop runs on the one loop supervisor (`kernel/src/jobs/supervisor.rs`)
   and appears in the admin jobs view. A spawn outside it is listed, with
-  its reason, in `server/tests/server/source_gates.rs`.
+  its reason, in `server/gates/tests/gates/source_gates.rs`.
+- Discover's background work is queued only from
+  `catalog/src/discover/due.rs`: `clock_pass` from the demand tick (nothing
+  while `DISCOVER_WARMER_ENABLED` is off), `visit` where the page records a
+  person's activity, and `queue_now` inside another write. A person's
+  Daily Mixes (`discover.mixes`) and the playlists Discover keeps for their
+  apps (`discover.app_lists`) are queued there too: the mixes once a UTC day
+  and again the day their first pool lands, the app lists after the mixes,
+  the weekly set and a section switch save. Who is due a
+  taste build, a pool build or a weekly set is decided in
+  `engine/schedule.rs`, which only those first two ask. A person's
+  ListenBrainz history jobs (`listens.import`, `listens.sync`) are queued
+  only by media's own due rule (`media/src/history/due.rs`), which
+  `clock_pass`, `visit` and the Profile's history routes call, and by an
+  upload or a running step.
+- Spotify sync (`acquire/src/spotify_sync/`) is one job kind keyed per
+  playlist, queued only by its due tick, its switch, a grant decision, a
+  Spotify reconnect, the import route and a kept album (below). It reads a
+  playlist's songs only when its `snapshot_id` changed or once a day (Liked
+  Songs: newest first, to the first page holding a song already taken),
+  adds what is new in one write with its row in
+  `catalog_playlist_source_songs` (at the end; Liked Songs at the top), and
+  never removes, reorders or adds a song twice. A plain user's sync
+  requests nothing until an admin approves that playlist's grant, though
+  it still looks for its songs' albums; a pass requests at most 25 songs,
+  looks for at most 25 albums and reads MusicBrainz to file at most 25
+  songs, waits on a full quota, and never asks again for a song it
+  followed up. It does not read Discover's feedback:
+  the songs are a person's own choice.
 - A worker that hears a busy database puts its job back and tries again
   later. Busy never spends an attempt or marks work failed.
 - Durable operations are SQLite state machines with idempotency keys and
@@ -334,12 +442,17 @@ Run from the repo root. `make help` lists every target.
   `Retry-After`, with a row in `rates.rs`. No area builds its own request
   to the internet. Services the user runs keep one client each, built from
   the factory, with no rate limiter: media servers through
-  `ConnectionResolver` (below), and slskd, SABnzbd, Lidarr and Prowlarr
-  through their client in acquire. The caller always states its priority
+  `ConnectionResolver` (below), and slskd, SABnzbd, NZBGet, Lidarr, Prowlarr and
+  Deemix through their client in acquire, sharing `acquire/src/http.rs` for URL
+  joining, retries, capped reads, status mapping and JSON decode. The caller always states its priority
   (a person waiting is user priority, background work is background);
   there is no default. slskd and Prowlarr calls follow a redirect only on
   the same host and never to http (the factory's `same_host_redirects`),
   so their keys go nowhere else; an NZB link follows the grab hop rules.
+  Deemix has no sign-in of its own and some of its routes crash it: its
+  client (`acquire/src/deemix/client.rs`) calls only the routes listed
+  there, follows no redirect, and never stores a Deezer sign-in, only
+  reusing the one Deemix saved.
 - Keep 401/403, 404 and 400 distinct. Raw transport errors never reach a
   response.
 - A client for a user's media server (Jellyfin, Navidrome, Plex) is built
@@ -350,20 +463,46 @@ Run from the repo root. `make help` lists every target.
 - LAN services (slskd, SABnzbd) get no rate limiter. Public APIs follow the
   one rate table in `server/providers/src/rates.rs`, which the limiters are
   built from; each row carries the date and source it was verified against.
-  `server/tests/server/providers_gate.rs` refuses a rate written anywhere
-  else, an HTTP client in a provider file and a priority nobody chose.
+  `server/gates/tests/gates/providers_gate.rs` refuses a rate written
+  anywhere else, an HTTP client in a provider file and a priority nobody
+  chose.
   Change a limit only after re-verifying it against the provider's docs.
 - Pace per install is not enough. MetaBrainz counts the total across every
   install, so ListenBrainz and MusicBrainz reads are cached for as long as the
   data allows, background work never refetches what a kept row can answer, and
   a user's chosen source is asked first, the other only when it cannot answer.
   A change that adds calls to them says how many a day, for one active install.
+- Background reads to ListenBrainz and the official MusicBrainz service made
+  for Discover, a person's history import and sync included (through media's
+  `ReadBudget` port, which catalog's `KeptFacts` implements), are counted by
+  day in `catalog_background_read_days`, only when a request goes out, and
+  stop once the day reaches `facts::plan::ceiling`: 60 plus 30 for each
+  person seen in seven days, at most 300, and none while nobody was seen.
+  "Is this person active" is `droppedneedle_auth::sqlite::seen_since`, and
+  nothing else reads those columns for it.
+- New releases from a person's artists are cut from one install-wide feed:
+  ListenBrainz's sitewide fresh releases of the last 90 days, read with no
+  token by the `discover.fresh_feed` job
+  (`catalog/src/discover/listening/fresh.rs`) at most twice a UTC day and
+  kept in the provider cache under one key. Nothing reads fresh releases per
+  person, and readers never dial out.
+- Every "similar to" list reads one answer per artist from
+  `catalog/src/discover/listening/similar.rs`: ListenBrainz labs'
+  co-listening list, kept in `catalog_artist_neighbours` with each
+  neighbour's count in `catalog_artist_listeners`, ordered by score over the
+  neighbour's listener count to `FAME_EXPONENT`. Last.fm's list stands in
+  only while ListenBrainz reads are off or have nothing for the artist,
+  except in the candidate pool, which reads it beside labs' as a second
+  opinion (Discover, below). No list is ordered or cut by listen counts
+  alone. A failed labs read rests labs in the ListenBrainz client, so a pass
+  stops at its first failure.
 - The User-Agent is `DroppedNeedleApp/v<version> (<contact>; <site>)`, the form
   MetaBrainz's gateway matches. Never change it, or send another name to get
   past a refusal, without asking the provider first.
 - The limits, from `rates.rs`, with the day each was last read at its source
   ("theirs" is a published limit we must keep, "ours" a pace we chose where none
-  is published). `providers_gate.rs` holds this table to `rates.rs`:
+  is published). `server/tests/server/providers_rates.rs` holds this table
+  to `rates.rs`:
 
   | Source | Keep to | Basis | Last read |
   |---|---|---|---|
@@ -396,9 +535,19 @@ Run from the repo root. `make help` lists every target.
 - Addresses of outside services that are fixed in code live in
   `bootstrap::Outbound`. `Outbound::live()` is the only production source:
   never read one from the environment or from settings.
+- The setup guide (`/settings/setup`) only suggests. It asks only the names
+  and ports in `bootstrap::Outbound`, through the factory's `lan_probe`
+  client: one fixed GET each with no key, cookie or sign-in, no redirect,
+  three seconds in all, read through `read_capped` into typed shapes, and
+  only to private or loopback addresses. It reads folder listings without
+  opening files or following links, and checks each suggestion with the code
+  the save uses. Nothing from an answer becomes an address or a setting: it
+  fills in the forms Settings shows, and only each form's Save writes.
 - Treat every outside server as hostile, the user's own media server and
   download client included. Read a response body only through
-  `http_client::read_capped`. Never join a value from a request or from a
+  `http_client::read_capped`, or `read_capped_to` for a file too large to
+  hold in memory (the provider executor's `download`, which streams it to
+  disk under a cap). Never join a value from a request or from a
   server's answer into an outbound URL as text: validate it and build the URL
   from the parsed base. Relay a server's bytes only under a content type of
   ours from a short allowlist, with `nosniff` and a sandbox policy. A path a
@@ -410,11 +559,11 @@ Run from the repo root. `make help` lists every target.
   opener is the kernel's one no-follow opener (`kernel/src/beneath.rs`),
   which local cover art and the scan's folder images also read through.
 - Response security headers are added in one place,
-  `server/src/security_headers.rs`: the web UI's content-security policy,
-  a "nothing runs here" policy and `nosniff` on every other native
-  response, and `Cache-Control: no-store` on any `/api/v3` JSON answer that
-  sets no cache rule of its own. A route sets its own policy only to be
-  stricter. Compat responses are left alone.
+  `server/src/security_headers.rs`: the web UI's content-security policy, a
+  "nothing runs here" policy and `nosniff` on every other native response,
+  and `Cache-Control: no-store` on any `/api/v3` JSON answer that sets no
+  cache rule of its own. A route sets its own policy only to be stricter.
+  Compat responses are left alone.
 - A playlist entry's cover address is loaded by everyone who reads the
   playlist, so it is kept only through `entry_cover`
   (`catalog/src/collections/entry_cover.rs`): one of DroppedNeedle's own
@@ -433,7 +582,7 @@ Run from the repo root. `make help` lists every target.
   again. A start never mints an encryption key over a database that holds
   settings or accounts.
 - A service holds a live handle (`Live<S>`) to its settings section, never
-  a copied value; `server/tests/server/source_gates.rs` keeps the store
+  a copied value; `server/gates/tests/gates/source_gates.rs` keeps the store
   itself to the composition roots and the settings writers. A setting
   nothing reads is a bug (`settings_readers.rs` checks every stored field
   has a reader). A section's get and put routes come from one table,
@@ -450,11 +599,13 @@ Run from the repo root. `make help` lists every target.
   `SECRET_MASK`, on the server and in the web UI. Each settings section is
   listed once in `runtime_config/registry.rs` and declares its save effects
   there.
-- The audio stack is decided: lofty behind its save
-  wrapper, symphonia, rusty-chromaprint, ffmpeg for transcoding, no WMA.
-  The image's ffmpeg is a slim LGPL-only build: a new codec goes on its lists in
-  the Dockerfile with a transcode in `server/scripts/e2e-container.sh`.
-  Unrelated tags survive every mutation.
+- The audio stack is decided: lofty behind its save wrapper, symphonia,
+  rusty-chromaprint, ffmpeg for transcoding, tract-onnx for sound analysis
+  (`MSD_musicnn`, our own export of musicnn's ISC-licensed checkpoint, built
+  into the binary, checked by its SHA-256 and never downloaded), no WMA.
+  The image's ffmpeg is a slim LGPL-only build: a new codec goes on its
+  lists in the Dockerfile with a transcode in
+  `server/scripts/e2e-container.sh`. Unrelated tags survive every mutation.
 - Prefer a healthy, maintained crate over home-made parser, crypto or retry
   code. New licenses and advisory ignores are reviewed edits to
   `server/deny.toml`, with the reason beside them.
@@ -473,18 +624,20 @@ Run from the repo root. `make help` lists every target.
   rename, copy, link or remove in `library/src` outside `publish/`, except
   the lines it lists with their reasons.
 - Manual Apply uses the exact sealed preview and rejects stale state.
+- A preview that was never applied loses its plan items a day after it
+  expires; its job, snapshot and History stay.
 - A publish is checked against its own rows: each track's root, path,
   availability, stat revision and album, and the album's and track's
   identity (revision and ids), before staging and again inside its commit.
   The catalog revision is a change counter, bumped by every commit that
   changes catalog rows and never compared (a plugin's added file or its
-  take-back changes none, so it skips the bump). A write that changes catalog rows bumps it inside its own
-  transaction through `catalog_revision::bump_catalog`. It is also the
-  high-water mark album match revisions start above: a new or moved match
-  row takes one past it, and a removal first raises it to the row's
-  revision (`raise_catalog`, never lowered), so an album never sees one of
-  its revisions twice. Event loops wait on the lane's commit counter
-  (`Db::commits`), never a timer.
+  take-back changes none, so it skips the bump). A write that changes
+  catalog rows bumps it inside its own transaction through
+  `catalog_revision::bump_catalog`. It is also the high-water mark album
+  match revisions start above: a new or moved match row takes one past it,
+  and a removal first raises it to the row's revision (`raise_catalog`,
+  never lowered), so an album never sees one of its revisions twice. Event
+  loops wait on the lane's commit counter (`Db::commits`), never a timer.
 - The web UI lists an album only while it is live and has files: one
   definition, `owned_album!` in `library/src/identity/sql.rs`, which every
   list, count, Check albums and Copies read. A removed album leaves the
@@ -546,19 +699,18 @@ Run from the repo root. `make help` lists every target.
   bin, as v2 did, only at the top of a library folder's `.recycle` or of a
   marked configured bin, and only while the folder holds nothing but plain
   files.
-- A scan judges a track gone (walked past) in one place, `walked_past!`
-  in `library/src/scan/sqlite_store/`, and never under a folder the run
-  refused as a link (`refused_scope!`, a rule's scope or a link the walk
-  met with rows under it: a folder replaced by a link keeps its tracks and
-  they do not count toward the mass-missing guard), and never while a
-  publish journal
-  row naming it is open, needs attention and is not marked handled, or
-  was written after its scope's walk began (marking one handled counts as
+- A scan judges a track gone (walked past) in one place, `walked_past!` in
+  `library/src/scan/sqlite_store/`, and never under a folder the run refused
+  as a link (`refused_scope!`, a rule's scope or a link the walk met with
+  rows under it: a folder replaced by a link keeps its tracks and they do
+  not count toward the mass-missing guard), and never while a publish
+  journal row naming it is open, needs attention and is not marked handled,
+  or was written after its scope's walk began (marking one handled counts as
   a write). A scan writes no row for a file whose track such a row names
-  (open or written after the walk began), whose path such a row moved a
-  file away from, or whose path an open row, or a move that needs
-  attention and is not marked handled, is placing a file at. A trigger on
-  the journal stamps that revision, so no write can skip it.
+  (open or written after the walk began), whose path such a row moved a file
+  away from, or whose path an open row, or a move that needs attention and
+  is not marked handled, is placing a file at. A trigger on the journal
+  stamps that revision, so no write can skip it.
 - A track a scan judged gone continues into a track an earlier scan read
   only in the run end's late pass (`scan_end_continue_moved`): the match
   `find_moved_track` makes, unambiguous both ways and timed by
@@ -620,22 +772,45 @@ Run from the repo root. `make help` lists every target.
   unchanged up to the unlink. Its work belongs to no user: its jobs and
   held entries have no owner, only admins see and act on them, and only
   while that folder is still the import folder.
+- Loudness the server measured lives in `library_loudness_measurements`,
+  written only by the library's loudness loop (`library/src/loudness/`),
+  which reads files beneath their library folder, never writes them and
+  gives way to scans. A row counts only while its stat revision equals its
+  track's. The web player gets levelling numbers only from
+  `GET /api/v3/library/tracks/{id}/loudness`, measured first, tags second,
+  and an album's loudness is worked out there from its tracks' rows, never
+  stored.
+- Sound analysis (`library/src/sound/`) is an admin's opt-in, off by
+  default. It reads only the library's own files, beneath their library
+  folder through the no-follow opener, never a preview, a stream or other
+  music the library does not hold, and never writes a file. Its rows live
+  in `library_sound_analyses`, written only by that module: a row counts
+  only while its stat revision is its track's, and carries its analysis
+  version, bumped when the model or the audio preparation changes; a new
+  version's rows replace the old only once they cover every indexed track
+  under a library folder, and a read takes one version. It gives way to
+  scans, to the loudness loop while it has files due that it can read, and
+  to anyone playing through a transcode. A sound vector is never a track's
+  identity: nothing merges, links or de-duplicates tracks by it (a list of
+  similar tracks may still leave out a near copy), and only
+  `library/src/sound/` reads its table (`source_gates.rs`,
+  `nothing_joins_tracks_on_a_sound_vector`).
 
 **Identity** (product rules, not up for debate)
 - An edition a person chose is the album's identity; a v2 pin carries as
-  one. Reads of identity have two tiers. Usable (a row exists) serves
-  pages, playback and compat. Accepted (a release, no match flag, no custom
+  one. Reads of identity have two tiers. Usable (a row exists) serves pages,
+  playback and compat. Accepted (a release, no match flag, no custom
   edition) serves proof, merges and retag joins. Ownership is one
   definition, `owns_group!` in `library/src/identity/`, which the catalog
   and acquire share. An album owns a group through its row, unless the row
   is a guess flagged `NAMED_GROUP_DIFFERS`. It owns one through its files'
-  tags only when it has no row and no match flag, or holds such a guess,
-  and no file names another group. A match taken off, withdrawn or undone,
-  or a finished identification that found nothing, is never brought back
-  by tags. A landing never clears a person's detach or a
-  `NAMED_GROUP_DIFFERS` flag. The accepted tier, the match flags and a
-  track's recording id (its row's, else its tags') are named once in
-  `library/src/identity/sql.rs`. `source_gates.rs` holds these reads.
+  tags only when it has no row and no match flag, or holds such a guess, and
+  no file names another group. A match taken off, withdrawn or undone, or a
+  finished identification that found nothing, is never brought back by tags.
+  A landing never clears a person's detach or a `NAMED_GROUP_DIFFERS` flag.
+  The accepted tier, the match flags and a track's recording id (its row's,
+  else its tags') are named once in `library/src/identity/sql.rs`.
+  `source_gates.rs` holds these reads.
 - Manual and imported identities survive rescans and moves. An imported
   match that names a release group but no edition may gain one edition of
   that group, at most once, when identification confirms the files fit
@@ -643,12 +818,11 @@ Run from the repo root. `make help` lists every target.
   listed in the album's history with an Undo. Automatic ones stay
   revisable and retract on contradiction.
 - A match a person took off, or an automatic edition an admin undid with
-  nothing to go back to, stays off: the album keeps its
-  `DETACHED_BY_PERSON` or `AUTOMATIC_EDITION_UNDONE` flag
-  (`declined_flag!`), and identification leaves it alone, whatever its
-  files do, until a person picks an edition or asks it to look again (a
-  `manual` job). An undo that leaves no match marks the album
-  `AUTOMATIC_EDITION_UNDONE`, whatever flag it puts back.
+  nothing to go back to, stays off: the album keeps its `DETACHED_BY_PERSON`
+  or `AUTOMATIC_EDITION_UNDONE` flag (`declined_flag!`), and identification
+  leaves it alone, whatever its files do, until a person picks an edition or
+  asks it to look again (a `manual` job). An undo that leaves no match marks
+  the album `AUTOMATIC_EDITION_UNDONE`, whatever flag it puts back.
 - An album whose last identification found nothing, or only guessed, is
   looked at again by itself: 1, 3, 7 and 14 days after its last look, then
   every 30 days, as backlog work. At most 20 backlog looks are queued in
@@ -713,24 +887,32 @@ Run from the repo root. `make help` lists every target.
   A locked file whose tags now give the key its album's other files were
   retagged to counts as retagged with them: it stays on its album, and
   the album follows the retag.
+- A file whose release id names a release, but whose recording and track
+  ids are on none of its tracks, is matched by its ISRC when a track of
+  that release carries it, the title fits, and the length is within 10 s
+  (the track number when a length is unknown). Its ids are treated as a
+  tagging mistake, as a wrong track id is, and such a match is accepted. On
+  any other release they still veto, a track id on the release keeps its
+  veto, and the ISRC never stands in as proof for the name gate or a live
+  or compilation edition. It is tried only when no release fits without
+  it, so an album that matches without it matches the same way.
 - A release MusicBrainz will not give in a readable form is never
   evidence: identification waits and retries rather than marking an
   album unmatched, and an unreadable tagged release leaves only an
   unconfirmed guess.
 - An AcoustID answer that could not be had is never "heard nothing":
   identification and landings wait.
-- A curator may use an edition no file fits ("Use anyway"). It becomes
-  the album's edition as the person's choice and owns its group, but
-  places no file: the files lose any guessed track, and a file reaches a
-  track only by a person's match by hand or by its own MusicBrainz ids.
-  Disc and track numbers, then file order, only suggest a match; nothing
-  applies a suggestion by itself. The album stays flagged
+- A curator may use an edition no file fits ("Use anyway"). It becomes the
+  album's edition as the person's choice and owns its group, but places no
+  file: the files lose any guessed track, and a file reaches a track only by
+  a person's match by hand or by its own MusicBrainz ids. Disc and track
+  numbers, then file order, only suggest a match; nothing applies a
+  suggestion by itself. The album stays flagged
   `CHOSEN_EDITION_FITS_NO_FILE`, not accepted and replaced by no upgrade,
-  until its first match, and again when its only match is undone.
-  Automatic management waits until every file has its track. The
-  edition's undo takes the choice back with every match
-  made on it; files the app wrote meanwhile are undone through Library
-  management.
+  until its first match, and again when its only match is undone. Automatic
+  management waits until every file has its track. The edition's undo takes
+  the choice back with every match made on it; files the app wrote meanwhile
+  are undone through Library management.
 - A person's album hearts and ratings on an album with no files move to
   the copy its release group opens, when both are accepted, that copy has
   files and nothing of the album can still be put back; a rating on both
@@ -738,31 +920,188 @@ Run from the repo root. `make help` lists every target.
   album's history shows the move.
 - Album and track identities, match state and their undo rows are written
   only through `library/src/identity/`; a source gate holds it.
+- A playlist entry a file import kept gets an album only by proof, from
+  the identify job (`acquire/src/imports/playlist_identify.rs`) through
+  the cached `AlbumResolver::resolve_file_album`
+  (`acquire/src/imports/spotify_albums.rs`). Names alone are never proof.
+  When the file gives an ISRC for one of the album's songs, the album is
+  the release group of a release under one of its title forms carrying a
+  recording with that ISRC, with no type or track count to break a tie;
+  ISRCs that prove two groups leave the album unknown. With no ISRC, or
+  ISRCs that prove no group, it is the one group where each song filed
+  under that album name and first artist (at most five, in file order)
+  has a recording of its title, credited by exact name to the entry's
+  artist or its first credit, on an official release of two or more
+  tracks under one of the album's title forms; a recording MusicBrainz
+  lists under ISRCs none of which is the song's file ISRC never counts.
+  In that listing proof, one-track releases, bootlegs, music videos, a
+  search that counts more than it shows and a credit that only contains
+  the artist's name never count. A found album is written as the entry's
+  album and cover only while it still has no source, no file and no album,
+  with the recording when only one on that group has the song's title.
+- A Spotify sync gets a song's album only by proof through the cached
+  `AlbumResolver`; a song nothing proves shows "No album found yet" and is
+  looked for again 1, 3, 7, 14 and 30 days after each look, then every 30
+  days. It is never requested by name.
+- A song a Spotify sync asks for whose album Spotify files as a
+  compilation (its type, a "Various Artists" album artist, or MusicBrainz
+  groups under that title all typed Compilation or Soundtrack) is asked
+  for on the artist's own album when MusicBrainz shows a recording with its
+  ISRC there: an official release credited first to the recording's first
+  artist with an id that is not special-purpose, in a group typed Album, EP
+  or Single with no secondary type. Album beats EP beats Single, then the
+  earliest release; a tie, artists that disagree or a credit that can't be
+  read leave the song as Spotify files it. It is worked out in
+  `acquire/src/imports/spotify_albums.rs` (`pick_own_group`) and written
+  onto the playlist entry, whose source row keeps Spotify's album. The
+  playlist owner's "Use Spotify's album" puts it back there for good and
+  withdraws, as the owner's own ask, what the sync filed for that song
+  while it still waits and nobody else asked for it.
+  Names never decide it.
+
+**Discover**
+- Discover's seed artists come from one function, `weighted_seeds`
+  (`catalog/src/discover/queue/seeds.rs`), weighed by `weigh` over the
+  person's own plays and imported listens, hearts, ratings, follows,
+  playlists, requests, Later pile (each artist as a follow), the albums they
+  said they know already (as a heart), the artists they named as ones they
+  love (`catalog_stated_artists`) and the accounts they linked themselves
+  (ListenBrainz's top artists only while their imported history is not
+  current), and read from their taste build once it exists; the library only
+  tops up a short list. An artist they said was a phase (a `phase` tuning)
+  gets nothing in `weigh` from its plays, imported listens or linked
+  accounts' listens; what they chose (hearts, ratings, follows, playlists,
+  requests, Later, naming it) still counts, and it stays an artist they
+  know. An artist is a seed at `MIN_WEIGHT`, or with `SEED_PLAYS` plays and
+  listens while its ratings do not count against it (`Tally::is_seed`). A
+  play the person also scrobbled to ListenBrainz counts once, as the play
+  (`SAME_PLAY_MS` in `engine/history.rs`). Discover reads a media server
+  only through the person's own link (`source_gates.rs`,
+  `discover_never_resolves_a_shared_media_server_account`).
+- What a person tells Discover (No, Know it already, Not this artist, Not
+  now) is one row per person and target in `catalog_discover_feedback`,
+  read through the one filter in `catalog/src/discover/feedback.rs` on every
+  recommending surface, the Weekly Mix's top-up and auto-requests included,
+  which request nothing while it cannot be read. Charts, the library, a
+  person's own history, search and an artist's own lists are not filtered.
+- The candidate pool (`catalog/src/discover/engine/`) holds only albums the
+  album gate offers (below) that the library does not hold and is not
+  fetching, and that the person has not played, said no to, marked known or
+  put off. A candidate that only sources the person turned off found ("Not
+  this source": Last.fm, or ListenBrainz's picks) is left out; labs'
+  co-listening, the library and MusicBrainz cannot be turned off. A
+  new-artist candidate's artist is not one they know (their taste rows, or
+  any library artist with a MusicBrainz id, an album of theirs held or not),
+  not one they turned down and not a special-purpose id; its album may
+  credit a known artist beside it. Owned, fetching, the Later pile and what
+  they told Discover are checked again as the pool is read
+  (`pool_store::ranked`). A selection (`engine/select.rs`) takes one album
+  an artist and is never padded: a short one says why.
+- The pool's order (`engine/rank.rs`) is support tilted by the person's
+  depth, then artist id: nothing random and no date. A candidate's support
+  is the sum, over the person's seeds whose kept similar-artists list names
+  its artist, of the seed's weight times the link's strength (co-listening
+  with fame divided out, the best 1.0). Where the person's Last.fm key works
+  and Last.fm's list is kept, it is a second opinion: a link both name is
+  `AGREEMENT_BOOST` times as strong, and a neighbour only Last.fm names
+  counts with its match, fame divided the same way. With two taste groups
+  or more, an artist under `HUB_SHARE` of whose support comes from one group
+  is left out. The depth (`catalog_discover_prefs.depth`: home ground, next
+  door by default, or far out) tilts support by the artist's listeners only
+  in the ranking's sort and the pool's order (`rank::tilted`, by
+  `HOME_GROUND_TILT` or `FAR_OUT_TILT`; next door is support itself) and
+  sets the selection's floors (`Floors::for_depth`). It never changes
+  stored support, a reason, a link's strength or `FAME_EXPONENT`. A new
+  depth queues the person's pool build in the write that saves it.
+- A band-link candidate (kind `thread`, `engine/sources/band_links.rs`) is
+  an album by an artist new to the person that one of their seeds' kept
+  band links leads to: a member, a band of theirs, another name, or a band
+  sharing a member. Band links join the pool after the cut, so they never
+  push a co-listening candidate out, and a band link counts toward its seed
+  in `strongest_seed`, so `SEED_PICKS` caps a seed across both kinds.
+- What may be offered as an artist's album is one gate, `may_offer` in
+  `catalog/src/discover/listening/gate.rs`, which every Discover read of an
+  artist's albums passes (the pool and its sources, Discover's and Home's
+  shelves, radio, the album page's similar albums): an album or EP credited
+  to the artist, with none of the secondary types Live, Demo, Compilation,
+  Soundtrack, Remix, DJ-mix, Spokenword, Interview, Audiobook or Audio drama
+  where its types are known. New from your artists shows every type but the
+  last seven (`never_offered`). The library's own lists, search and artist
+  pages are not filtered by it.
+- A pick's reason is built in one place, `reason` in
+  `catalog/src/discover/engine/reason.rs`, from the pick's stored paths
+  only: no score, share or rank is in a line or its evidence, and a pick
+  whose line would name an artist no longer among the person's seeds is not
+  offered. "Why this?"
+  (`GET /api/v3/discover/picks/{release_group_mbid}/why`) reads stored rows
+  only; `discover_reasons.rs` audits twenty picks against their source rows.
+- Each person's weekly set (`catalog/src/discover/engine/weekly.rs`) is
+  built from stored rows only by the `discover.weekly_set` job, once a week:
+  on their set day (Friday unless they chose another, from 00:00 server
+  time) for anyone seen in 30 days, else on their first visit after it. It
+  holds up to eight picks from the pool by artists new to the person, which
+  their own artists lead to through co-listening or a band link, never a
+  service's pick: short, with its reason, when the pool is complete, and
+  nothing is written while the pool waits for facts. A pool missing, older
+  than the taste build or ordered at another depth than the person's is
+  never dealt from; for someone unseen in seven days it is rebuilt only by
+  their visit, and an incomplete one counts as final (`not_checked`). A
+  linked person's first set waits for their history import, at most six
+  hours from their first Discover visit. A kept set is a record: nothing
+  rebuilds or changes it, a pick's state is read from requests, the
+  library, Later and feedback, and a new set day counts from the next week.
+  A set that cannot be built leaves last week's, and the week answer says
+  why.
+- A Discover build never drops a section that was good: a section whose own
+  reads failed keeps the one the saved page showed (same variant, under a
+  week old) and says so in `section_states`.
+- Each person's Daily Mixes (`catalog/src/discover/mixes/`) are one mix per
+  taste group, built from stored rows by their job and read by the page,
+  which builds none. A track found by sound is always a library track; a
+  new track is a song from an album the person's pool proposed for that
+  group, taken only while a source an admin set up plays what the library
+  lacks and the person's own ListenBrainz link answers, and the read of its
+  artist's songs is counted in `catalog_background_read_days`.
 
 **Compat, plugins, upgrade, readiness**
-- Compat support means the tested matrix and its golden
-  traces, for the apps the README lists only, not "parity". Streaming keeps its
-  explicit tests: ranges, HEAD, lengths, auth.
+- Compat support means the tested matrix and its golden traces, for the apps
+  the README lists only, not "parity". Streaming keeps its explicit tests:
+  ranges, HEAD, lengths, auth.
 - Which Jellyfin routes are public is the one route table in
   `compat/src/jellyfin/router.rs`; every other row is signed in by its
   layer before the handler runs, and the limiter reads the same table.
-- A Jellyfin id is stored in `compat_jellyfin_ids` by compat's fill loop,
-  or carried from v2 by the upgrade, and never minted again, a data-key
-  reset included. A request resolves
-  ids from that table and never lists the catalog.
+- The apps' similar songs and instant mix (Subsonic `getSimilarSongs`,
+  `sonicSimilarity`, Jellyfin `Similar` and `InstantMix`) answer from the
+  library's sound search, library tracks only, with no provider call and
+  nothing recorded as wanted, while sound analysis covers nine in ten
+  indexed tracks; otherwise, and for a seed with no sound, the album
+  artist's tracks as before. The playlists Discover keeps for apps carry the
+  `discover-list:` source, are read-only, hidden on the web, and written
+  only by `collections/discover_lists.rs`.
+- A Jellyfin id is stored in `compat_jellyfin_ids` by compat's fill loop, or
+  carried from v2 by the upgrade, and never minted again, a data-key reset
+  included. A request resolves ids from that table and never lists the
+  catalog.
 - A plugin is trusted, unsandboxed code. Nothing runs until an admin enables
   it. `PLUGINS.md` is the public contract: change the manifest, protocol or
   limits and update it in the same branch.
 - v2 exports use stable keys (MusicBrainz IDs), never v2 integer keys, and
   never hold plaintext secrets. Rolling back to v2 restores the app and
   database, not files v3 renamed or retagged.
-- Never gate "can acquire" on slskd alone: acquisition health is slskd or
-  Usenet or an enabled plugin download source, answered by one readiness
+- Never gate "can acquire" on slskd alone: acquisition health is slskd,
+  Usenet, Deemix or an enabled plugin download source, answered by one readiness
   value in acquire (`readiness.rs`) that requests, search, the download
   queue and Discover all read. A source counts once it is turned on,
   whether or not it answers right now. A request made while no source is
   ready is held and starts by itself when one is saved. It is never
   refused or lost.
+- A request batch (`acquire/src/requests/batches/`) has a source:
+  Discover's "Download all" or a playlist's Request missing
+  (`acquire/src/playlist_requests/`). Discover's batch list, detail and
+  remove read only Discover's. A plain user's playlist press is one
+  approval card: one decide call approves the albums ticked and rejects
+  the rest in the same write, and the Approvals count counts a card as
+  one.
 - Every file kept for a person's decision (a held download, an upload
   waiting for review, a file the import folder could not place) is an
   entry in acquire's one held list (`acquire/src/held/`). Copies in the
@@ -800,10 +1139,10 @@ Run from the repo root. `make help` lists every target.
   pieces live in `lib/ui` (the kit), `lib/media` and `lib/shell`, and the
   query core (client, keys, effects, events, persister) in `lib/queries`.
 - Data fetching is TanStack Query only, in each feature's `queries/` with
-  `get<Thing>Query` hooks. Calls go through the `api`
-  client with URL builders and forward the abort signal. Types come from the
-  generated contract. Query parameters and DELETE bodies are typed from the
-  contract; the client has no untyped request methods.
+  `get<Thing>Query` hooks. Calls go through the `api` client with URL
+  builders and forward the abort signal. Types come from the generated
+  contract. Query parameters and DELETE bodies are typed from the contract;
+  the client has no untyped request methods.
 - Query keys come from factory helpers built on `lib/queries/keys.ts`,
   never inline arrays: `[scope, feature, ...parts]`, with the scope
   (`user:<id>`, `signed-out`, `shared` or `admin`) always first, so a
@@ -820,74 +1159,113 @@ Run from the repo root. `make help` lists every target.
   prefix, including other features'.
 - Mutation hooks are `create<Action>Mutation`; lint refuses another shape.
 - What a change invalidates is a named effect in `lib/queries/effects.ts`;
-  only that module invalidates. Mutations are built with
-  `createAppMutation` and declare their `effects` (`() => []` when they
-  change nothing cached); other callers apply effects, never hand-listed
-  prefixes. Server events reach the
-  app through one dispatcher (`lib/queries/events/dispatcher.ts`) keyed by
-  the contract's event union, so a missing or extra event name does not
-  compile.
-- A settings form is a `createSettingsSection` (`src/lib/ui/settingsSection.svelte.ts`):
-  draft, dirty, save, test and mask-means-keep in one place, with the
-  unsaved-changes guard; a tab never hand-writes that state.
+  only that module invalidates. Mutations are built with `createAppMutation`
+  and declare their `effects` (`() => []` when they change nothing cached);
+  other callers apply effects, never hand-listed prefixes. Server events
+  reach the app through one dispatcher (`lib/queries/events/dispatcher.ts`)
+  keyed by the contract's event union, so a missing or extra event name does
+  not compile.
+- A settings form is a `createSettingsSection`
+  (`src/lib/ui/settingsSection.svelte.ts`): draft, dirty, save, test and
+  mask-means-keep in one place, with the unsaved-changes guard; a tab never
+  hand-writes that state.
 - Stores hold client and session state only.
 - UI: Tailwind v4 with the daisyUI themes and the named colours (muted,
   title, action, paper, focus, edge, line) in `src/theme.css`, no new hex
-  colors elsewhere.
-  Build on `src/lib/ui` (`Button`, `IconButton`, `Card`, `Input`, `Modal`,
-  `CardTitle`, `CardActions`, `ConfirmDialog`, `Field`, `TextField`,
-  `NumberField`, `SecretField`, `PasswordField`, `SelectField`, `TextAreaField`,
-  `CodeField` (a CSS editor, CodeMirror loaded on first use),
-  `ToggleRow`, `RadioCards`, `StatusChip`, `SectionHead` (a shelf's title
-  row), `ListPageHeader` (a browse page's title, count, lede or a hub's
-  tagline, ticket and record, with an optional brush stroke after the title;
-  `backStyle="link"` puts a mono caps back link over the title, `compact`
-  suits a working page),
-  `SaveBar`, `AsyncButton`, `QueryBoundary`, `RatingStars` (`quiet`
-  in list rows), `StatRow` (counts split by rules), `JumpTabs` (a page's
-  sticky section strip; `look="pills"` fills the current link, `actions` sit at
-  its end, `look="rail"` stands it in a left column with icons, `onjump`
-  opens a folded section first), `HalftonePhoto` (a photo printed as a fading
-  halftone), `FillText` (text that fills its flex parent's height and fades
-  where it is cut), `Knob` (a rotary slider: a dial over a dotted scale),
-  `SideDrawer` (a panel from the right over a dimmed page, with `Tabs`'
-  `caps` look for its tabs), `PageShell`, `Toaster`, `CoverPlaceholder`,
-  `UnsavedChangesGuard`, `Logo`, `PaperPanel` (the light island), `Card`'s
-  `torn` paper and `acid` torn sheet, `Modal`'s and `ConfirmDialog`'s
-  `paper` stock (a confirm that starts a write), `Button`'s condensed caps
-  sizes (`display`, `display-sm`), `paper` outline (a button on a paper card)
-  and `danger-outline` (a red outline beside outline buttons), `AuthFrame`
-  and `AuthCard` (a signed-out page's frame and its torn paper card with
-  folder tabs),
-  the `dn-toolbar` and `dn-list-grid` classes for a list's controls and grid,
-  and the decoration `FritFrame` (the page's dot frame, mounted once by the
-  shell and once by `AuthFrame`), `FritEdge`, `VinylSleeve`, `VinylRecord`, `BarcodeOrnament`,
-  `BarcodeTicket`, `Illustration` (turntable, dripping heart, folder
-  sticker, and the halftone prints record crate, tag boxes and
-  fingerprint), `HalftoneArt` (a record, crowd or map printed in dots, for an
-  empty card's corner); in `src/lib/media` the one
-  album and artist tile, `MediaTile` (`wrapName` in a dense artist grid) and
-  `MediaTileSkeleton`):
-  do not hand-write a button, a card, a text input, a modal, a confirm, a
-  form row, a `<dialog>` or a query's loading, error and empty branches
-  (lint refuses a `<dialog>` outside `src/lib/ui` and any `confirm()`). Lint refuses a
-  raw `btn` or `card` class (or their DaisyUI modifiers) and a text-like
+  colors elsewhere. Build on `src/lib/ui` (`Button`, `IconButton`, `Card`,
+  `Input`, `Modal`, `CardTitle`, `CardActions`, `ConfirmDialog`, `Field`,
+  `TextField`, `NumberField`, `SecretField`, `PasswordField`, `SelectField`,
+  `TextAreaField`, `CodeField` (a CSS editor, CodeMirror loaded on first
+  use), `ToggleRow` (`leading` puts the switch before its label, for a slim
+  row), `RadioCards`, `SegmentedChoice` (two or three short options side by
+  side, one radio group; `look="caps"` in mono capitals, for a page header),
+  `StatusChip`, `SectionHead` (a shelf's title row), `ListPageHeader` (a
+  browse page's title, count, lede or a hub's tagline, ticket and record,
+  with an optional brush stroke after the title; `backStyle="link"` puts a
+  mono caps back link over the title, `compact` suits a working page,
+  `facts` puts a figure and two lines on the ticket, which a phone leaves
+  out), `SaveBar`, `AsyncButton`, `QueryBoundary`, `RatingStars` (`quiet`
+  in list rows), `StatRow` (counts split by rules, an `accent` one in the
+  title colour), `JumpTabs` (a page's sticky section strip; `look="pills"`
+  fills the current link, `actions` sit at its end, `look="rail"` stands it
+  in a left column with icons, `onjump` opens a folded section first),
+  `PageTabs` (a strip of links between sibling pages, the current one
+  filled, scrolling sideways on a narrow screen), `HalftonePhoto` (a photo
+  printed as a fading halftone), `FillText` (text that fills its flex
+  parent's height and fades where it is cut), `Knob` (a rotary slider: a
+  dial over a dotted scale), `SideDrawer` (a panel from the right over a
+  dimmed page, with `Tabs`' `caps` look for its tabs), `PageShell`,
+  `Toaster`, `CoverPlaceholder`, `UnsavedChangesGuard`, `Logo`,
+  `PaperPanel` (the light island), `Card`'s `torn` paper, `acid` torn sheet
+  and `note` callout (a hint beside a page's main actions), `Modal`'s and
+  `ConfirmDialog`'s `paper` stock (a confirm that starts a write),
+  `Button`'s condensed caps sizes (`display`, `display-sm`), `paper` outline
+  (a button on a paper card, filled while `active`, a pressed toggle) and
+  `danger-outline` (a red outline beside outline buttons), `AuthFrame` and
+  `AuthCard` (a signed-out page's frame and its torn paper card with folder
+  tabs), the `dn-toolbar` and `dn-list-grid` classes for a list's controls
+  and grid, and the decoration `FritFrame` (the page's dot frame, mounted
+  once by the shell and once by `AuthFrame`), `FritEdge`, `VinylSleeve`,
+  `VinylRecord`, `BarcodeOrnament`, `BarcodeTicket`, `Illustration`
+  (turntable, dripping heart, folder sticker, and the halftone prints record
+  crate, tag boxes and fingerprint),
+  `HalftoneArt` (a record, crowd or map printed in dots, for an empty card's
+  corner), the Counter's pieces `Tape` (a torn tape label: `acid`, `ink`,
+  `warn` with its warning sign, `embossed` for a pick found by sound),
+  `Panel` (hardware with an edge: `metal` plate with screws, `mat` counter,
+  `tray` inset tray), `ReceiptStrip` and `Receipt` (a till strip of figures;
+  the full till sheet as a table), `Bin` with `DividerTab` (a record bin
+  filed under name-only tabs, the current row a paper slip pulled forward),
+  `Sticker` (a pick's state on a sleeve's corner, in `StatusChip`'s words),
+  `RankRule` (a tick strip with one inked, named by its sentence),
+  `WeekShelf` (a week's covers on a rule, kept proud and passed low; `tab`
+  names the week, `look="paper"` sits on a paper card), `GapShelf` (an
+  artist's covers in date order with a slot where the missing album goes),
+  `QuietGauge` (a tick a month, hatched since the last play), `NameTag` (a
+  paper pill for something a person chose, with its remove button), `Card`'s
+  `index` card, `BarcodeTicket`'s facts ticket (given a `figure`),
+  `Button`'s `caps-link` (underlined caps), `disc` (a round play face over a
+  cover) and `key` (a hardware key, `lamp` lit or not), `Input`'s `paper`
+  ink, `Knob`'s `xs` size, `caption` (`beside`, `none`) and `lit="sound"`,
+  `VinylSleeve`'s `playing` (the record slides out and its `label` turns),
+  `StatRow`'s `phoneRows` and `Tabs`' `scroll` (one line that scrolls
+  sideways) and `folder` look (paper divider tabs over a paper panel, the
+  current one joined to it); in `src/lib/media` the one album and artist
+  tile, `MediaTile` (`wrapName` in a dense artist grid) and
+  `MediaTileSkeleton`): do not
+  hand-write a button, a card, a text input, a modal, a confirm, a form row,
+  a `<dialog>` or a query's loading, error and empty branches (lint refuses
+  a `<dialog>` outside `src/lib/ui` and any `confirm()`). Lint refuses a raw
+  `btn` or `card` class (or their DaisyUI modifiers) and a text-like
   `<input>` outside `src/lib/ui`. A look the kit lacks is added to the kit
-  as a variant, not to one screen.
-  Lucide icons, `AlbumImage` and `ArtistImage`, matching `*Skeleton`
-  loaders. Missing art shows `CoverPlaceholder` (a colour pair worked out
-  from the item's id), never a grey box or a hand-drawn icon. `app.css` holds tokens, fonts, keyframes and `@utility`
-  definitions; a component's styles live in its own `<style>` block, or
-  in a stylesheet beside the components that share them. One rule in
-  `app.css` stops motion under `prefers-reduced-motion`; motion that
+  as a variant, not to one screen. Lucide icons, `AlbumImage` and
+  `ArtistImage`, matching `*Skeleton` loaders. Missing art shows
+  `CoverPlaceholder` (a colour pair worked out from the item's id), never a
+  grey box or a hand-drawn icon. `app.css` holds tokens, fonts, keyframes
+  and `@utility` definitions; a component's styles live in its own `<style>`
+  block, or in a stylesheet beside the components that share them. One rule
+  in `app.css` stops motion under `prefers-reduced-motion`; motion that
   carries meaning opts out with `motion-keep`, and Svelte transitions come
   from `$lib/ui/motion`.
+- Never mark something as selected, current or highlighted with a coloured
+  stripe on its left edge (a `border-left` accent or an inset left shadow).
 - In-app links and `goto` go through `withBasePath`; lint refuses a bare root
   path.
 - A library view says `art_missing` when the server knows the cover routes
   would answer 404; the web UI asks for no cover a view marks missing.
 - Navigation destinations live in `lib/shell/navItems.ts`; the
   sidebar, the bottom bar and the More sheet all render from it.
+- Discover's pages are one list, `DISCOVER_PAGES` in
+  `lib/features/discover/state/discoverPages.ts`, which `DiscoverTabs` draws
+  as one strip under the title on Discover and each of its pages; a new
+  Discover page joins that list.
+- In the web player, moving from one track to the next goes through
+  `player/playback/transition.ts`: it alone starts the next deck, schedules
+  gains and ends a tail. The two `<audio>` decks are handed out only by
+  `audioElement.ts`, and a fade between tracks is a gain on the audio
+  engine, never `element.volume`. The engine claims a `playback` audio
+  session (`navigator.audioSession`) where the browser has one, so iOS
+  keeps it running with the screen locked.
 - A Discover or Home section is one entry in the registry in
   `catalog/src/discover/sections.rs` (its page, zone, settings
   title, the reads it needs, its dedupe); the page build, the section
@@ -895,16 +1273,16 @@ Run from the repo root. `make help` lists every target.
   sections.
 - The UI runs under an enforced content-security policy: no inline script,
   no `eval`, no `<style>` or static `style="..."` in markup (set styles
-  through Svelte's style bindings; eslint refuses a static one), and
-  outside hosts only from the list in `server/src/security_headers.rs`.
-  Loading a script, frame, audio clip or connection from a new host is a
-  reviewed edit to that list, with the reason beside it. The browser
-  journeys fail on any violation. Besides the code editor's own styles,
-  which `CodeField` keeps in its shadow root, the stylesheets made at run
-  time are the site CSS and the person's custom CSS
-  (`lib/stores/customCss.svelte.ts`), site first: applied per user, removed at sign-out, and refused when one
-  holds a backslash, `@import`, `@font-face` or a CSS function off the
-  allowlist in `lib/stores/customCssRules.json`. The server's check
+  through Svelte's style bindings; eslint refuses a static one), and outside
+  hosts only from the list in `server/src/security_headers.rs`. Loading a
+  script, frame, audio clip or connection from a new host is a reviewed edit
+  to that list, with the reason beside it. The browser journeys fail on any
+  violation. Besides the code editor's own styles, which `CodeField` keeps
+  in its shadow root, the stylesheets made at run time are the site CSS and
+  the person's custom CSS (`lib/stores/customCss.svelte.ts`), site first:
+  applied per user, removed at sign-out, and refused when one holds a
+  backslash, `@import`, `@font-face` or a CSS function off the allowlist in
+  `lib/stores/customCssRules.json`. The server's check
   (`server/src/appearance/check.rs`) is the one that counts; both checks
   read that file and pass its cases.
 - The style hooks a person's CSS may rely on are the `data-part` names in
@@ -916,10 +1294,18 @@ Run from the repo root. `make help` lists every target.
   renders as text. Markup goes only through `SafeHtml`; eslint rejects a raw
   `{@html}`. A link to an outside address goes through `outsideLink`, which
   passes only http and https.
+- A link from the web UI to a guide is built by `docsUrl`
+  (`lib/ui/docsUrl.ts`), which points at `https://droppedneedle.com/docs/`,
+  and is bound through `outsideLink`: the server serves no docs.
 
 ## Testing (brief-first, minimal, fast)
 
 - A test is a short brief saying exactly how one behavior must work.
+- A test that reads only the source as text (no app, API document,
+  database or value from a workspace crate) is a gate in `server/gates`;
+  one that needs any of those stays in an integration binary.
+  `crates_depend_only_downward` keeps the gates crate free of
+  `droppedneedle-*` dependencies.
 - Test-only code lives in the crate's one `test_support` module, or in
   `server/tests/common` when it needs no crate internals; nothing else in
   `src/` names the `test-support` feature except the named sites

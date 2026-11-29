@@ -177,7 +177,7 @@ async fn after_a_fresh_start_setup_asks_for_the_code_logged_at_boot() {
     let code = String::from_utf8_lossy(&logged.lock().unwrap())
         .lines()
         .filter(|line| line.contains("first-admin setup code"))
-        .find_map(|line| line.split("code=").nth(1))
+        .find_map(|line| line.split("_code=").nth(1))
         .and_then(|code| code.split_whitespace().next())
         .expect("the setup code is logged")
         .to_owned();
@@ -271,7 +271,7 @@ async fn database_one_version_behind_is_backed_up_before_migrating() {
             .map(|entries| {
                 entries
                     .map(|entry| entry.unwrap().path())
-                    .filter(|path| path.extension().is_some_and(|ext| ext == "db"))
+                    .filter(|path| path.to_string_lossy().ends_with(".db.gz"))
                     .collect()
             })
             .unwrap_or_default();
@@ -289,8 +289,14 @@ async fn database_one_version_behind_is_backed_up_before_migrating() {
     runtime.shutdown().await;
     let taken = backups();
     assert_eq!(taken.len(), 1, "{taken:?}");
+    let unpacked = dir.join("unpacked.db");
+    std::io::copy(
+        &mut flate2::read::GzDecoder::new(std::fs::File::open(&taken[0]).unwrap()),
+        &mut std::fs::File::create(&unpacked).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
-        read(&taken[0]),
+        read(&unpacked),
         (BRIDGE_FROM, 1),
         "the backup holds the database as the bridge found it"
     );

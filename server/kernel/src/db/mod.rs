@@ -63,8 +63,7 @@
 //! holds the two read pools, [`checkpoint`] runs the GH-293
 //! checkpoint policy with TRUNCATE reclaim, [`writer`] serializes writes with
 //! foreground-burst-8 fairness, [`backup`] copies the live database out with
-//! the online backup API, [`durable`] reads and writes the job registry's
-//! rows, [`analyze`] keeps the planner statistics fresh, [`migrate`] runs
+//! the online backup API, [`analyze`] keeps the planner statistics fresh, [`migrate`] runs
 //! the schema migrations, [`fs`]
 //! enforces the local-filesystem rule, [`fold`] folds text for
 //! accent-insensitive search, `savepoint` runs a part of a write that may
@@ -82,7 +81,6 @@ pub mod backup;
 pub mod cache;
 pub mod checkpoint;
 pub mod datalock;
-pub mod durable;
 pub mod error;
 pub mod extend;
 pub mod factory;
@@ -93,8 +91,9 @@ pub mod handle;
 mod lane_tests;
 pub mod migrate;
 pub mod read_pool;
+pub mod restore_report;
 mod savepoint;
-mod scope;
+pub(crate) mod scope;
 mod spelled;
 pub(crate) mod sql;
 pub mod statement;
@@ -108,27 +107,29 @@ pub mod writer;
 
 pub use analyze::AnalyzeService;
 pub use backup::{
-    BACKUP_KEEP, BACKUP_STEP_PAGES, BackupManifest, BackupProgress, BackupReport, BackupService,
-    RestoredBackup,
+    BACKUP_STEP_PAGES, BackupError, BackupKind, BackupManifest, BackupProgress, BackupReport,
+    BackupService, RETENTION, RestoredBackup, Retention,
 };
 pub use checkpoint::{
     ACTIVE_HIGH_WATER_BYTES, ACTIVE_LOW_WATER_BYTES, BackpressurePolicy, CHECKPOINT_CADENCE,
     CHECKPOINT_READER_BLOCKED_BOUND, CheckpointMode, CheckpointOutcome, CheckpointService,
     Observation, TRUNCATE_MIN_INTERVAL,
 };
-pub use durable::{JobState, LoopRecord, list_loops};
 pub use error::{ChunkedError, DbError, rusqlite_is_busy};
 pub use factory::{
     ACQUIRE_TIMEOUT, BOOT_WAIT, BUSY_TIMEOUT, CACHE_SIZE_KIB, DbConfig, DbRuntime, MAX_READERS,
     MMAP_SIZE, WAL_AUTOCHECKPOINT, open_runtime,
 };
 pub use fold::fold_text;
-pub use fs::{filesystem_is_local, reject_remote_filesystem, reject_symlink, same_filesystem};
-pub use handle::Db;
+pub use fs::{
+    filesystem_is_local, filesystem_magic, filesystem_name, reject_remote_filesystem,
+    reject_symlink, same_filesystem,
+};
+pub use handle::{Db, HealthFault};
 pub use migrate::{Chain, Migration, Plan, SchemaError, Stamp, migrate, migrate_file};
 pub use read_pool::{LONG_READERS, OldestRead, ReadActivity};
 pub use savepoint::savepoint;
-pub use scope::block_on;
+pub use scope::{block_on, notify_on_commit};
 #[cfg(any(test, feature = "test-support"))]
 pub use test_support::TEST_PATIENCE;
 pub use undo_dir::UndoDir;

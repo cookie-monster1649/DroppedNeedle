@@ -1,5 +1,14 @@
 <script lang="ts">
-	import { Radio, Music, LoaderCircle, ExternalLink, Check, Sparkles } from 'lucide-svelte';
+	import {
+		Radio,
+		Music,
+		LoaderCircle,
+		ExternalLink,
+		Check,
+		Sparkles,
+		Eraser,
+		Upload
+	} from 'lucide-svelte';
 	import { ApiError } from '$lib/api/errors';
 	import { getIntegrationStatusQuery } from '$lib/features/home/queries/home.svelte';
 	import { authStore } from '$lib/stores/authStore.svelte';
@@ -22,9 +31,22 @@
 		ScrobblePreferencesUpdate
 	} from '$lib/features/profile/queries/scrobble-preferences.svelte';
 	import type { MusicSource } from '$lib/stores/musicSource';
+	import { createForgetDiscoverHistoryMutation } from '$lib/features/profile/queries/discover-history.svelte';
+	import {
+		createSaveDiscoverPrefsMutation,
+		getDiscoverPrefsQuery
+	} from '$lib/features/discover/queries/week.svelte';
+	import {
+		createImportListeningHistoryMutation,
+		createUploadListeningHistoryMutation,
+		getListeningHistoryQuery
+	} from '$lib/features/profile/queries/listening-history.svelte';
+	import type { ListeningHistory } from '$lib/features/profile/queries/listening-history.svelte';
 	import { scrobbleManager } from '$lib/features/player/state/scrobble.svelte';
 	import Button from '$lib/ui/Button.svelte';
+	import ConfirmDialog from '$lib/ui/ConfirmDialog.svelte';
 	import Input from '$lib/ui/Input.svelte';
+	import QueryBoundary from '$lib/ui/QueryBoundary.svelte';
 	import ToggleRow from '$lib/ui/ToggleRow.svelte';
 
 	interface Props {
@@ -56,6 +78,62 @@
 	const disconnectMutation = createDisconnectMutation();
 	const updatePrefsMutation = createUpdateScrobblePreferencesMutation();
 	const refreshMixMutation = createRefreshPersonalMixMutation();
+	const forgetHistoryMutation = createForgetDiscoverHistoryMutation();
+	let forgetOpen = $state(false);
+
+	const discoverPrefsQuery = getDiscoverPrefsQuery();
+	const discoverPrefs = $derived(discoverPrefsQuery.data);
+	const saveDiscoverPrefs = createSaveDiscoverPrefsMutation();
+	// The switch just moved shows while it saves.
+	let appPlaylistsChosen = $state<boolean | null>(null);
+
+	const historyQuery = getListeningHistoryQuery();
+	const uploadHistoryMutation = createUploadListeningHistoryMutation();
+	let historyInput = $state<HTMLInputElement | null>(null);
+	let historyError = $state<string | null>(null);
+	const importHistoryMutation = createImportListeningHistoryMutation();
+	const fromExport = (history: ListeningHistory) => history.source === 'export';
+	function checkedAgo(seconds: number): string {
+		const minutes = Math.floor((Date.now() / 1000 - seconds) / 60);
+		if (minutes < 1) return 'just now';
+		if (minutes < 60) return `${minutes} ${minutes === 1 ? 'minute' : 'minutes'} ago`;
+		const hours = Math.floor(minutes / 60);
+		if (hours < 24) return `${hours} ${hours === 1 ? 'hour' : 'hours'} ago`;
+		const days = Math.floor(hours / 24);
+		return `${days} ${days === 1 ? 'day' : 'days'} ago`;
+	}
+	function historyLine(history: ListeningHistory): string {
+		if (history.state === 'pending' || history.state === 'exporting')
+			return 'Importing your ListenBrainz history';
+		if (history.state === 'importing')
+			return fromExport(history) ? 'Importing your ListenBrainz history' : 'Reading your file';
+		if (history.state === 'failed')
+			return fromExport(history)
+				? "Your ListenBrainz history couldn't be imported."
+				: 'Your file could not be read.';
+		if (history.state === 'forgotten') return 'Forgotten. Nothing is imported until you ask.';
+		const count = history.imported_listens;
+		if (count === 0) return 'Nothing imported yet.';
+		const listens = `${count.toLocaleString()} ${count === 1 ? 'listen' : 'listens'} from ListenBrainz`;
+		return history.account && history.last_synced_at
+			? `${listens}, checked ${checkedAgo(history.last_synced_at)}`
+			: listens;
+	}
+	const canImportAgain = (history: ListeningHistory) =>
+		Boolean(lb) && (history.state === 'forgotten' || history.state === 'failed');
+	async function importAgain() {
+		historyError = null;
+		try {
+			await importHistoryMutation.mutateAsync();
+		} catch (e) {
+			historyError = errorMessage(e, "Couldn't start the import.");
+		}
+	}
+
+	// Linking another account than the one the history is kept from asks
+	// first: the kept history is replaced.
+	let replacing = $state<{ from: string; to: string } | null>(null);
+	let replaceOpen = $state(false);
 
 	const loading = $derived(connectionsQuery.isPending || prefsQuery.isPending);
 
@@ -111,17 +189,27 @@
 		return e instanceof ApiError ? e.message : fallback;
 	}
 
-	async function connectListenBrainz() {
+	async function connectListenBrainz(replaceHistory = false) {
 		lbError = null;
 		try {
 			await connectLbMutation.mutateAsync({
 				user_token: lbToken.trim(),
-				username: lbUsername.trim()
+				username: lbUsername.trim(),
+				replace_history: replaceHistory
 			});
 			lbFormOpen = false;
 			lbToken = '';
 			lbUsername = '';
 		} catch (e) {
+			if (e instanceof ApiError && e.code === 'HISTORY_ACCOUNT_DIFFERS') {
+				const kept = (e.details as { kept_account?: unknown } | null)?.kept_account;
+				replacing = {
+					from: typeof kept === 'string' ? kept : 'your other account',
+					to: lbUsername.trim()
+				};
+				replaceOpen = true;
+				return;
+			}
 			lbError = errorMessage(e, 'Could not verify that token.');
 		}
 	}
@@ -215,6 +303,36 @@
 					: "Refreshing in the background - we'll let you know when it's ready.";
 		} catch (e) {
 			mixRefreshMessage = errorMessage(e, "Couldn't refresh Your Weekly Mix.");
+		}
+	}
+
+	async function uploadHistory(event: Event) {
+		const input = event.currentTarget as HTMLInputElement;
+		const file = input.files?.[0];
+		// Cleared, so choosing the same file again uploads it again.
+		input.value = '';
+		if (!file) return;
+		historyError = null;
+		try {
+			await uploadHistoryMutation.mutateAsync(file);
+		} catch (e) {
+			historyError =
+				e instanceof ApiError && e.status === 413
+					? 'That file is over 512 MB.'
+					: errorMessage(e, 'Could not upload that file.');
+		}
+	}
+
+	async function forgetHistory() {
+		try {
+			await forgetHistoryMutation.mutateAsync();
+			historyError = null;
+		} catch (e) {
+			if (e instanceof ApiError && e.status === 429) {
+				throw new Error('Too many tries just now. Try again in a minute.', { cause: e });
+			}
+			// Each step can run again, so asking again finishes the rest.
+			throw new Error('Not all of it was removed. Forget again to finish.', { cause: e });
 		}
 	}
 </script>
@@ -328,7 +446,7 @@
 								size="sm"
 								loading={connectLbMutation.isPending}
 								disabled={!lbToken.trim() || !lbUsername.trim()}
-								onclick={connectListenBrainz}
+								onclick={() => connectListenBrainz()}
 							>
 								Link account
 							</Button>
@@ -336,6 +454,58 @@
 					</div>
 				</div>
 			{/if}
+
+			<div class="pf-box mt-2 px-4 py-3">
+				<div class="flex flex-wrap items-center justify-between gap-3">
+					<div class="min-w-0">
+						<span class="text-sm font-semibold">Listening history</span>
+						<QueryBoundary query={historyQuery} what="your listening history">
+							{#snippet children(history)}
+								<p class="pf-meta">{historyLine(history)}</p>
+								{#if canImportAgain(history)}
+									<Button
+										variant="ghost"
+										size="xs"
+										loading={importHistoryMutation.isPending}
+										onclick={importAgain}
+									>
+										Import again
+									</Button>
+								{/if}
+							{/snippet}
+							{#snippet loading()}
+								<p class="pf-meta">Checking your history</p>
+							{/snippet}
+							{#snippet failed(_error, retry)}
+								<p class="pf-meta">
+									Couldn't check your history.
+									<Button variant="ghost" size="xs" onclick={retry}>Try again</Button>
+								</p>
+							{/snippet}
+						</QueryBoundary>
+					</div>
+					<input
+						type="file"
+						accept=".zip,application/zip"
+						class="hidden"
+						aria-label="Choose a ListenBrainz export file"
+						bind:this={historyInput}
+						onchange={uploadHistory}
+					/>
+					<Button
+						variant="outline"
+						size="sm"
+						icon={Upload}
+						loading={uploadHistoryMutation.isPending}
+						onclick={() => historyInput?.click()}
+					>
+						Add a ListenBrainz export file
+					</Button>
+				</div>
+				{#if historyError}
+					<p class="mt-2 text-xs text-error">{historyError}</p>
+				{/if}
+			</div>
 		</div>
 
 		<div>
@@ -397,8 +567,10 @@
 								href="https://www.last.fm/api/account/create"
 								target="_blank"
 								rel="noopener noreferrer"
-								class="link">Last.fm API account</a
-							>, then connect.
+								class="link"
+							>
+								Last.fm API account
+							</a>, then connect.
 						</p>
 						<Input
 							label="Last.fm API key"
@@ -572,8 +744,69 @@
 				{/if}
 			</div>
 		</div>
+
+		<hr class="border-line" />
+
+		<div class="px-1">
+			<ToggleRow
+				label="Discover playlists in apps"
+				description="Your weekly set, shelves and Daily Mixes, in your Subsonic and Jellyfin apps."
+				disabled={!discoverPrefs || saveDiscoverPrefs.isPending}
+				bind:checked={
+					() => appPlaylistsChosen ?? discoverPrefs?.app_playlists ?? true,
+					(checked) => {
+						if (!discoverPrefs) return;
+						appPlaylistsChosen = checked;
+						saveDiscoverPrefs.mutate(
+							{ ...discoverPrefs, app_playlists: checked },
+							{ onSettled: () => (appPlaylistsChosen = null) }
+						);
+					}
+				}
+			/>
+		</div>
+
+		<hr class="border-line" />
+
+		<div class="space-y-2 px-1">
+			<span class="text-sm font-semibold">Your history</span>
+			<p class="text-xs text-muted">
+				Kept for you: your plays here, a copy of your ListenBrainz history, what you told Discover,
+				the picks it showed you and how your plays ended. Backups made earlier still hold what they
+				held.
+			</p>
+			<Button
+				variant="danger-outline"
+				size="display-sm"
+				icon={Eraser}
+				onclick={() => (forgetOpen = true)}
+			>
+				Forget my history
+			</Button>
+		</div>
 	{/if}
 </div>
+
+<ConfirmDialog
+	bind:open={forgetOpen}
+	title="Forget your history?"
+	message="This removes the picks, the play endings and the copy of your ListenBrainz history. Play counts, your library and what you told Discover stay."
+	confirmLabel="Forget"
+	tone="danger"
+	pending={forgetHistoryMutation.isPending}
+	onconfirm={forgetHistory}
+/>
+
+<ConfirmDialog
+	bind:open={replaceOpen}
+	title="Replace your listening history?"
+	message={`Replace the history kept from ${replacing?.from ?? ''} with ${replacing?.to ?? ''}'s?`}
+	confirmLabel="Replace"
+	tone="danger"
+	pending={connectLbMutation.isPending}
+	onconfirm={() => connectListenBrainz(true)}
+	onclose={() => (replacing = null)}
+/>
 
 <style>
 	.sc-icon {

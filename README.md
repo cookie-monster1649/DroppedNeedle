@@ -125,7 +125,7 @@ The fork's plan and notes are in [docs/fork/PLAN.md](docs/fork/PLAN.md).
 
 **Request music. Own everything.**
 
-DroppedNeedle is a self-hosted music request and discovery app for you and the people you share a server with. Search MusicBrainz, request an album or a single track, and it fetches it through your own slskd, SABnzbd or NZBGet, checks every file and files it in your library. Then play it in the browser, or in Symfonium, Finamp, Feishin and other Subsonic or Jellyfin apps.
+DroppedNeedle is a self-hosted music request and discovery app for you and the people you share a server with. Search MusicBrainz, request an album or a single track, and it fetches it through your own slskd, SABnzbd, NZBGet or Deemix, checks every file and files it in your library. Then play it in the browser, or in Symfonium, Finamp, Feishin, Music Assistant and other Subsonic or Jellyfin apps.
 
 One container. No Lidarr.
 
@@ -161,14 +161,14 @@ One container. No Lidarr.
 ## What it does
 
 - **Requests** for whole albums or single tracks from the MusicBrainz catalog, with an approval queue for the User role.
-- **Downloads** through your slskd, your SABnzbd or NZBGet with Newznab indexers or Prowlarr, or a plugin. It scores the candidates, verifies every file and holds what it isn't sure of.
-- **Wanted and upgrades**: failed and partial requests are searched again until a verified copy shows up, and a better copy replaces a worse one.
+- **Downloads** through your slskd, your SABnzbd or NZBGet with Newznab indexers or Prowlarr, your Deemix for Deezer, or a plugin. It scores the candidates, verifies every file and holds what it isn't sure of.
+- **Wanted and upgrades**: failed and partial album requests are searched again until a verified copy shows up, and a better copy replaces a worse one.
 - **Your library**, scanned and identified against MusicBrainz and AcoustID without renaming or retagging anything. Browse, search, rate and play it.
-- **Library Management**, off until you turn it on: Picard-style tags, artwork and file naming behind a preview, with undo.
+- **Library Management**: Picard-style tags, artwork and file naming behind a preview, with undo. Automatic management waits until you turn it on.
 - **Drop imports** for music you bought elsewhere: drag in a zip or loose files.
-- **Discovery**: trending, charts, genres, recommendations from ListenBrainz or Last.fm, a discover queue, a weekly mix, new releases from artists you follow, and gig alerts for your cities.
-- **A web player** with a queue, a 10-band EQ, lyrics and live now-playing.
-- **Playlists** mixing your library, Jellyfin, Navidrome, Plex, YouTube and Spotify imports.
+- **Discovery**: a weekly set of picks with real reasons, editable taste groups, Daily Mixes, endless radio and By ear powered by optional local sound analysis, new releases, library gaps, a weekly mix, upcoming gigs in your cities, Your year in review, and charts on Home.
+- **A web player** with a queue, gapless playback, crossfade that starts the next song where this one fades out, even volume, a 10-band EQ, lyrics and live now-playing.
+- **Playlists** mixing your library, Jellyfin, Navidrome, Plex, YouTube and Spotify imports, with Spotify playlist and Liked Songs sync and five lists on rotation made from your library.
 - **Plugins** for more download sources, scrobble targets and purchase links.
 
 Every feature, one line each: [docs/features.md](docs/features.md).
@@ -191,7 +191,9 @@ The engine searches your client, ranks candidates, and accepts a confident match
 
 ## Quick start
 
-You need Docker, a music library, and a download client. The example below uses slskd; [SABnzbd](https://sabnzbd.org/) or [NZBGet](https://nzbget.com/) with Newznab indexers or Prowlarr works too. DroppedNeedle runs neither for you: see [Download clients](docs/download-clients.md).
+You need Docker, a music library, and a download client. The example below uses slskd; [SABnzbd](https://sabnzbd.org/) or [NZBGet](https://nzbget.com/) with Newznab indexers or Prowlarr works too, and so does Deemix for Deezer. DroppedNeedle runs none of them for you: see [Download clients](docs/download-clients.md).
+
+No Docker? Each release also carries Linux packages (`.deb`, `.rpm`) and standalone builds: see [Running without Docker](docs/configuration.md#running-without-docker).
 
 **1. Save this compose file.** Images are on [Docker Hub](https://hub.docker.com/r/droppedneedle/droppedneedle) as `droppedneedle/droppedneedle`.
 
@@ -213,11 +215,16 @@ services:
       - ./config:/app/config
       - ./cache:/app/cache
       - ./plugins:/app/plugins  # omit and installed plugins vanish on recreate
-      - ./imports:/app/imports  # uploads waiting for a match; omit and they vanish on recreate
+      - /path/to/media/imports:/app/imports  # uploads waiting for a match; omit and they vanish on recreate
       # One shared parent mount keeps the library and completed downloads on one
       # boundary so imports move fast. Do not nest extra binds under /data.
       - /path/to/media:/data:rw
     restart: unless-stopped
+    logging:
+      driver: json-file      # three 10 MB files; without this the log grows without limit
+      options:
+        max-size: "10m"
+        max-file: "3"
 ```
 
 The full annotated compose, with an optional slskd sidecar, is [docker-compose.example.yml](docker-compose.example.yml). Every environment variable is in [Configuration](docs/configuration.md).
@@ -232,9 +239,9 @@ Then open [http://localhost:8688](http://localhost:8688).
 
 **3. First run.**
 
-1. Create the first admin account. This happens once.
-2. Add your library path under Settings > Library, using the in-container path (e.g. `/data/music`).
-3. Add your download client under Settings > Download Client, then Test and Save.
+1. Create the first admin account. This happens once, and opens the setup guide.
+2. The guide shows the music folders and download clients it found, such as `/data/music` or slskd at `http://slskd:5030`. Each "Set up" opens the usual settings form with that filled in: add the API key, Test and Save. Nothing changes until you save. You can reopen it from the setup checklist under Settings > Download Client.
+3. Anything it didn't find: add your library path under Settings > Library, using the in-container path (e.g. `/data/music`), and your download client under Settings > Download Client, then Test and Save.
 4. Press Scan for changes on Settings > Library. The scan reads and identifies files without renaming or retagging anything.
 5. Search the catalog, open an album, and Request it. Watch it land live on the Downloads page.
 
@@ -250,7 +257,7 @@ Follow [Upgrading from v2](docs/upgrading-from-v2.md), and read [What changed in
 
 ## Works with your apps
 
-- **Music apps.** DroppedNeedle answers the OpenSubsonic and Jellyfin APIs, so Subsonic apps (Symfonium, Feishin, Arpeggi) and Jellyfin apps (Finamp, Jellify, Manet) can play your library. [Connect your music app](docs/connect-your-app.md) says what to enter.
+- **Music apps.** DroppedNeedle answers the OpenSubsonic and Jellyfin APIs, so Subsonic apps (Symfonium, Feishin, Arpeggi, Music Assistant) and Jellyfin apps (Finamp, Jellify, Manet) can play your library. [Connect your music app](docs/connect-your-app.md) says what to enter.
 - **Media servers.** It plays from Jellyfin, Navidrome, Plex or local files, and reports plays back to your own account there.
 - **Scrobbling.** ListenBrainz and Last.fm, per user.
 - **Sign-in.** Single sign-on through any OpenID Connect provider, and sign-in with Plex or Jellyfin: see [Accounts and sign-in](docs/accounts-and-sign-in.md).
@@ -258,7 +265,7 @@ Follow [Upgrading from v2](docs/upgrading-from-v2.md), and read [What changed in
 ## Docs
 
 - [Configuration](docs/configuration.md): environment variables, folders, permissions, where each setting lives, updating.
-- [Download clients](docs/download-clients.md): slskd, SABnzbd, NZBGet and drop imports.
+- [Download clients](docs/download-clients.md): slskd, SABnzbd, NZBGet, Deemix and drop imports.
 - [Accounts and sign-in](docs/accounts-and-sign-in.md): roles, single sign-on, Plex and Jellyfin sign-in, recovery.
 - [Connect your music app](docs/connect-your-app.md): Subsonic and Jellyfin apps.
 - [Your library](docs/library.md) and [Library Management](docs/library-management.md).
@@ -290,4 +297,4 @@ DroppedNeedle is [AGPL-3.0](LICENSE). Copyright (c) 2025 DroppedNeedle and contr
 
 The Docker image bundles [FFmpeg](https://ffmpeg.org) under the LGPL, built with libmp3lame and libopus, to transcode FLAC, MP3, Ogg Vorbis, Opus, AAC, ALAC and WAV. Its license files, configure line and source are in `/usr/share/doc/ffmpeg/` inside the image, and libmp3lame's Debian source is in `/usr/share/doc/ffmpeg/lame/`.
 
-The licenses of the Rust crates and web UI packages DroppedNeedle is built from are in `/usr/share/doc/droppedneedle/` inside the image (`NOTICES-server.txt` and `NOTICES-web-ui.txt`), beside DroppedNeedle's own `LICENSE`.
+The licenses of the Rust crates, bundled MusiCNN sound analysis model and web UI packages DroppedNeedle is built from are in `/usr/share/doc/droppedneedle/` inside the image (`NOTICES-server.txt` and `NOTICES-web-ui.txt`), beside DroppedNeedle's own `LICENSE`.

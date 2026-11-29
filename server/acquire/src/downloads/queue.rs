@@ -39,7 +39,7 @@ pub enum QueueError {
 
 /// What a queue action answers while the download settings do not read.
 pub const SETTINGS_UNREADABLE: &str =
-    "Download settings can't be read. Save Settings, Downloads again.";
+    "Download settings can't be read. Save Settings, Download Client again.";
 
 fn unavailable(error: impl std::fmt::Display) -> QueueError {
     QueueError::Unavailable(error.to_string())
@@ -271,6 +271,21 @@ impl DownloadQueue {
         } else {
             Err(QueueError::NotFound)
         }
+    }
+
+    /// Remove every blocklist entry so every release may be tried again.
+    pub async fn clear_quarantine(&self) -> Result<i64, QueueError> {
+        let cleared = self
+            .journal
+            .run_foreground("downloads.quarantine_clear", |store| {
+                store.clear_quarantine()
+            })
+            .await
+            .map_err(unavailable)?;
+        if cleared > 0 {
+            tracing::info!(cleared, "quarantine cleared");
+        }
+        Ok(cleared)
     }
 
     /// One task, refused when the viewer may not touch it.

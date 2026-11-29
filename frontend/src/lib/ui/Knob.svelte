@@ -7,7 +7,11 @@
 	click returns it to `resetTo` when one is given. Over the face, the
 	mouse wheel turns it one arrow-key step per notch. `label` is its
 	accessible name and is printed under it with the value, which `format`
-	writes for the readout and for screen readers.
+	writes for the readout and for screen readers; `caption="beside"` prints
+	them to its right, for a knob in a short rail, and `caption="none"` leaves
+	them to screen readers, for a knob on a crowded plate. `xs` (58px) sits on a
+	small plate; `lit="sound"` turns the tick and the lit dots plum, for the
+	controls of what was found by sound.
 -->
 <script lang="ts">
 	interface Props {
@@ -28,7 +32,11 @@
 		dots?: number;
 		/** Numbers printed beside the scale, at a value each. */
 		marks?: { at: number; text: string }[];
-		size?: 'sm' | 'lg';
+		size?: 'xs' | 'sm' | 'lg';
+		/** Where the label and value print: under the dial, to its right, or not at all. */
+		caption?: 'below' | 'beside' | 'none';
+		/** The colour of the tick and the lit dots. */
+		lit?: 'action' | 'sound';
 		format?: (value: number) => string;
 		disabled?: boolean;
 		/** Says why it is disabled, as a tooltip. */
@@ -50,6 +58,8 @@
 		dots = 11,
 		marks = [],
 		size = 'lg',
+		caption = 'below',
+		lit = 'action',
 		format = (v: number) => String(v),
 		disabled = false,
 		disabledReason,
@@ -192,23 +202,26 @@
 	}
 
 	const text = $derived(format(clamped));
+	const dotRadius = { xs: 3.4, sm: 2.8, lg: 2.1 };
 </script>
 
 <div
 	class="dn-knob {className}"
 	data-size={size}
+	data-caption={caption}
+	data-lit={lit}
 	class:is-disabled={disabled}
 	title={disabled ? disabledReason : undefined}
 >
 	<div class="dn-knob__face" {onwheel}>
 		<svg class="dn-knob__scale" viewBox="0 0 120 120" aria-hidden="true">
 			{#each scale as dot (dot.key)}
-				<circle cx={dot.x} cy={dot.y} r={size === 'lg' ? 2.1 : 2.8} class:is-lit={dot.lit} />
+				<circle cx={dot.x} cy={dot.y} r={dotRadius[size]} class:is-lit={dot.lit} />
 			{/each}
 			{#each printed as mark (mark.key)}
-				<text x={mark.x} y={mark.y} text-anchor="middle" dominant-baseline="central"
-					>{mark.text}</text
-				>
+				<text x={mark.x} y={mark.y} text-anchor="middle" dominant-baseline="central">
+					{mark.text}
+				</text>
 			{/each}
 		</svg>
 		<div
@@ -237,10 +250,12 @@
 			</div>
 		</div>
 	</div>
-	<div class="dn-knob__caption" aria-hidden="true">
-		<span class="dn-knob__label">{label}</span>
-		<span class="dn-knob__value">{text}</span>
-	</div>
+	{#if caption !== 'none'}
+		<div class="dn-knob__caption" aria-hidden="true">
+			<span class="dn-knob__label">{label}</span>
+			<span class="dn-knob__value">{text}</span>
+		</div>
+	{/if}
 </div>
 
 <style>
@@ -256,6 +271,12 @@
 	}
 	.dn-knob[data-size='sm'] {
 		--knob-size: 5rem;
+	}
+	.dn-knob[data-size='xs'] {
+		--knob-size: 3.625rem;
+	}
+	.dn-knob[data-lit='sound'] {
+		--knob-lit: var(--color-secondary);
 	}
 
 	.dn-knob__face {
@@ -286,6 +307,9 @@
 	}
 	.dn-knob[data-size='sm'] .dn-knob__scale text {
 		font-size: 11px;
+	}
+	.dn-knob[data-size='xs'] .dn-knob__scale text {
+		font-size: 14px;
 	}
 
 	/* the dial: always black, like a record, so the acid tick reads on both decks */
@@ -334,6 +358,10 @@
 		background: var(--dn-action);
 		box-shadow: 0 0 0.4rem color-mix(in oklab, var(--dn-action) 60%, transparent);
 	}
+	.dn-knob[data-lit='sound'] .dn-knob__tick {
+		background: var(--dn-sound);
+		box-shadow: 0 0 0.4rem color-mix(in oklab, var(--dn-sound) 60%, transparent);
+	}
 	.dn-knob__cap {
 		position: absolute;
 		inset: 15%;
@@ -353,6 +381,10 @@
 			inset 0 1px 0 rgb(255 255 255 / 0.12),
 			inset 0 -2px 4px rgb(0 0 0 / 0.6);
 	}
+	.dn-knob[data-caption='beside'] {
+		flex-direction: row;
+		gap: 0.625rem;
+	}
 	.dn-knob__caption {
 		display: flex;
 		flex-direction: column;
@@ -360,6 +392,9 @@
 		line-height: 1.15;
 		font-family: var(--font-mono);
 		text-transform: uppercase;
+	}
+	.dn-knob[data-caption='beside'] .dn-knob__caption {
+		align-items: flex-start;
 	}
 	.dn-knob__label {
 		font-size: 0.6875rem;

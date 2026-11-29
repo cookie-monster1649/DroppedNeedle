@@ -3,14 +3,17 @@
 //! requests, in their one transaction ([`NewBatch::insert_tx`]); the store
 //! reads batches and forgets them.
 
+use std::collections::{HashMap, HashSet};
+
 use rusqlite::{OptionalExtension, Transaction, params};
 
-use super::models::BatchOutcome;
+use super::models::{BatchOutcome, BatchSource};
 use crate::db::AcquireDb;
 use crate::requests::error::RequestsError;
 use crate::requests::ledger::{QuotaRefusal, RequestRecord};
 use crate::requests::sql;
 use crate::requests::sqlite::{lane_error, read, unknown_value};
+use droppedneedle_catalog::discover::record::MadeFrom;
 
 /// One stored batch.
 #[derive(Debug, Clone)]
@@ -21,6 +24,8 @@ pub(crate) struct BatchHead {
     pub(crate) source_section: String,
     /// Integer milliseconds.
     pub(crate) created_at: i64,
+    /// Where it came from.
+    pub(crate) source: BatchSource,
 }
 
 /// One album of a batch, with its request's live state when read back.
@@ -35,6 +40,12 @@ pub(crate) struct BatchItem {
     /// The album request's status; `None` when writing or when there is
     /// no request.
     pub(crate) request_status: Option<String>,
+    /// How many of a playlist's songs the album carries; `None` for
+    /// Discover's albums.
+    pub(crate) song_count: Option<u32>,
+    /// The generation of the request the batch made for the album, set by
+    /// the filing write for a request it won; `None` otherwise.
+    pub(crate) request_generation: Option<u64>,
 }
 
 /// A batch about to be filed: its row and its albums. An album marked
@@ -44,6 +55,8 @@ pub(crate) struct BatchItem {
 pub(crate) struct NewBatch {
     pub(crate) head: BatchHead,
     pub(crate) items: Vec<BatchItem>,
+    /// Where it was made, when the caller said.
+    pub(crate) made_from: Option<MadeFrom>,
 }
 
 /// What the filing write came to.
@@ -79,7 +92,9 @@ impl NewBatch {
                 head.user_id,
                 head.name,
                 head.source_section,
-                head.created_at
+                head.created_at,
+                self.made_from,
+                head.source.as_str()
             ],
         )?;
         for item in &self.items {
@@ -93,6 +108,8 @@ impl NewBatch {
                     item.artist_name,
                     item.outcome.as_str(),
                     head.created_at,
+                    item.song_count,
+                    item.request_generation.map(crate::db::to_i64),
                 ],
             )?;
         }
@@ -101,12 +118,14 @@ impl NewBatch {
 }
 
 fn head_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BatchHead> {
+    let source: String = row.get(5)?;
     Ok(BatchHead {
         id: row.get(0)?,
         user_id: row.get(1)?,
         name: row.get(2)?,
         source_section: row.get(3)?,
         created_at: row.get(4)?,
+        source: BatchSource::parse(&source).ok_or_else(|| unknown_value(5, "source", &source))?,
     })
 }
 
@@ -132,12 +151,16 @@ impl BatchStore {
         .await
     }
 
-    /// A user's batches, newest first.
-    pub(crate) async fn heads_of(&self, user_id: &str) -> Result<Vec<BatchHead>, RequestsError> {
+    /// A user's batches from `source`, newest first.
+    pub(crate) async fn heads_of(
+        &self,
+        user_id: &str,
+        source: BatchSource,
+    ) -> Result<Vec<BatchHead>, RequestsError> {
         let user_id = user_id.to_owned();
         read(&self.db, "requests.batches.list", move |conn| {
             conn.prepare_cached(sql::BATCHES_OF_USER.text())?
-                .query_map(params![user_id], head_from_row)?
+                .query_map(params![user_id, source.as_str()], head_from_row)?
                 .collect()
         })
         .await
@@ -158,8 +181,77 @@ impl BatchStore {
                         outcome: BatchOutcome::parse(&outcome)
                             .ok_or_else(|| unknown_value(4, "outcome", &outcome))?,
                         request_status: row.get(5)?,
+                        song_count: row.get(6)?,
+                        request_generation: None,
                     })
                 })?
+                .collect()
+        })
+        .await
+    }
+
+    /// Albums for all `batch_ids` in one query, grouped by batch id.
+    pub(crate) async fn items_many(
+        &self,
+        batch_ids: &[String],
+    ) -> Result<HashMap<String, Vec<BatchItem>>, RequestsError> {
+        if batch_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let list = serde_json::to_string(batch_ids).unwrap_or_else(|_| "[]".to_owned());
+        read(&self.db, "requests.batches.items_many", move |conn| {
+            let mut stmt = conn.prepare_cached(sql::BATCH_ITEMS_FOR_BATCHES.text())?;
+            let mut rows = stmt.query(params![list])?;
+            let mut by_batch: HashMap<String, Vec<BatchItem>> = HashMap::new();
+            while let Some(row) = rows.next()? {
+                let batch_id: String = row.get(0)?;
+                let outcome: String = row.get(5)?;
+                by_batch.entry(batch_id).or_default().push(BatchItem {
+                    release_group_mbid: row.get(1)?,
+                    artist_mbid: row.get(2)?,
+                    album_name: row.get(3)?,
+                    artist_name: row.get(4)?,
+                    outcome: BatchOutcome::parse(&outcome)
+                        .ok_or_else(|| unknown_value(5, "outcome", &outcome))?,
+                    request_status: row.get(6)?,
+                    song_count: row.get(7)?,
+                    request_generation: None,
+                });
+            }
+            Ok(by_batch)
+        })
+        .await
+    }
+
+    /// The approval cards, oldest first.
+    pub(crate) async fn waiting_cards(&self) -> Result<Vec<sql::WaitingCard>, RequestsError> {
+        read(&self.db, "requests.batches.cards", move |conn| {
+            conn.prepare_cached(sql::WAITING_CARDS.text())?
+                .query_map([], sql::WaitingCard::read)?
+                .collect()
+        })
+        .await
+    }
+
+    /// The albums waiting for approval on card `batch_id`.
+    pub(crate) async fn card_items(
+        &self,
+        batch_id: &str,
+    ) -> Result<Vec<sql::CardItem>, RequestsError> {
+        let batch_id = batch_id.to_owned();
+        read(&self.db, "requests.batches.card_items", move |conn| {
+            conn.prepare_cached(sql::CARD_ITEMS.text())?
+                .query_map(params![batch_id], sql::CardItem::read)?
+                .collect()
+        })
+        .await
+    }
+
+    /// The album keys waiting for approval on any card.
+    pub(crate) async fn card_keys(&self) -> Result<HashSet<String>, RequestsError> {
+        read(&self.db, "requests.batches.card_keys", move |conn| {
+            conn.prepare_cached(sql::CARD_KEYS.text())?
+                .query_map([], |row| row.get(0))?
                 .collect()
         })
         .await

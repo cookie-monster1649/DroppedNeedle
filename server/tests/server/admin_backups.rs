@@ -1,4 +1,5 @@
-//! Backup briefs: list, run, restore reports, and rotation.
+//! Backup briefs: list, run, restore reports, rotation, room and the
+//! nightly loop.
 //!
 //! Everything runs against scratch runtimes (migrated temp databases) with
 //! the admin router mounted directly and sessions injected - no network, no
@@ -10,9 +11,12 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use droppedneedle::admin::AdminSetup;
+use droppedneedle::admin::backups::NightlyBackup;
 use droppedneedle_auth::users::roles::{Role, SessionKind};
 use droppedneedle_kernel::db::undo_dir::{Stored, UNDO_DIR_NAME, UndoDir};
-use droppedneedle_kernel::db::{BACKUP_KEEP, BackupService, DbRuntime};
+use droppedneedle_kernel::db::{BackupService, DbRuntime, RETENTION};
+use droppedneedle_kernel::jobs::CancellationToken;
+use droppedneedle_kernel::test_support::ManualClock;
 use serde_json::Value;
 use tower::ServiceExt as _;
 
@@ -33,6 +37,14 @@ struct Rig {
 
 impl Rig {
     async fn open(tag: &str) -> Self {
+        Self::open_with_space(tag, droppedneedle_kernel::disk::free_bytes).await
+    }
+
+    /// A rig whose backup service reads free space through `probe`.
+    async fn open_with_space(
+        tag: &str,
+        probe: fn(&std::path::Path) -> std::io::Result<u64>,
+    ) -> Self {
         let scratch = crate::common::ScratchDir::new(&format!("admin-backups-{tag}"));
         let dir = scratch.to_path_buf();
         let runtime = crate::common::scratch_runtime(&dir.join("app.db")).await;
@@ -67,19 +79,25 @@ impl Rig {
             quota,
             providers,
             runtime.db().clone(),
-            std::sync::Arc::new(droppedneedle_kernel::db::BackupService::new(
-                &dir.join("app.db"),
-                &backup_dir,
-                std::sync::Arc::new(droppedneedle_kernel::clock::SystemClock),
-                false,
-            )),
+            std::sync::Arc::new(
+                droppedneedle_kernel::db::BackupService::new(
+                    &dir.join("app.db"),
+                    &backup_dir,
+                    std::sync::Arc::new(droppedneedle_kernel::clock::SystemClock),
+                    false,
+                )
+                .with_space_probe(probe),
+            ),
             runtime.checkpoint().clone(),
+            platform.supervisor.clone(),
             jobs.precache_trigger(),
             crate::common::bundles::covers_at(&platform),
             droppedneedle::appearance::store::AppearanceStore::new(
                 runtime.db().clone(),
                 platform.clock.clone(),
             ),
+            droppedneedle::admin::disk::disk_watch(&platform),
+            droppedneedle_kernel::problems_ring::RecentProblems::new(),
         );
         Self {
             runtime,
@@ -132,7 +150,7 @@ async fn backup_run_then_list_then_report() {
     let (status, run) = call(rig.admin_app(), "POST", "/api/v3/admin/backups", None).await;
     assert_eq!(status, StatusCode::CREATED, "{run}");
     let name = run["name"].as_str().expect("run names the backup");
-    assert!(name.ends_with(".db"), "{name}");
+    assert!(name.ends_with(".db.gz"), "{name}");
     let sha = run["sha256"].as_str().expect("run reports sha");
     assert_eq!(sha.len(), 64, "sha256 hex length");
     assert!(run["size_bytes"].as_u64().expect("size") > 0);
@@ -152,7 +170,12 @@ async fn backup_run_then_list_then_report() {
     assert_eq!(list["backups"].as_array().expect("list").len(), 1);
     assert_eq!(list["backups"][0]["name"], run["name"]);
     assert_eq!(list["backups"][0]["sha256"], run["sha256"]);
+    assert_eq!(list["backups"][0]["kind"], Value::from("manual"));
     assert!(list["backups"][0]["created_at_unix"].as_u64().is_some());
+    assert_eq!(
+        list["keep"],
+        serde_json::json!({"daily": 7, "weekly": 4, "pre_upgrade": 3, "manual": 3})
+    );
 
     let uri = format!("/api/v3/admin/backups/{name}/restore-report");
     let (status, report) = call(rig.admin_app(), "GET", &uri, None).await;
@@ -182,6 +205,25 @@ async fn backup_run_then_list_then_report() {
     ] {
         assert!(names.contains(&expected), "{names:?}");
     }
+    // The copy the check unpacked is gone.
+    let left = files(&rig.dir.join("backups"));
+    assert!(left.iter().all(|file| !file.starts_with('.')), "{left:?}");
+}
+
+/// Every name in a folder, sorted.
+fn files(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("folder reads")
+        .map(|entry| {
+            entry
+                .expect("entry reads")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
 }
 
 /// Backup names sort by the wall-clock millisecond they carry. Wait for the
@@ -200,9 +242,9 @@ async fn next_millisecond() {
 }
 
 #[tokio::test]
-async fn backup_rotation_keeps_five() {
+async fn backup_rotation_keeps_the_newest_taken_by_hand() {
     let rig = Rig::open("rotation").await;
-    for _ in 0..BACKUP_KEEP + 1 {
+    for _ in 0..RETENTION.manual + 1 {
         let (status, _) = call(rig.admin_app(), "POST", "/api/v3/admin/backups", None).await;
         assert_eq!(status, StatusCode::CREATED);
         next_millisecond().await;
@@ -210,7 +252,7 @@ async fn backup_rotation_keeps_five() {
     let (status, list) = call(rig.admin_app(), "GET", "/api/v3/admin/backups", None).await;
     assert_eq!(status, StatusCode::OK);
     let backups = list["backups"].as_array().expect("list");
-    assert_eq!(backups.len(), BACKUP_KEEP);
+    assert_eq!(backups.len(), RETENTION.manual);
     // Oldest first: names ascend.
     let names: Vec<&str> = backups
         .iter()
@@ -232,7 +274,237 @@ async fn backup_rotation_keeps_five() {
         .filter(|name| name != UNDO_DIR_NAME)
         .collect();
     files.sort();
-    assert_eq!(files.len(), BACKUP_KEEP * 2, "{files:?}");
+    assert_eq!(files.len(), RETENTION.manual * 2, "{files:?}");
+}
+
+/// Too little free space: "Back up now" answers 409 with what it needs,
+/// stages nothing and keeps every backup.
+#[tokio::test]
+async fn back_up_now_without_room_is_refused_and_keeps_every_backup() {
+    let rig = Rig::open_with_space("room", |_| Ok(5 * 1024 * 1024)).await;
+    let backups = rig.dir.join("backups");
+    BackupService::new(
+        &rig.dir.join("app.db"),
+        &backups,
+        Arc::new(droppedneedle_kernel::clock::SystemClock),
+        false,
+    )
+    .backup(
+        droppedneedle_kernel::db::BackupKind::Manual,
+        None,
+        &droppedneedle_kernel::db::CancelFlag::never(),
+    )
+    .await
+    .expect("a backup with room runs");
+    let before = files(&backups);
+
+    let (status, body) = call(rig.admin_app(), "POST", "/api/v3/admin/backups", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], Value::from("BACKUP_NO_ROOM"));
+    assert_eq!(body["error"]["details"]["free_mb"], Value::from(5));
+    assert!(
+        body["error"]["details"]["needed_mb"]
+            .as_u64()
+            .expect("needed")
+            > 64,
+        "{body}"
+    );
+    assert_eq!(files(&backups), before, "the folder changed");
+}
+
+/// A nightly backup under a day old means none is due, after a restart too:
+/// what is due is read from the backups folder alone. A day after the
+/// first, the next is taken.
+#[tokio::test]
+async fn a_nightly_backup_is_taken_once_a_day() {
+    let scratch = crate::common::ScratchDir::new("admin-backups-nightly");
+    let dir = scratch.to_path_buf();
+    let runtime = crate::common::scratch_runtime(&dir.join("app.db")).await;
+    let platform = crate::common::TestPlatform::on(runtime.db(), &dir)
+        .build()
+        .await;
+    let clock = ManualClock::at(1_767_225_600_000);
+    let backups = dir.join("backups");
+    let service = || {
+        Arc::new(BackupService::new(
+            &dir.join("app.db"),
+            &backups,
+            Arc::new(clock.clone()),
+            false,
+        ))
+    };
+    let nightly_count = || {
+        files(&backups)
+            .iter()
+            .filter(|name| name.ends_with(".db.gz"))
+            .count()
+    };
+    let token = CancellationToken::new();
+    const HOUR: i64 = 60 * 60 * 1000;
+
+    let mut nightly = NightlyBackup::new(service(), &platform);
+    nightly.pass(&token).await.expect("the first pass backs up");
+    assert_eq!(nightly_count(), 1);
+
+    clock.advance(23 * HOUR);
+    let mut nightly = NightlyBackup::new(service(), &platform);
+    nightly.pass(&token).await.expect("a pass after a restart");
+    assert_eq!(nightly_count(), 1, "a backup under a day old was doubled");
+
+    clock.advance(HOUR);
+    nightly.pass(&token).await.expect("a pass a day later");
+    assert_eq!(nightly_count(), 2);
+    drop(runtime);
+}
+
+/// A folder on a filesystem of its own, removed when dropped. `/dev/shm` is
+/// a memory filesystem apart from the scratch folders on Linux hosts.
+struct OtherDisk(std::path::PathBuf);
+
+impl OtherDisk {
+    fn new(tag: &str) -> Self {
+        let path = std::path::Path::new("/dev/shm").join(format!(
+            "dn-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&path).expect("the other disk's folder");
+        Self(path)
+    }
+}
+
+impl Drop for OtherDisk {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A second folder gets nothing until an admin's save marked it: one on the
+/// backups' own disk, and one on another disk that holds someone's files
+/// and no marker, are refused and the pass says why. A folder the save
+/// accepted gets each backup with a copy that matches its manifest, and is
+/// pruned by its own manifests, not by the backups folder.
+#[tokio::test]
+async fn the_second_folder_gets_copies_only_once_an_admin_marked_it() {
+    use droppedneedle::admin::backups::{
+        BACKUP_COPY_FOLDER_MISSING, BACKUP_COPY_SAME_DISK, SecondFolderSite,
+    };
+    use droppedneedle_kernel::db::backup::{MANIFEST_SUFFIX, SECOND_FOLDER_MARKER, file_sha256};
+    use droppedneedle_kernel::runtime_config::sections::Backups;
+
+    let scratch = crate::common::ScratchDir::new("admin-backups-second");
+    let dir = scratch.to_path_buf();
+    let runtime = crate::common::scratch_runtime(&dir.join("app.db")).await;
+    let platform = crate::common::TestPlatform::on(runtime.db(), &dir)
+        .build()
+        .await;
+    let day = 24 * 60 * 60 * 1000;
+    let clock = ManualClock::at(1_767_225_600_000);
+    let backups = dir.join("backups");
+    let service = Arc::new(BackupService::new(
+        &dir.join("app.db"),
+        &backups,
+        Arc::new(clock.clone()),
+        false,
+    ));
+    let mut nightly = NightlyBackup::new(service.clone(), &platform);
+    let token = CancellationToken::new();
+    let use_folder = |folder: &std::path::Path| Backups {
+        nightly: true,
+        second_folder: folder.to_string_lossy().into_owned(),
+    };
+
+    // The backups' own disk, marked by hand.
+    let same_disk = dir.join("second");
+    std::fs::create_dir_all(&same_disk).unwrap();
+    std::fs::write(same_disk.join(SECOND_FOLDER_MARKER), b"").unwrap();
+    platform
+        .settings
+        .save(use_folder(&same_disk))
+        .await
+        .unwrap();
+    let refused = nightly.pass(&token).await.expect_err("same disk");
+    assert_eq!(refused.code(), BACKUP_COPY_SAME_DISK);
+    assert_eq!(files(&same_disk), vec![SECOND_FOLDER_MARKER]);
+
+    // Another disk, holding someone's file and no marker.
+    let theirs = OtherDisk::new("second-theirs");
+    std::fs::write(theirs.0.join("notes.txt"), b"mine").unwrap();
+    platform.settings.save(use_folder(&theirs.0)).await.unwrap();
+    clock.advance(day);
+    let refused = nightly.pass(&token).await.expect_err("unmarked");
+    assert_eq!(refused.code(), BACKUP_COPY_FOLDER_MISSING);
+    assert_eq!(files(&theirs.0), vec!["notes.txt"]);
+    let site = SecondFolderSite::new(&platform);
+    let path = theirs.0.to_string_lossy().into_owned();
+    assert!(
+        tokio::task::spawn_blocking(move || site.accept(&path))
+            .await
+            .unwrap()
+            .is_err(),
+        "a save took a folder holding someone's files"
+    );
+
+    // Another disk, empty, accepted by an admin's save.
+    let ours = OtherDisk::new("second-ours");
+    let site = SecondFolderSite::new(&platform);
+    let path = ours.0.to_string_lossy().into_owned();
+    tokio::task::spawn_blocking(move || site.accept(&path))
+        .await
+        .unwrap()
+        .expect("an empty folder on another disk is accepted");
+    platform.settings.save(use_folder(&ours.0)).await.unwrap();
+    // Four taken by hand there only: its own retention keeps three.
+    for days_ago in [10, 9, 8, 7] {
+        let millis = 1_767_225_600_000 - days_ago * day;
+        let name = format!("library-{millis}-0.db.gz");
+        std::fs::write(ours.0.join(&name), b"x").unwrap();
+        let manifest = serde_json::json!({
+            "format_version": 3,
+            "sha256": "",
+            "size_bytes": 1,
+            "user_version": 1,
+            "created_at": {"secs_since_epoch": millis / 1000, "nanos_since_epoch": 0},
+            "kind": "manual",
+            "compression": "gzip",
+            "undo_named": [],
+        });
+        std::fs::write(
+            ours.0.join(format!("{name}{MANIFEST_SUFFIX}")),
+            manifest.to_string(),
+        )
+        .unwrap();
+    }
+    clock.advance(day);
+    nightly.pass(&token).await.expect("the pass copies");
+
+    let local: Vec<String> = files(&backups)
+        .into_iter()
+        .filter(|name| name.ends_with(".db.gz"))
+        .collect();
+    assert_eq!(local.len(), 3, "{local:?}");
+    for name in &local {
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(ours.0.join(format!("{name}{MANIFEST_SUFFIX}"))).unwrap(),
+        )
+        .unwrap();
+        let (sha256, _) = file_sha256(&ours.0.join(name)).unwrap();
+        assert_eq!(
+            manifest["sha256"],
+            serde_json::Value::from(sha256),
+            "{name}"
+        );
+    }
+    let oldest = format!("library-{}-0.db.gz", 1_767_225_600_000 - 10 * day);
+    let there = files(&ours.0);
+    assert!(!there.contains(&oldest), "{there:?}");
+    let manual = there
+        .iter()
+        .filter(|name| name.ends_with(".db.gz") && !local.contains(name))
+        .count();
+    assert_eq!(manual, 3, "{there:?}");
+    assert!(!there.iter().any(|name| name.contains("data_enc")));
+    drop(runtime);
 }
 
 #[tokio::test]
@@ -358,7 +630,7 @@ async fn a_backup_carries_the_undo_copies_its_database_names() {
     std::fs::remove_dir(pool.file_path(&lost).unwrap()).unwrap();
     conn.execute("DELETE FROM library_publish_blob_refs", [])
         .unwrap();
-    for _ in 0..BACKUP_KEEP {
+    for _ in 0..RETENTION.manual {
         next_millisecond().await;
         let (status, _) = call(rig.admin_app(), "POST", "/api/v3/admin/backups", None).await;
         assert_eq!(status, StatusCode::CREATED);

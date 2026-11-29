@@ -125,7 +125,11 @@ async fn musicbrainz_never_hears_a_stand_in_id() {
     assert_eq!(found.entity.title.as_deref(), Some("FEMME"));
     assert_eq!(found.entity.media[0].tracks.len(), 1);
     let exact = client
-        .lookup_exact_release(&release.to_ascii_uppercase(), Criticality::IdentityCritical)
+        .lookup_exact_release(
+            &release.to_ascii_uppercase(),
+            &[],
+            Criticality::IdentityCritical,
+        )
         .await
         .expect("no error")
         .expect("the source answers");

@@ -448,6 +448,7 @@ fn providers_over(wire: &Arc<ScriptedWire>) -> Providers {
             brainzmash: musicbrainz::BRAINZMASH_API_BASE.to_owned(),
             coverart: coverart::COVER_ART_ARCHIVE_BASE.to_owned(),
             listenbrainz: listenbrainz::DEFAULT_BASE_URL.to_owned(),
+            listenbrainz_labs: listenbrainz::LABS_BASE_URL.to_owned(),
             lastfm: lastfm::DEFAULT_BASE_URL.to_owned(),
             audiodb: audiodb::DEFAULT_BASE_URL.to_owned(),
             acoustid: acoustid::DEFAULT_BASE_URL.to_owned(),
@@ -914,6 +915,190 @@ async fn listenbrainz_token_only_reads_send_nothing_without_a_token() {
     assert_eq!(wire.sent().len(), 2, "each went out once");
 }
 
+/// The scored similar-artists list is read from the labs host, naming its
+/// dataset and carrying no token; the artist counts POST sends each id
+/// once, sorted, with the caller's token when one is given and none
+/// otherwise. Both hosts draw from the one `listenbrainz` bucket, so a
+/// labs call and a main-API call back to back are a second apart.
+#[tokio::test(start_paused = true)]
+async fn listenbrainz_labs_and_artist_counts_share_one_bucket() {
+    use droppedneedle_providers::executor::Body;
+    use droppedneedle_providers::listenbrainz::ListenBrainzCredentials;
+    const RADIOHEAD: &str = "a74b1b7f-71a5-4011-9441-d0b5e4122711";
+    const QUEEN: &str = "0383dadf-2a4e-4d10-a46a-e9e041da8eb3";
+    let wire = Arc::new(ScriptedWire::new());
+    wire.on(
+        Method::Get,
+        &format!("{}/similar-artists/json", listenbrainz::LABS_BASE_URL),
+        answer(200, &[], "[]"),
+    );
+    wire.on(
+        Method::Post,
+        &format!("{}/1/popularity/artist", listenbrainz::DEFAULT_BASE_URL),
+        answer(200, &[], "[]"),
+    );
+    let client = &providers_over(&wire).listenbrainz;
+    let priority = RequestPriority::BackgroundSync;
+    let linked = ListenBrainzCredentials {
+        username: Some("listener".to_owned()),
+        user_token: Some("token".to_owned()),
+    };
+
+    let started = Instant::now();
+    client
+        .scored_similar_artists(RADIOHEAD, priority)
+        .await
+        .expect("labs answers");
+    client
+        .artist_popularity(
+            &[
+                RADIOHEAD.to_owned(),
+                QUEEN.to_owned(),
+                format!(" {RADIOHEAD} "),
+            ],
+            &linked,
+            priority,
+        )
+        .await
+        .expect("the counts answer");
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(990) && waited < Duration::from_secs(2),
+        "the second call waits for the shared bucket: {waited:?}"
+    );
+
+    let sent = wire.sent();
+    assert_eq!(sent.len(), 2);
+    let labs = &sent[0];
+    assert_eq!(labs.url.host_str(), Some("labs.api.listenbrainz.org"));
+    assert_eq!(labs.url.path(), "/similar-artists/json");
+    assert_eq!(labs.query("artist_mbids").as_deref(), Some(RADIOHEAD));
+    assert_eq!(
+        labs.query("algorithm").as_deref(),
+        Some(listenbrainz::SIMILAR_ARTISTS_ALGORITHM)
+    );
+    assert!(
+        !labs
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("authorization")),
+        "labs gets no token"
+    );
+    let Body::Json(body) = &sent[1].body else {
+        panic!("the counts are asked with a JSON body");
+    };
+    let body: serde_json::Value = serde_json::from_slice(body).expect("the body is JSON");
+    assert_eq!(
+        body,
+        serde_json::json!({"artist_mbids": [QUEEN, RADIOHEAD]}),
+        "each id once, sorted"
+    );
+    let authorization = |sent: &droppedneedle_providers::test_support::Sent| {
+        sent.headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .map(|(_, value)| value.clone())
+    };
+    assert_eq!(authorization(&sent[1]).as_deref(), Some("Token token"));
+
+    client
+        .artist_popularity(
+            &[RADIOHEAD.to_owned()],
+            &ListenBrainzCredentials::default(),
+            priority,
+        )
+        .await
+        .expect("the counts answer without a token");
+    assert_eq!(authorization(&wire.sent()[2]), None, "no token, none sent");
+}
+
+/// A rate rest is shared: a 429 from labs rests the whole row, the main
+/// API included.
+#[tokio::test(start_paused = true)]
+async fn a_labs_rate_limit_rests_the_main_api() {
+    let labs = format!("{}/similar-artists/json", listenbrainz::LABS_BASE_URL);
+    let radiohead = "a74b1b7f-71a5-4011-9441-d0b5e4122711";
+    let wire = Arc::new(ScriptedWire::new());
+    wire.on(Method::Get, &labs, answer(429, &[("retry-after", "7")], ""));
+    let providers = providers_over(&wire);
+    providers
+        .listenbrainz
+        .scored_similar_artists(radiohead, RequestPriority::UserInitiated)
+        .await
+        .expect_err("labs is rate limited");
+    let cooling = providers.limiter("listenbrainz").unwrap().cooling_for();
+    assert!(
+        cooling > Duration::from_secs(6) && cooling <= Duration::from_secs(7),
+        "a labs 429 rests the shared row: {cooling:?}"
+    );
+}
+
+/// The MetaBrainz hosts share one rest: a wait the official MusicBrainz
+/// host asks for rests the Cover Art Archive and ListenBrainz too, while a
+/// wait an archive.org storage node names rests only the Cover Art Archive
+/// row, since that answer is not the MetaBrainz gateway's.
+#[tokio::test(start_paused = true)]
+async fn a_metabrainz_wait_rests_every_metabrainz_host() {
+    let wire = Arc::new(ScriptedWire::new());
+    let official = format!("{}/release/{RELEASE}", musicbrainz::MB_API_BASE);
+    wire.answer(&official, 429, &[("retry-after", "20")], "");
+    let providers = providers_over(&wire);
+    providers
+        .musicbrainz
+        .fixed(MbSource::official(), RequestPriority::UserInitiated)
+        .lookup_release(RELEASE, &[], Criticality::IdentityCritical)
+        .await
+        .expect_err("the gateway says wait");
+    for source in ["coverartarchive", "listenbrainz"] {
+        let rest = providers.limiter(source).expect("row").cooling_for();
+        assert!(
+            rest > Duration::from_secs(10),
+            "{source} waits out MusicBrainz's rest: {rest:?}"
+        );
+    }
+    assert_eq!(
+        providers.limiter("lastfm").expect("row").cooling_for(),
+        Duration::ZERO,
+        "Last.fm sits outside the MetaBrainz rest"
+    );
+
+    let front = format!(
+        "{}/release-group/{RELEASE}/front-500",
+        coverart::COVER_ART_ARCHIVE_BASE
+    );
+    let node = "https://ia600508.us.archive.org/9/items/mbid-x/front_500.jpg";
+    let wire = Arc::new(ScriptedWire::new());
+    wire.on(Method::Get, &front, answer(307, &[("location", node)], ""));
+    wire.on(Method::Get, node, answer(429, &[("retry-after", "20")], ""));
+    let providers = providers_over(&wire);
+    providers
+        .coverart
+        .fetch_front(
+            EntityKind::ReleaseGroup,
+            RELEASE,
+            DownloadSize::Size500,
+            1 << 20,
+            RequestPriority::BackgroundSync,
+        )
+        .await
+        .expect_err("the storage node says wait");
+    assert!(
+        providers
+            .limiter("coverartarchive")
+            .expect("row")
+            .cooling_for()
+            > Duration::from_secs(10),
+        "the archive row waits out the wait its storage node named"
+    );
+    for source in ["musicbrainz", "listenbrainz"] {
+        assert_eq!(
+            providers.limiter(source).expect("row").cooling_for(),
+            Duration::ZERO,
+            "a storage node's wait does not rest {source}"
+        );
+    }
+}
+
 /// The Last.fm rules: an error code inside an answer is read whatever the
 /// status. Error 6 is "no such thing", 29 rests the bucket a second, 11
 /// and 16 are a passing outage worth another try, and 10 is a refused
@@ -1347,8 +1532,9 @@ async fn github_follows_a_renamed_repository() {
     let providers = Providers::unpaced(wire.clone());
     let found = providers
         .github
-        .fetch_latest_release(RequestPriority::UserInitiated)
+        .latest_release(RequestPriority::UserInitiated)
         .await
+        .expect("the moved list reads")
         .map(|release| release.tag_name);
     assert_eq!(found.as_deref(), Some("v3.0.0"));
 
@@ -1672,11 +1858,8 @@ async fn a_204_or_a_wrong_shape_stores_nothing() {
     use droppedneedle_providers::listenbrainz::ListenBrainzCredentials;
     use droppedneedle_providers::{CacheKey, Fetched, Policy, Source};
 
-    const SEED: &str = "a74b1b7f-71a5-4011-9441-d0b5e4122711";
-    let radio = format!(
-        "{}/1/lb-radio/artist/{SEED}",
-        listenbrainz::DEFAULT_BASE_URL
-    );
+    const ARTIST: &str = "a74b1b7f-71a5-4011-9441-d0b5e4122711";
+    let counts = format!("{}/1/popularity/artist", listenbrainz::DEFAULT_BASE_URL);
     for (name, scripted, kept) in [
         ("204", answer(204, &[], ""), false),
         ("wrong shape", answer(200, &[], r#"{"payload": 7}"#), false),
@@ -1685,15 +1868,15 @@ async fn a_204_or_a_wrong_shape_stores_nothing() {
             answer(
                 200,
                 &[],
-                include_str!("../fixtures/listenbrainz/lb_radio_artist.json"),
+                include_str!("../fixtures/listenbrainz/popularity_artist_post.json"),
             ),
             true,
         ),
     ] {
         let wire = Arc::new(ScriptedWire::new());
-        wire.on(Method::Get, &radio, scripted);
+        wire.on(Method::Post, &counts, scripted);
         let providers = providers_over(&wire);
-        let key = CacheKey::new(Source::ListenBrainz, &["similar_artists", name]);
+        let key = CacheKey::new(Source::ListenBrainz, &["artist_counts", name]);
         let client = providers.listenbrainz.clone();
         let _ = providers
             .cache
@@ -1702,20 +1885,27 @@ async fn a_204_or_a_wrong_shape_stores_nothing() {
                 Policy::LISTENBRAINZ_ARTIST,
                 RequestPriority::BackgroundSync,
                 move |priority| async move {
-                    let rows = client
-                        .similar_artists(SEED, 5, &ListenBrainzCredentials::default(), priority)
+                    let counts = client
+                        .artist_popularity(
+                            &[ARTIST.to_owned()],
+                            &ListenBrainzCredentials::default(),
+                            priority,
+                        )
                         .await?;
-                    let names: Vec<String> = rows.into_iter().map(|row| row.artist_name).collect();
-                    Ok::<_, ProviderError>(if names.is_empty() {
+                    let listeners: Vec<i64> = counts
+                        .values()
+                        .filter_map(|count| count.listeners)
+                        .collect();
+                    Ok::<_, ProviderError>(if listeners.is_empty() {
                         Fetched::Missing
                     } else {
-                        Fetched::Found(names)
+                        Fetched::Found(listeners)
                     })
                 },
             )
             .await;
         providers.cache.forget(&[]).await;
-        let held = providers.cache.peek::<Vec<String>>(&key).await;
+        let held = providers.cache.peek::<Vec<i64>>(&key).await;
         assert_eq!(held.is_some(), kept, "{name}: {held:?}");
     }
 }

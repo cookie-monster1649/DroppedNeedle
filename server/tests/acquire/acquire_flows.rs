@@ -31,7 +31,11 @@ use droppedneedle_acquire::flows::{
     stores::{AdminDirectory, LibraryPresence, UpgradeWorklist},
 };
 use droppedneedle_acquire::follows::Follows;
+use droppedneedle_acquire::held::store::{
+    EntryOrigin, FileState, GroupKey, HeldRoot, HeldRows, NewEntry, NewFile,
+};
 use droppedneedle_acquire::plugin_events::FlowTicks;
+use droppedneedle_acquire::reason::Reason;
 use droppedneedle_acquire::requests::{
     ledger::{BeginOutcome, RequestRecord, RequestStatus, WatchState},
     models::{AlbumIntake, RequestKind, RequestOrigin, WaitingReason},
@@ -227,7 +231,6 @@ async fn sources_over(
     let http =
         droppedneedle_kernel::http_client::HttpClientFactory::new().expect("http client factory");
     let clients = Arc::new(LiveClients::new(
-        http.shared().clone(),
         http.no_redirect().clone(),
         http.same_host_redirects().clone(),
         droppedneedle_providers::Providers::closed().newznab,
@@ -240,6 +243,12 @@ async fn sources_over(
             crate::common::bundles::closed_catalog(db.db()).await,
         )),
         idle_host_over(db).await,
+        droppedneedle_acquire::test_support::deemix_wiring(
+            settings,
+            db.clock().clone(),
+            &droppedneedle_providers::Providers::closed(),
+        )
+        .expect("deemix wiring"),
     ));
     let sources = Arc::new(WorkerSettings::new(settings, clients));
     (sources, slskd)
@@ -485,6 +494,95 @@ async fn a_removed_watch_stays_gone_until_the_request_fails_again() {
     assert_eq!(wanted_tick(NOW, &rig.deps).await.enrolled, 1);
 }
 
+/// Hold one file of `user-1`'s album `rg_mbid`, downloaded by `task`:
+/// the entry and the file.
+async fn hold_file(db: &AcquireDb, rg_mbid: &str, task: Option<&str>) -> (i64, i64) {
+    let rg_mbid = rg_mbid.to_owned();
+    let task = task.map(str::to_owned);
+    let (entry, file) = db
+        .write("test.hold", move |tx| {
+            let (entry, files) = HeldRows::new(tx).hold(
+                &NewEntry {
+                    user_id: Some("user-1".to_owned()),
+                    origin: EntryOrigin::Download,
+                    key: GroupKey::Album(rg_mbid.clone()),
+                    release_group_mbid: Some(rg_mbid),
+                    recording_mbid: None,
+                    drop_item_id: None,
+                    artist_name: None,
+                    album_title: None,
+                },
+                &[NewFile {
+                    source_task_id: task,
+                    ..NewFile::new(
+                        HeldRoot::Held,
+                        "01.flac",
+                        Reason::TargetOccupied,
+                        "soulseek",
+                    )
+                }],
+                NOW,
+            )?;
+            Ok((entry, files[0]))
+        })
+        .await
+        .expect("file holds");
+    (entry, file.expect("a new file is held"))
+}
+
+/// Discard held file `file` of entry `entry`.
+async fn discard_file(db: &AcquireDb, entry: i64, file: i64) {
+    db.write("test.discard", move |tx| {
+        HeldRows::new(tx).resolve(entry, &[file], FileState::Discarded, NOW)?;
+        Ok(())
+    })
+    .await
+    .expect("file discards");
+}
+
+// A failed request whose download left a file in the held list is not
+// watched: another copy would only be held the same way. Once the file is
+// discarded, the request enrols.
+#[tokio::test]
+async fn a_request_with_a_held_file_is_not_watched() {
+    let db = AcquireDb::scratch().unwrap();
+    let rig = wanted(&db).await;
+    seed_task(&db, "t-held", "rg-blue", TaskStatus::Failed).await;
+    seed_request(&rig.deps.ledger, "rg-blue", "failed", Some("t-held")).await;
+    let (entry, file) = hold_file(&db, "rg-blue", Some("t-held")).await;
+    assert_eq!(wanted_tick(NOW, &rig.deps).await.enrolled, 0);
+
+    discard_file(&db, entry, file).await;
+    assert_eq!(wanted_tick(NOW, &rig.deps).await.enrolled, 1);
+}
+
+// A watch whose album has a file held for its owner skips its checks: no
+// search, no download and none of the sweep's checks. It comes due again
+// later with its streak as it was, and once the file is discarded it is
+// checked as before.
+#[tokio::test]
+async fn a_watch_waits_while_its_album_has_a_held_file() {
+    let db = AcquireDb::scratch().unwrap();
+    let rig = wanted(&db).await;
+    seed_request(&rig.deps.ledger, "rg-blue", "failed", None).await;
+    assert_eq!(wanted_tick(NOW, &rig.deps).await.enrolled, 1);
+    let before = rig.deps.watches.get("rg-blue").await.unwrap().unwrap();
+    let (entry, file) = hold_file(&db, "rg-blue", None).await;
+
+    let due = before.next_check_at as i64;
+    let waited = wanted_tick(due, &rig.deps).await;
+    assert_eq!((waited.checked, waited.dispatched), (0, 0));
+    assert!(tasks(&db).await.is_empty(), "nothing downloads");
+    let after = rig.deps.watches.get("rg-blue").await.unwrap().unwrap();
+    assert!(after.next_check_at > before.next_check_at, "rescheduled");
+    assert_eq!(after.check_count, before.check_count, "no check recorded");
+    assert_eq!(after.quiet_streak, before.quiet_streak);
+
+    discard_file(&db, entry, file).await;
+    let checked = wanted_tick(after.next_check_at as i64, &rig.deps).await;
+    assert_eq!((checked.checked, checked.dispatched), (1, 1));
+}
+
 // The status sweep settles what the journal did not: rows whose task
 // finished behind its back (a failed row whose retry completed included),
 // and album rows with no task to follow whose album the library holds. A
@@ -541,9 +639,17 @@ async fn status_sweep_settles_what_the_journal_missed() {
     assert_eq!(recorded.keys().len(), 4, "nothing is announced twice");
 }
 
-/// One page of an artist's release groups, as the MusicBrainz browse
-/// endpoint answers it.
+/// One page of `Artist-1`'s release groups, as the MusicBrainz browse
+/// endpoint answers it: each credited to a guest and to the artist, whose
+/// name is "The Band" though the credit spells it "Band, The".
 fn browse_page(releases: &[(&str, &str, &str, &[&str])]) -> String {
+    let credit = |id: &str, credited: &str, name: &str| {
+        serde_json::json!({
+            "name": credited,
+            "joinphrase": "",
+            "artist": {"id": id, "name": name, "sort-name": name},
+        })
+    };
     let groups: Vec<serde_json::Value> = releases
         .iter()
         .map(|(id, date, kind, secondary)| {
@@ -553,6 +659,10 @@ fn browse_page(releases: &[(&str, &str, &str, &[&str])]) -> String {
                 "first-release-date": date,
                 "primary-type": kind,
                 "secondary-types": secondary,
+                "artist-credit": [
+                    credit("artist-guest", "Guest", "Guest"),
+                    credit("Artist-1", "Band, The", "The Band"),
+                ],
             })
         })
         .collect();
@@ -575,6 +685,8 @@ async fn follow_poll_baselines_then_emits() {
             "INSERT INTO auth_users (id, display_name, role, created_at) VALUES \
                ('user-1', 'Admin', 'admin', 0), \
                ('user-2', 'Pending', 'user', 0); \
+             INSERT INTO auth_tokens (id, user_id, token_hash, issued_at, expires_at, last_seen_at) VALUES \
+               ('tok-1', 'user-1', 'hash-1', 1, 9999999999000, 9999999999000); \
              INSERT INTO acquire_followed_artists (user_id, artist_mbid, artist_mbid_lower, \
                artist_name, auto_download, followed_at, updated_at) VALUES \
                ('user-2', 'Artist-1', 'artist-1', 'The Band', 1, 1, 1), \
@@ -609,15 +721,23 @@ async fn follow_poll_baselines_then_emits() {
             ("rg-owned", "2024-06-01", "Album", &[]),
         ]),
     );
-    let providers = droppedneedle_providers::Providers::unpaced(wire);
-    let poll =
-        droppedneedle_acquire::search::MusicBrainzReleasePoll::new(providers.musicbrainz.fixed(
+    let clock = droppedneedle_kernel::test_support::ManualClock::at(NOW * 1_000);
+    let providers = droppedneedle_providers::Providers::unpaced_on(
+        wire,
+        Arc::new(clock.clone()),
+        droppedneedle_providers::ProviderEndpoints::closed(),
+    );
+    let poll = droppedneedle_acquire::search::MusicBrainzReleasePoll::new(
+        providers.musicbrainz.fixed(
             MbSource::Mirror {
                 base_url: MB.to_owned(),
                 rate_per_sec: 0.0,
             },
             RequestPriority::BackgroundSync,
-        ));
+        ),
+        providers.cache.clone(),
+        providers.cache.clock(),
+    );
     let library = Arc::new(LibraryPresence::over_catalog(db.db().clone()));
     library.add(&["rg-owned"]);
     let settings = settings(&db);
@@ -643,6 +763,7 @@ async fn follow_poll_baselines_then_emits() {
     let again = follow_tick(NOW + 3_600, &deps).await;
     assert_eq!(again.artists_polled, 0, "a polled artist waits a day");
 
+    clock.advance(8 * 86_400 * 1_000);
     let second = follow_tick(NOW + 86_400, &deps).await;
     assert_eq!(
         second.new_releases, 2,
@@ -861,6 +982,7 @@ async fn prune_drops_only_settled_rows_past_retention() {
     seed_request(&ledger, "rg-done", "imported", None).await;
     seed_request(&ledger, "rg-live", "pending", None).await;
     let deps = PruneDeps {
+        db: db.clone(),
         settings: settings(&db).live(),
         ledger: ledger.clone(),
         watches: WantedStore::new(db.clone()),
@@ -885,6 +1007,8 @@ async fn seed_approved_follower(db: &AcquireDb) {
         tx.execute_batch(
             "INSERT INTO auth_users (id, display_name, role, created_at) VALUES \
                ('user-2', 'Listener', 'user', 0); \
+             INSERT INTO auth_tokens (id, user_id, token_hash, issued_at, expires_at, last_seen_at) VALUES \
+               ('tok-2', 'user-2', 'hash-2', 1, 9999999999000, 9999999999000); \
              INSERT INTO acquire_followed_artists (user_id, artist_mbid, artist_mbid_lower, \
                artist_name, auto_download, followed_at, updated_at) VALUES \
                ('user-2', 'Artist-1', 'artist-1', 'The Band', 1, 1, 1); \
@@ -901,7 +1025,14 @@ async fn seed_approved_follower(db: &AcquireDb) {
 /// A follow poll over `db` whose MusicBrainz page lists only `rg-old` on
 /// the first poll and adds `rg-new` (2024-06-01) from the second, with the
 /// request intake it files follow downloads through.
-async fn follow_rig(db: &AcquireDb, settings: &ConfigStore) -> (FollowDeps, Arc<RequestsService>) {
+async fn follow_rig(
+    db: &AcquireDb,
+    settings: &ConfigStore,
+) -> (
+    FollowDeps,
+    Arc<RequestsService>,
+    droppedneedle_kernel::test_support::ManualClock,
+) {
     const MB: &str = "http://musicbrainz.test/ws/2";
     let wire = Arc::new(ScriptedWire::new());
     let json = [("content-type", "application/json")];
@@ -921,15 +1052,23 @@ async fn follow_rig(db: &AcquireDb, settings: &ConfigStore) -> (FollowDeps, Arc<
             ("rg-new", "2024-06-01", "Album", &[]),
         ]),
     );
-    let providers = droppedneedle_providers::Providers::unpaced(wire);
-    let poll =
-        droppedneedle_acquire::search::MusicBrainzReleasePoll::new(providers.musicbrainz.fixed(
+    let clock = droppedneedle_kernel::test_support::ManualClock::at(NOW * 1_000);
+    let providers = droppedneedle_providers::Providers::unpaced_on(
+        wire,
+        Arc::new(clock.clone()),
+        droppedneedle_providers::ProviderEndpoints::closed(),
+    );
+    let poll = droppedneedle_acquire::search::MusicBrainzReleasePoll::new(
+        providers.musicbrainz.fixed(
             MbSource::Mirror {
                 base_url: MB.to_owned(),
                 rate_per_sec: 0.0,
             },
             RequestPriority::BackgroundSync,
-        ));
+        ),
+        providers.cache.clone(),
+        providers.cache.clock(),
+    );
     let downloads = dispatch(db, settings);
     let requests = Arc::new(RequestsService::new(&RequestsState {
         quota: Arc::new(QuotaLedger::new(settings.live(), db.clone())),
@@ -946,7 +1085,60 @@ async fn follow_rig(db: &AcquireDb, settings: &ConfigStore) -> (FollowDeps, Arc<
         preferences: settings.live(),
         today: Arc::new(|| "2024-06-01".to_owned()),
     };
-    (deps, requests)
+    (deps, requests, clock)
+}
+
+// A follow still named "Unknown Artist" takes the name MusicBrainz credits
+// the artist with on the poll: that poll's feed row and download carry it,
+// the artist's older feed rows are renamed, and a follow under any other
+// name keeps it.
+#[tokio::test]
+async fn follow_poll_names_a_placeholder_follow() {
+    let db = AcquireDb::scratch().unwrap();
+    db.write("seed follows", |tx| {
+        tx.execute_batch(
+            "INSERT INTO auth_users (id, display_name, role, created_at) VALUES \
+               ('user-1', 'Admin', 'admin', 0), \
+               ('user-2', 'Listener', 'user', 0); \
+             INSERT INTO auth_tokens (id, user_id, token_hash, issued_at, expires_at, last_seen_at) VALUES \
+               ('tok-ph', 'user-1', 'hash-ph', 1, 9999999999000, 9999999999000); \
+             INSERT INTO acquire_followed_artists (user_id, artist_mbid, artist_mbid_lower, \
+               artist_name, auto_download, followed_at, updated_at) VALUES \
+               ('user-1', 'Artist-1', 'artist-1', 'Unknown Artist', 1, 1, 1), \
+               ('user-2', 'Artist-1', 'artist-1', 'Zed Band', 0, 1, 1); \
+             INSERT INTO acquire_follow_cursors (artist_mbid_lower, baselined, next_poll_at) \
+               VALUES ('artist-1', 1, 0); \
+             INSERT INTO acquire_new_release_feed (release_group_mbid_lower, \
+               release_group_mbid, artist_mbid_lower, artist_name, title, discovered_at) \
+               VALUES ('rg-older', 'rg-older', 'artist-1', 'Unknown Artist', 'Older', 1);",
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let settings = settings(&db);
+    let (deps, _, _) = follow_rig(&db, &settings).await;
+
+    let summary = follow_tick(NOW, &deps).await;
+    assert_eq!((summary.new_releases, summary.enqueued), (1, 1));
+    let queued = tasks(&db).await;
+    assert_eq!(queued[0].artist_name, "The Band", "the download");
+    let row = RequestStore::new(db.clone())
+        .get(RequestKind::Album, "rg-old")
+        .await
+        .unwrap()
+        .expect("the follow download has a request row");
+    assert_eq!(row.artist_name, "The Band", "the request");
+    let feed: Vec<String> = db.db().column(
+        "SELECT artist_name FROM acquire_new_release_feed ORDER BY release_group_mbid",
+        [],
+    );
+    assert_eq!(feed, ["The Band", "The Band"], "the feed");
+    let follows: Vec<String> = db.db().column(
+        "SELECT artist_name FROM acquire_followed_artists ORDER BY user_id",
+        [],
+    );
+    assert_eq!(follows, ["The Band", "Zed Band"], "the follows");
 }
 
 /// A follow download waits, is never dropped, and starts by itself: past
@@ -1009,8 +1201,9 @@ async fn follow_downloads_wait_and_start_by_themselves() {
             .await
             .unwrap()
             .unwrap();
-        let (deps, requests) = follow_rig(&db, &settings).await;
+        let (deps, requests, clock) = follow_rig(&db, &settings).await;
         follow_tick(now, &deps).await;
+        clock.advance(8 * 86_400 * 1_000);
         let polled = follow_tick(now + 86_400, &deps).await;
         assert_eq!(polled.enqueued, 0);
         assert!(tasks(&db).await.is_empty(), "nothing is downloaded");
@@ -1112,8 +1305,9 @@ async fn follow_downloads_wait_and_start_by_themselves() {
             .unwrap()
             .unwrap();
         let settings = settings(&db);
-        let (deps, _requests) = follow_rig(&db, &settings).await;
+        let (deps, _requests, clock) = follow_rig(&db, &settings).await;
         follow_tick(NOW, &deps).await;
+        clock.advance(8 * 86_400 * 1_000);
         let met = follow_tick(NOW + 86_400, &deps).await;
         assert_eq!(met.enqueued, 0);
         assert!(tasks(&db).await.is_empty(), "the ask waits for an admin");
@@ -1211,6 +1405,7 @@ async fn a_rejected_re_ask_stops_its_watch() {
         release_mbid: None,
         monitor_artist: false,
         auto_download_artist: false,
+        made_from: None,
     };
     requests.request_album(&owner, &ask).await.unwrap();
     requests
@@ -1239,5 +1434,223 @@ async fn a_rejected_re_ask_stops_its_watch() {
     assert!(
         watch.next_check_at > watch.created_at,
         "not while the new ask's own download starts"
+    );
+}
+
+#[tokio::test]
+async fn follow_poll_pauses_when_no_user_seen_in_30_days() {
+    let db = AcquireDb::scratch().unwrap();
+    let settings = settings(&db);
+    let (deps, _, _) = follow_rig(&db, &settings).await;
+    let artist_mbid = "a74b1b7f-71a5-4011-9441-d0b5e4122711";
+    db.add_user("u-idle", "Idle", "user").await.unwrap();
+    let stale_ms = (NOW - 35 * 86_400) * 1_000;
+    db.write("stamp stale last_seen_at", move |tx| {
+        tx.execute(
+            "INSERT INTO auth_tokens (id, user_id, token_hash, issued_at, expires_at, last_seen_at) \
+             VALUES ('tok-idle', 'u-idle', 'hash-idle', ?1, ?2, ?1)",
+            rusqlite::params![stale_ms, stale_ms + 86_400_000],
+        )?;
+        tx.execute(
+            "INSERT INTO acquire_followed_artists (user_id, artist_mbid, artist_mbid_lower, artist_name, followed_at, updated_at) \
+             VALUES ('u-idle', ?1, ?1, 'Radiohead', 1, 1)",
+            [artist_mbid],
+        )?;
+        tx.execute(
+            "INSERT INTO acquire_follow_cursors (artist_mbid_lower, baselined, next_poll_at) \
+             VALUES (?1, 1, 0)",
+            [artist_mbid],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let paused = follow_tick(NOW, &deps).await;
+    assert_eq!(
+        paused.artists_polled, 0,
+        "follow poll must pause when no user has been seen in 30 days"
+    );
+
+    // Even after expired tokens are swept from auth_tokens, an idle server stays paused.
+    db.write("sweep dead tokens", |tx| {
+        tx.execute("DELETE FROM auth_tokens", [])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let still_paused = follow_tick(NOW + 86_400, &deps).await;
+    assert_eq!(
+        still_paused.artists_polled, 0,
+        "follow poll must remain paused once expired tokens are swept"
+    );
+}
+
+#[tokio::test]
+async fn follow_poll_reads_fresh_feed_without_musicbrainz_calls_and_caches_fallback() {
+    use droppedneedle_catalog::discover::listening::fresh;
+    use std::sync::Mutex;
+
+    const MB: &str = "http://musicbrainz.test/ws/2";
+    const ARTIST_MBID: &str = "artist-1";
+
+    let db = AcquireDb::scratch().unwrap();
+    db.add_user("user-1", "Ada", "admin").await.unwrap();
+    db.write("seed active token and auto-download follow", |tx| {
+        tx.execute_batch(
+            "INSERT INTO auth_tokens (id, user_id, token_hash, issued_at, expires_at, last_seen_at) \
+               VALUES ('tok-active', 'user-1', 'hash-active', 1, 9999999999000, 9999999999000); \
+             INSERT INTO acquire_followed_artists (user_id, artist_mbid, artist_mbid_lower, \
+               artist_name, auto_download, followed_at, updated_at) VALUES \
+               ('user-1', 'artist-1', 'artist-1', 'The Band', 1, 1, 1);",
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let follows = Follows::new(db.clone());
+
+    let wire = Arc::new(ScriptedWire::new());
+    let json = [("content-type", "application/json")];
+    let url = format!("{MB}/release-group");
+    // Poll 1 (Day 1): baseline with old album.
+    wire.answer(
+        &url,
+        200,
+        &json,
+        browse_page(&[("rg-old", "2020-01-01", "Album", &[])]),
+    );
+    // Poll 2 (Day 9, after 7d cache expires): announces upcoming album rg-future (2024-06-11).
+    wire.answer(
+        &url,
+        200,
+        &json,
+        browse_page(&[
+            ("rg-old", "2020-01-01", "Album", &[]),
+            ("rg-future", "2024-06-11", "Album", &[]),
+        ]),
+    );
+    // Poll 3 (Day 17, after next 7d cache expires): reveals rg-mb-missed dated 2024-06-10
+    // (during the cached week, missed by fresh_feed).
+    wire.answer(
+        &url,
+        200,
+        &json,
+        browse_page(&[
+            ("rg-old", "2020-01-01", "Album", &[]),
+            ("rg-future", "2024-06-11", "Album", &[]),
+            ("rg-mb-missed", "2024-06-10", "Album", &[]),
+        ]),
+    );
+    let clock = droppedneedle_kernel::test_support::ManualClock::at(NOW * 1_000);
+    let providers = droppedneedle_providers::Providers::unpaced_on(
+        wire.clone(),
+        Arc::new(clock.clone()),
+        droppedneedle_providers::ProviderEndpoints::closed(),
+    );
+    let poll = droppedneedle_acquire::search::MusicBrainzReleasePoll::new(
+        providers.musicbrainz.fixed(
+            MbSource::Mirror {
+                base_url: MB.to_owned(),
+                rate_per_sec: 0.0,
+            },
+            RequestPriority::BackgroundSync,
+        ),
+        providers.cache.clone(),
+        providers.cache.clock(),
+    );
+    let settings = settings(&db);
+    let downloads = dispatch(&db, &settings);
+    let requests = Arc::new(RequestsService::new(&RequestsState {
+        quota: Arc::new(QuotaLedger::new(settings.live(), db.clone())),
+        dispatch: downloads.clone(),
+        ..requests_over(&db).await
+    }));
+    let today_val = Arc::new(Mutex::new("2024-06-01".to_owned()));
+    let today_reader = Arc::clone(&today_val);
+    let deps = FollowDeps {
+        follows,
+        poll: Arc::new(poll),
+        downloads,
+        requests,
+        library: Arc::new(LibraryPresence::over_catalog(db.db().clone())),
+        ticks: ticks(&db, &EventHub::new()).await,
+        preferences: settings.live(),
+        today: Arc::new(move || today_reader.lock().unwrap().clone()),
+    };
+
+    // Day 1: baseline browses MusicBrainz once.
+    let first = follow_tick(NOW, &deps).await;
+    assert_eq!(first.baselined, 1);
+    assert_eq!(wire.sent().len(), 1);
+
+    // Day 9: weekly MB refresh discovers upcoming rg-future (2024-06-11) -> pending, not queued yet.
+    *today_val.lock().unwrap() = "2024-06-09".to_owned();
+    clock.advance(8 * 86_400 * 1_000);
+    let announced = follow_tick(NOW + 8 * 86_400, &deps).await;
+    assert_eq!(announced.new_releases, 1);
+    assert_eq!(announced.enqueued, 0, "future album waits for release day");
+    assert_eq!(wire.sent().len(), 2);
+
+    // Day 10: fresh_feed has rg-fresh (NOT rg-future). Must make 0 MB calls,
+    // surface rg-fresh, AND keep rg-future in pending.
+    *today_val.lock().unwrap() = "2024-06-10".to_owned();
+    clock.advance(86_400 * 1_000);
+    let feed = serde_json::json!({
+        "read_at": (NOW + 9 * 86_400) * 1_000,
+        "rows": [{
+            "release_group_mbid": "rg-fresh",
+            "title": "Fresh Album",
+            "artist_name": "The Band",
+            "artist_mbids": [ARTIST_MBID],
+            "release_date": "2024-06-10",
+            "primary_type": "Album",
+            "secondary_type": null
+        }]
+    });
+    providers.cache.set_bytes(
+        &fresh::key(),
+        serde_json::to_vec(&feed).unwrap(),
+        Duration::from_secs(24 * 3_600),
+    );
+    let day10 = follow_tick(NOW + 9 * 86_400, &deps).await;
+    assert_eq!(day10.new_releases, 1, "fresh_feed surfaces rg-fresh");
+    assert_eq!(day10.enqueued, 1, "rg-fresh queues immediately");
+    assert_eq!(
+        wire.sent().len(),
+        2,
+        "fresh_feed overlay uses cached MB browse with 0 MusicBrainz calls"
+    );
+
+    // Day 11: rg-future reaches release date (2024-06-11) inside the 7-day cache
+    // window without being in fresh_feed; must still enqueue with 0 MB calls!
+    *today_val.lock().unwrap() = "2024-06-11".to_owned();
+    clock.advance(86_400 * 1_000);
+    let day11 = follow_tick(NOW + 10 * 86_400, &deps).await;
+    assert_eq!(
+        day11.enqueued, 1,
+        "pending rg-future must survive fresh_feed ticks and queue on release day"
+    );
+    assert_eq!(
+        wire.sent().len(),
+        2,
+        "7-day MB cache avoids re-browsing MusicBrainz"
+    );
+
+    // Day 17: 7-day MB cache expires; weekly reconciliation browses MB again
+    // and catches rg-mb-missed (dated 2024-06-10) because cursor_date stayed at
+    // 2024-06-09 during cached ticks.
+    *today_val.lock().unwrap() = "2024-06-17".to_owned();
+    providers.cache.forget(&[fresh::key()]).await;
+    clock.advance(6 * 86_400 * 1_000);
+    let day17 = follow_tick(NOW + 16 * 86_400, &deps).await;
+    assert_eq!(
+        day17.new_releases, 1,
+        "weekly MB fallback must catch releases dated during the 7-day cache window"
+    );
+    assert_eq!(
+        wire.sent().len(),
+        3,
+        "weekly MB fallback runs once after 7 days"
     );
 }

@@ -6,18 +6,21 @@
 //! read goes out at the priority it is given. Nothing here caches: the
 //! cache sits in front, in [`ListeningData`](super::ListeningData).
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::band_links::{self, BandLink};
 use super::network::{ListeningNetwork, Read};
 use super::rows::{
-    AlbumRow, ArtistFacts, ArtistRow, JellyfinList, LastFmAlbum, LastFmChartAlbum, LastFmFacts,
-    ListenSource, ListenedAlbum, LovedTrack, PlayedArtist, PlaylistTrack, RankedAlbum,
-    ReleaseGroupFacts, ScoredArtist, SourceContext, StatsRange, TagAlbum, UserMusic,
-    WeeklyPlaylist,
+    ArtistRow, FreshRow, JellyfinList, LastFmAlbum, LastFmChartAlbum, LastFmFacts, ListenSource,
+    ListenedAlbum, LovedTrack, PlayedArtist, PlaylistTrack, ReleaseGroupFacts, ScoredArtist,
+    SourceContext, StatsRange, TagAlbum, UserMusic, WeeklyPlaylist,
 };
 use super::{ListeningError, ListeningResult};
 use crate::discover::ports::BoxFuture;
+use crate::metadata::Catalog;
+use crate::metadata::artist::ReleaseGroupItem;
 use crate::metadata::mapping::should_include_release;
 use crate::metadata::upstream::{CatalogLastFm, Upstream, user_lastfm};
 use droppedneedle_media::playback::listening::ListeningStore;
@@ -26,7 +29,10 @@ use droppedneedle_media::remotes::models::SourceName;
 use droppedneedle_media::remotes::source::RemoteHandle;
 use droppedneedle_providers::lastfm::{LastFmCredentials, TopItem};
 use droppedneedle_providers::listenbrainz::stats::{ArtistStat, ReleaseGroupStat};
-use droppedneedle_providers::listenbrainz::{ListenBrainzClient, ListenBrainzCredentials};
+use droppedneedle_providers::listenbrainz::{
+    ArtistPopularity, ListenBrainzClient, ListenBrainzCredentials, ReleaseGroupCounts,
+    ScoredSimilarArtist,
+};
 use droppedneedle_providers::musicbrainz::models::{ArtistCreditName, Relation};
 use droppedneedle_providers::musicbrainz::{Criticality, is_valid_mbid};
 use droppedneedle_providers::{ProviderError, Providers, RequestPriority, WebAddress};
@@ -41,6 +47,7 @@ const WEEKLY_EXPLORATION_PATCH: &str = "weekly-exploration";
 /// The live provider reads.
 pub struct LiveNetwork {
     upstream: Upstream,
+    catalog: Catalog,
     listenbrainz: ListenBrainzClient,
     jellyfin: Arc<ConnectionResolver>,
     http: reqwest::Client,
@@ -48,9 +55,11 @@ pub struct LiveNetwork {
 }
 
 impl LiveNetwork {
-    /// Build over the catalog upstream.
+    /// Build over the catalog upstream, reading discographies through
+    /// `catalog`.
     pub fn new(
         upstream: Upstream,
+        catalog: Catalog,
         providers: &Providers,
         http: reqwest::Client,
         jellyfin: Arc<ConnectionResolver>,
@@ -59,19 +68,22 @@ impl LiveNetwork {
         Self {
             listenbrainz: providers.listenbrainz.clone(),
             upstream,
+            catalog,
             jellyfin,
             http,
             listening,
         }
     }
 
-    /// The user's Jellyfin client, `None` when Jellyfin is not set up for
-    /// them. Discover reads it in its background warm cycle as well as for
-    /// a page, so its reads are not counted against the user read bound.
+    /// The user's Jellyfin client over their own link, `None` when they
+    /// have none. Never the shared account: one person's plays are never
+    /// read for another. Discover reads it in its background warm cycle as
+    /// well as for a page, so its reads are not counted against the user
+    /// read bound.
     async fn jellyfin_client(&self, user_id: &str) -> ListeningResult<Option<RemoteHandle>> {
         match self
             .jellyfin
-            .resolve(user_id, SourceName::Jellyfin, JELLYFIN_ONLY)
+            .resolve_linked(user_id, SourceName::Jellyfin, JELLYFIN_ONLY)
             .await
         {
             Ok(resolved) => Ok(Some(self.jellyfin.client(
@@ -225,9 +237,10 @@ impl ListeningNetwork for LiveNetwork {
             };
             let lastfm_link = user_lastfm(self.upstream.users(), user_id).await;
             let lastfm = self.lastfm(user_id).await.is_some();
+            // Their own Jellyfin link only, as `jellyfin_client` reads it.
             let jellyfin = match self
                 .jellyfin
-                .resolve(user_id, SourceName::Jellyfin, JELLYFIN_ONLY)
+                .resolve_linked(user_id, SourceName::Jellyfin, JELLYFIN_ONLY)
                 .await
             {
                 Ok(_) => true,
@@ -253,10 +266,6 @@ impl ListeningNetwork for LiveNetwork {
 
     fn lastfm_ready<'a>(&'a self, user_id: &'a str) -> BoxFuture<'a, bool> {
         Box::pin(async move { self.lastfm(user_id).await.is_some() })
-    }
-
-    fn lends_token<'a>(&'a self, user_id: &'a str) -> BoxFuture<'a, bool> {
-        Box::pin(async move { super::shared::has_token(&self.credentials(user_id).await) })
     }
 
     fn sitewide_artists(
@@ -329,43 +338,66 @@ impl ListeningNetwork for LiveNetwork {
         })
     }
 
-    fn similar_artists<'a>(
+    fn labs_rest(&self) -> Option<std::time::Duration> {
+        self.listenbrainz.labs_rest()
+    }
+
+    fn scored_similar<'a>(
         &'a self,
-        user_id: &'a str,
         artist_mbid: &'a str,
-        limit: usize,
         priority: RequestPriority,
-    ) -> Read<'a, Vec<ScoredArtist>> {
+    ) -> Read<'a, Vec<ScoredSimilarArtist>> {
         Box::pin(async move {
-            let creds = self.credentials(user_id).await;
             provider(
-                super::shared::similar_from(
-                    &self.listenbrainz,
-                    artist_mbid,
-                    limit,
-                    &creds,
-                    priority,
-                )
-                .await,
+                self.listenbrainz
+                    .scored_similar_artists(artist_mbid, priority)
+                    .await,
             )
         })
     }
 
-    fn artist_albums<'a>(
+    fn artist_listeners<'a>(
         &'a self,
-        user_id: &'a str,
-        artist_mbid: &'a str,
-        count: usize,
+        artist_mbids: &'a [String],
         priority: RequestPriority,
-    ) -> Read<'a, Vec<RankedAlbum>> {
+    ) -> Read<'a, HashMap<String, ArtistPopularity>> {
         Box::pin(async move {
-            let creds = self.credentials(user_id).await;
-            let rows = provider(
+            provider(
                 self.listenbrainz
-                    .artist_top_release_groups(artist_mbid, count, &creds, priority)
+                    .artist_popularity(artist_mbids, &ListenBrainzCredentials::default(), priority)
                     .await,
-            )?;
-            Ok(super::shared::ranked_albums(rows, artist_mbid))
+            )
+        })
+    }
+
+    fn discography<'a>(
+        &'a self,
+        artist_mbid: &'a str,
+        priority: RequestPriority,
+    ) -> Read<'a, Option<Vec<ReleaseGroupItem>>> {
+        Box::pin(async move {
+            self.catalog
+                .complete_release_groups(artist_mbid, priority)
+                .await
+                .map_err(|error| ListeningError::Provider(super::albums::provider_error(error)))
+        })
+    }
+
+    fn release_group_counts<'a>(
+        &'a self,
+        release_group_mbids: &'a [String],
+        priority: RequestPriority,
+    ) -> Read<'a, HashMap<String, ReleaseGroupCounts>> {
+        Box::pin(async move {
+            provider(
+                self.listenbrainz
+                    .release_group_counts(
+                        release_group_mbids,
+                        &ListenBrainzCredentials::default(),
+                        priority,
+                    )
+                    .await,
+            )
         })
     }
 
@@ -387,27 +419,32 @@ impl ListeningNetwork for LiveNetwork {
         })
     }
 
-    fn fresh_releases<'a>(
-        &'a self,
-        username: &'a str,
+    fn sitewide_fresh_releases(
+        &self,
+        days: u32,
         priority: RequestPriority,
-    ) -> Read<'a, Vec<AlbumRow>> {
+    ) -> Read<'_, Vec<FreshRow>> {
         Box::pin(async move {
             let rows = provider(
                 self.listenbrainz
-                    .user_fresh_releases(username, priority)
+                    .sitewide_fresh_releases(days, priority)
                     .await,
             )?;
             Ok(rows
                 .into_iter()
-                .filter_map(|row| {
-                    let artist_name = row.artist_credit_name.filter(|name| !name.is_empty())?;
-                    Some(AlbumRow {
-                        release_group_mbid: row.release_group_mbid,
-                        title: row.release_name,
-                        artist_name,
-                        artist_mbid: row.artist_mbids.into_iter().next(),
-                    })
+                // A row with no credit name is kept and shows no artist.
+                .map(|row| FreshRow {
+                    release_group_mbid: row.release_group_mbid.to_ascii_lowercase(),
+                    artist_name: row.artist_credit_name.unwrap_or_default(),
+                    title: row.release_name,
+                    artist_mbids: row
+                        .artist_mbids
+                        .iter()
+                        .map(|mbid| mbid.to_ascii_lowercase())
+                        .collect(),
+                    release_date: row.release_date,
+                    primary_type: row.primary_type,
+                    secondary_type: row.secondary_type,
                 })
                 .collect())
         })
@@ -440,14 +477,6 @@ impl ListeningNetwork for LiveNetwork {
                 })
                 .collect())
         })
-    }
-
-    fn similar_users<'a>(
-        &'a self,
-        username: &'a str,
-        priority: RequestPriority,
-    ) -> Read<'a, Vec<String>> {
-        Box::pin(async move { provider(self.listenbrainz.similar_users(username, priority).await) })
     }
 
     fn weekly_playlist<'a>(
@@ -514,22 +543,6 @@ impl ListeningNetwork for LiveNetwork {
                 .into_iter()
                 .map(|(recording, group)| (recording.to_ascii_lowercase(), group))
                 .collect())
-        })
-    }
-
-    fn listen_counts<'a>(
-        &'a self,
-        user_id: &'a str,
-        release_group_mbids: &'a [String],
-        priority: RequestPriority,
-    ) -> Read<'a, HashMap<String, i64>> {
-        Box::pin(async move {
-            let creds = self.credentials(user_id).await;
-            provider(
-                self.listenbrainz
-                    .release_group_popularity(release_group_mbids, &creds, priority)
-                    .await,
-            )
         })
     }
 
@@ -656,30 +669,6 @@ impl ListeningNetwork for LiveNetwork {
             };
             let rows = provider(client.chart_top_artists(&creds, limit, priority).await)?;
             Ok(rows.into_iter().map(top_artist).collect())
-        })
-    }
-
-    fn lastfm_album<'a>(
-        &'a self,
-        user_id: &'a str,
-        artist: &'a str,
-        album: &'a str,
-        priority: RequestPriority,
-    ) -> Read<'a, Option<LastFmFacts>> {
-        Box::pin(async move {
-            let Some((client, creds)) = self.lastfm(user_id).await else {
-                return Ok(None);
-            };
-            let info = provider(
-                client
-                    .album_info(&creds, artist, album, None, priority)
-                    .await,
-            )?;
-            Ok(info.map(|info| LastFmFacts {
-                mbid: info.mbid,
-                tags: info.tags.into_iter().map(|tag| tag.name).collect(),
-                summary: info.summary,
-            }))
         })
     }
 
@@ -897,6 +886,31 @@ impl ListeningNetwork for LiveNetwork {
         })
     }
 
+    fn band_links<'a>(
+        &'a self,
+        artist_mbid: &'a str,
+        priority: RequestPriority,
+    ) -> Read<'a, Option<Vec<BandLink>>> {
+        Box::pin(async move {
+            if !is_valid_mbid(artist_mbid) {
+                return Ok(None);
+            }
+            // Identity-critical: a best-effort lookup answers a MusicBrainz
+            // that is down with "no such artist", kept as "no links". Only
+            // a 404 is no such artist; a refusal fails and backs off.
+            let found = match self
+                .musicbrainz(priority)
+                .lookup_artist(artist_mbid, &["artist-rels"], Criticality::IdentityCritical)
+                .await
+            {
+                Ok(found) => found,
+                Err(ProviderError::NotFound { .. }) => None,
+                Err(error) => return Err(ListeningError::Provider(error)),
+            };
+            Ok(found.map(|lookup| band_links::links(artist_mbid, &lookup.entity.relations)))
+        })
+    }
+
     fn release_group<'a>(
         &'a self,
         mbid: &'a str,
@@ -918,7 +932,7 @@ impl ListeningNetwork for LiveNetwork {
             Ok(found.map(|lookup| {
                 let group = lookup.entity;
                 let mut tags = group.tags.clone();
-                tags.sort_by(|a, b| b.count.unwrap_or(0).cmp(&a.count.unwrap_or(0)));
+                tags.sort_by_key(|a| Reverse(a.count.unwrap_or(0)));
                 let first_credit = group.artist_credit.first();
                 let first_release = group.releases.first();
                 ReleaseGroupFacts {
@@ -937,117 +951,6 @@ impl ListeningNetwork for LiveNetwork {
                     first_release_date: first_release.and_then(|release| release.date.clone()),
                 }
             }))
-        })
-    }
-
-    fn artist<'a>(
-        &'a self,
-        mbid: &'a str,
-        priority: RequestPriority,
-    ) -> Read<'a, Option<ArtistFacts>> {
-        Box::pin(async move {
-            if !is_valid_mbid(mbid) {
-                return Ok(None);
-            }
-            let found = musicbrainz_option(
-                self.musicbrainz(priority)
-                    .lookup_artist(mbid, &["url-rels"], Criticality::BestEffort)
-                    .await,
-            )?;
-            Ok(found.map(|lookup| {
-                let artist = lookup.entity;
-                let country = artist
-                    .country
-                    .clone()
-                    .filter(|code| !code.is_empty())
-                    .or_else(|| artist.area.as_ref().and_then(|area| area.name.clone()));
-                let wiki_url = artist
-                    .relations
-                    .iter()
-                    .find(|relation| matches!(relation.rel_type.as_str(), "wikipedia" | "wikidata"))
-                    .and_then(|relation| relation.url.as_ref())
-                    .map(|url| url.resource.clone());
-                ArtistFacts { country, wiki_url }
-            }))
-        })
-    }
-
-    fn release_video<'a>(
-        &'a self,
-        release_mbid: &'a str,
-        priority: RequestPriority,
-    ) -> Read<'a, Option<String>> {
-        Box::pin(async move {
-            let found = musicbrainz_option(
-                self.musicbrainz(priority)
-                    .lookup_release(release_mbid, &["url-rels"], Criticality::BestEffort)
-                    .await,
-            )?;
-            Ok(found.and_then(|lookup| first_youtube(&lookup.entity.relations)))
-        })
-    }
-
-    fn release_recordings<'a>(
-        &'a self,
-        release_mbid: &'a str,
-        limit: usize,
-        priority: RequestPriority,
-    ) -> Read<'a, Vec<String>> {
-        Box::pin(async move {
-            let found = musicbrainz_option(
-                self.musicbrainz(priority)
-                    .lookup_release(release_mbid, &["recordings"], Criticality::BestEffort)
-                    .await,
-            )?;
-            let mut recordings: Vec<String> = Vec::new();
-            if let Some(lookup) = found {
-                for track in lookup
-                    .entity
-                    .media
-                    .iter()
-                    .flat_map(|medium| medium.tracks.iter())
-                {
-                    if recordings.len() >= limit {
-                        break;
-                    }
-                    if let Some(recording) = &track.recording
-                        && !recordings.contains(&recording.id)
-                    {
-                        recordings.push(recording.id.clone());
-                    }
-                }
-            }
-            Ok(recordings)
-        })
-    }
-
-    fn recording_video<'a>(
-        &'a self,
-        recording_mbid: &'a str,
-        priority: RequestPriority,
-    ) -> Read<'a, Option<String>> {
-        Box::pin(async move {
-            let found = musicbrainz_option(
-                self.musicbrainz(priority)
-                    .lookup_recording(recording_mbid, &["url-rels"], Criticality::BestEffort)
-                    .await,
-            )?;
-            Ok(found.and_then(|lookup| first_youtube(&lookup.entity.relations)))
-        })
-    }
-
-    fn wikipedia_extract<'a>(
-        &'a self,
-        url: &'a str,
-        priority: RequestPriority,
-    ) -> Read<'a, Option<String>> {
-        Box::pin(async move {
-            provider(
-                self.upstream
-                    .wikidata()
-                    .get_bio_extract(url, "en", priority)
-                    .await,
-            )
         })
     }
 

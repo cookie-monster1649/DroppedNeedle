@@ -13,6 +13,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use droppedneedle_kernel::db::DbError;
+use droppedneedle_library::tags::lyrics::Lyrics;
 use thiserror::Error;
 
 /// Boxed sendable future for object-safe async ports.
@@ -225,6 +226,9 @@ pub struct AlbumRecord {
     pub total_size_bytes: i64,
     /// Most common track format, when any track exists.
     pub format: Option<String>,
+    /// Rounded average bitrate, kbps, of indexed tracks in the album's primary
+    /// format, when any track has a positive bitrate.
+    pub bit_rate: Option<i64>,
     /// Release year, when known.
     pub year: Option<i64>,
     /// True for compilations.
@@ -457,14 +461,24 @@ pub struct DecadeRecord {
 pub type ArtistListing = (Vec<ArtistRecord>, u64, u64, u64);
 
 /// Where a page of a long list starts: the seed of a random order, and the
-/// sort key of the last row already sent (none on the first page).
+/// sort key of the last row already sent, or with no key the position of
+/// the page's first row (0 on the first page).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct After {
     /// The shuffle seed; read by random orders only.
     pub seed: u32,
     /// The last sent row's sort key.
     pub key: Option<Vec<rusqlite::types::Value>>,
+    /// The page's first row by position, read only without a key. The
+    /// store reads the key of the row before it on the order's index, then
+    /// pages on from that key as from a cursor.
+    pub offset: u64,
 }
+
+/// The letters a name order files its rows under, in ascending order: `#`
+/// (no text, or a first character before `a`), `a` to `z`, then everything
+/// after `z`. A letter index is one count per letter.
+pub const LETTERS: usize = 28;
 
 /// One page of a long list: its rows, the list's total, and the last row's
 /// sort key when more rows follow.
@@ -481,15 +495,6 @@ pub struct KeyedPage<T> {
 /// A page of artists with the album-artist and contributor totals.
 pub type ArtistKeyedListing = (KeyedPage<ArtistRecord>, u64, u64);
 
-/// Stored lyrics for one track.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LyricDoc {
-    /// Lines in order: text plus optional start, milliseconds.
-    pub lines: Vec<(String, Option<i64>)>,
-    /// True when lines carry timestamps.
-    pub synced: bool,
-}
-
 /// Lyrics reads for one track.
 ///
 /// Production serves [`crate::lyrics::LyricsService`]: the lyrics
@@ -497,5 +502,15 @@ pub struct LyricDoc {
 /// None is absence (the handler answers 404), never failure.
 pub trait LyricsPort: Send + Sync {
     /// Stored lyrics for one streamable track id.
-    fn get<'a>(&'a self, track_id: &'a str) -> BoxFuture<'a, Result<Option<LyricDoc>, StoreError>>;
+    fn get<'a>(&'a self, track_id: &'a str) -> BoxFuture<'a, Result<Option<Lyrics>, StoreError>>;
+
+    /// [`Self::get`] for a player app signed in as `user_id`, whose online
+    /// lookups the service may cap. Uncapped unless the port caps them.
+    fn get_for_app<'a>(
+        &'a self,
+        track_id: &'a str,
+        _user_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Lyrics>, StoreError>> {
+        self.get(track_id)
+    }
 }

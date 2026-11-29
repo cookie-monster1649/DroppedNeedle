@@ -14,6 +14,7 @@ use droppedneedle_auth::users::UsersDeps;
 use droppedneedle_catalog::artwork::warm::CoverWarm;
 use droppedneedle_catalog::collections::{CollectionsState, db::CollectionsDb, store::Stores};
 use droppedneedle_catalog::discover::content::DownloadReadiness;
+use droppedneedle_catalog::discover::facts::KeptFacts;
 use droppedneedle_catalog::enrichment::live::CatalogEnrichment;
 use droppedneedle_catalog::lyrics::{LyricsError, LyricsQuery, OnlineLyricsSource};
 use droppedneedle_catalog::metadata::{
@@ -202,8 +203,10 @@ pub fn acquire_hosted(
 /// The production catalog bundle over `platform`, with no provider pair:
 /// collections in `collections`, the catalog and artwork on closed
 /// upstreams and no plugins, files read through `library`, and download
-/// readiness from `acquire` when there is one. Image warms queue on the
-/// platform's jobs table, where nothing runs them.
+/// readiness from `acquire` when there is one. Image warms and discover's
+/// background work queue on the platform's jobs table, where nothing runs
+/// them. Discover forgets through `playback`, the store the rig's media
+/// bundle shares.
 pub fn catalog_setup_at(
     platform: &Platform,
     users: UsersDeps,
@@ -211,6 +214,7 @@ pub fn catalog_setup_at(
     library: &LibrarySetup,
     collections: CollectionsState,
     acquire: Option<&AcquireSetup>,
+    playback: Arc<droppedneedle_media::playback::sqlite::PlaybackStore>,
 ) -> CatalogSetup {
     let cover_warm = cover_warm_at(&platform.db, platform.clock.clone());
     let catalog = Catalog::new(
@@ -225,7 +229,8 @@ pub fn catalog_setup_at(
         LocalCatalog::new(platform.db.clone()),
         PageSources {
             follows: droppedneedle_catalog::wiring::collections_follows(&collections),
-            ..quiet_page_sources(cover_warm.clone())
+            cover_warm: cover_warm.clone(),
+            ..quiet_page_sources(&platform.db, platform.clock.clone())
         },
     );
     let artwork = droppedneedle_catalog::wiring::artwork(platform, &inputs, catalog.clone());
@@ -246,19 +251,24 @@ pub fn catalog_setup_at(
             library_files: LibraryFiles::new(platform.db.clone(), library.core.root_source()),
             download_readiness,
             cover_warm,
+            jobs: JobQueue::new(platform.db.clone(), platform.clock.clone()),
+            playback,
+            history: super::history_store(platform),
+            sound: library.sound.search().clone(),
         },
     )
 }
 
 /// What a catalog's pages read beyond MusicBrainz and the library, with no
-/// follow store and no plugins: an artist page queues its image warm
-/// through `cover_warm`.
-pub fn quiet_page_sources(cover_warm: CoverWarm) -> PageSources {
+/// follow store and no plugins: an artist page queues its image warm on
+/// `db`'s jobs table, and reads the kept facts in `db`, dated by `clock`.
+pub fn quiet_page_sources(db: &Db, clock: Arc<dyn Clock>) -> PageSources {
     PageSources {
         follows: Arc::new(NoFollows),
         purchase_links: Arc::new(NoPurchaseLinks),
         details: Arc::new(NoDetails),
-        cover_warm,
+        cover_warm: cover_warm_at(db, clock.clone()),
+        facts: KeptFacts::new(db.clone(), clock),
     }
 }
 
@@ -281,10 +291,7 @@ pub fn offline_catalog(db: &Db, users: UsersDeps) -> Catalog {
             ),
         ),
         LocalCatalog::new(db.clone()),
-        quiet_page_sources(cover_warm_at(
-            db,
-            Arc::new(droppedneedle_kernel::clock::SystemClock),
-        )),
+        quiet_page_sources(db, Arc::new(droppedneedle_kernel::clock::SystemClock)),
     )
 }
 
@@ -292,6 +299,70 @@ pub fn offline_catalog(db: &Db, users: UsersDeps) -> Catalog {
 /// bundle builds them on a platform of their own: nothing is written to
 /// `db` or its settings, and no outside address is open.
 pub async fn closed_catalog(db: &Db) -> Catalog {
+    offline_catalog(db, closed_users().await)
+}
+
+/// A metadata catalog over `db` that reads MusicBrainz as a mirror at
+/// `musicbrainz` through `wire`, unpaced, with its users built as
+/// [`closed_catalog`] builds them.
+pub async fn catalog_on_wire(
+    db: &Db,
+    wire: Arc<droppedneedle_providers::test_support::ScriptedWire>,
+    musicbrainz: &str,
+) -> Catalog {
+    let users = closed_users().await;
+    Catalog::new(
+        Upstream::new(
+            Arc::new(Providers::unpaced(wire)),
+            Arc::new(MirrorAt(musicbrainz.to_owned())),
+            users.clone(),
+            droppedneedle_media::playback::listening::ListeningStore::new(
+                db.clone(),
+                users.crypto.clone(),
+                users.clock.clone(),
+            ),
+        ),
+        LocalCatalog::new(db.clone()),
+        quiet_page_sources(db, Arc::new(droppedneedle_kernel::clock::SystemClock)),
+    )
+}
+
+/// Catalog settings reading MusicBrainz as an unlimited mirror at this
+/// address, the other sections at their defaults and ListenBrainz off.
+struct MirrorAt(String);
+
+impl CatalogSettings for MirrorAt {
+    fn musicbrainz(&self) -> Option<MusicBrainzSettings> {
+        Some(MusicBrainzSettings {
+            source_mode: droppedneedle_kernel::runtime_config::sections::MbSourceMode::Mirror,
+            api_url: self.0.clone(),
+            rate_limit: 0.0,
+            source_id: "test-source".to_owned(),
+            generation: 1,
+            ..MusicBrainzSettings::default()
+        })
+    }
+
+    fn preferences(&self) -> UserPreferences {
+        UserPreferences::default()
+    }
+
+    fn advanced(&self) -> AdvancedSettings {
+        AdvancedSettings::default()
+    }
+
+    fn listenbrainz_enabled(&self) -> bool {
+        false
+    }
+
+    fn store_region(&self) -> Option<String> {
+        None
+    }
+}
+
+/// The users a catalog reads, built the way the auth bundle builds them on
+/// a platform of their own.
+async fn closed_users() -> UsersDeps {
     let own = Db::scratch("closed-catalog").expect("scratch database");
     let dir = own.path().parent().expect("scratch folder").to_path_buf();
     let platform = super::TestPlatform::on(&own, &dir).build().await;
@@ -310,7 +381,7 @@ pub async fn closed_catalog(db: &Db) -> Catalog {
         droppedneedle::bootstrap::sign_in_links(&platform),
         None,
     );
-    offline_catalog(db, setup.users)
+    setup.users
 }
 
 /// Catalog settings whose MusicBrainz section does not read, with the
@@ -380,6 +451,7 @@ pub struct Collections {
     pub db: CollectionsDb,
     pub stores: Stores,
     pub catalog: LocalCatalog,
+    pub jobs: JobQueue,
 }
 
 /// The collections over the platform's database.
@@ -390,13 +462,19 @@ pub fn collections_at(platform: &Platform) -> Collections {
         db,
         stores,
         catalog: LocalCatalog::new(platform.db.clone()),
+        jobs: JobQueue::new(platform.db.clone(), platform.clock.clone()),
     }
 }
 
 impl Collections {
     /// The collections state over these stores.
     pub fn wired(&self) -> CollectionsState {
-        CollectionsState::over(self.db.clone(), self.stores.clone(), self.catalog.clone())
+        CollectionsState::over(
+            self.db.clone(),
+            self.stores.clone(),
+            self.catalog.clone(),
+            self.jobs.clone(),
+        )
     }
 }
 
@@ -460,14 +538,16 @@ pub fn media_jobs(platform: &Platform) -> droppedneedle_media::remotes::presence
 
 /// The production media bundle over `platform`, with no ffmpeg: files read
 /// through `library`, remote playlist imports landing in `catalog_setup`'
-/// collections and the personal mix granted through `acquire`. Its workers
-/// are not started.
+/// collections and the personal mix granted through `acquire`, playback
+/// through `playback`, the store `catalog_setup` was built with. Its
+/// workers are not started.
 pub fn media_at(
     platform: &Platform,
     users: UsersDeps,
     library: &LibrarySetup,
     catalog_setup: &CatalogSetup,
     acquire: &AcquireSetup,
+    playback: Arc<droppedneedle_media::playback::sqlite::PlaybackStore>,
 ) -> droppedneedle_media::MediaSetup {
     let outbound = super::closed_outbound();
     let providers = Providers::build(
@@ -491,12 +571,9 @@ pub fn media_at(
         Arc::new(droppedneedle_acquire::requests::mix::MixGrantHooks::new(
             acquire.mixer.clone(),
         )),
-        super::listening_store(platform),
-        droppedneedle_kernel::jobs::queue::JobQueue::new(
-            platform.db.clone(),
-            platform.clock.clone(),
-        ),
+        playback,
         platform.clock.clone(),
+        super::history_store(platform),
     )
     .expect("media bundle builds");
     media
@@ -648,19 +725,24 @@ impl droppedneedle_kernel::jobs::personal_mix::PersonalMixer for NoMixer {
     }
 }
 
-/// The cover and artist image cache under the platform's cache folder.
+/// The cover and artist image cache under the platform's cache folder,
+/// with the platform's fixed bound, or 500 MiB where it sets none.
 pub fn covers_at(platform: &Platform) -> droppedneedle_catalog::artwork::cache::ArtworkCache {
     droppedneedle_catalog::artwork::cache::ArtworkCache::new(
         platform.config.cache_dir.join("covers"),
-        platform.config.cover_cache_max_bytes,
+        platform
+            .config
+            .cover_cache_max_bytes
+            .unwrap_or(500 * 1024 * 1024),
         platform.clock.clone(),
     )
 }
 
 /// The settings bundle over `platform` as the app builds it, with `probes`
-/// behind the Verify routes. Its save effects never run, the outside
-/// addresses are closed, and the recycle bin check sees no download
-/// folders.
+/// behind the Verify routes and Deemix's Test built as acquisition's wiring
+/// builds it, on a Deemix session of its own. Its save effects never run,
+/// the outside addresses are closed, and the recycle bin check sees no
+/// download folders.
 pub fn settings_at(
     platform: &Platform,
     probes: Arc<dyn droppedneedle::settings::verify::VerifyProbes>,
@@ -700,7 +782,29 @@ pub fn settings_at(
             platform.db.clone(),
             platform.clock.clone(),
         ),
+        droppedneedle_acquire::wiring::DeemixWiring::build(platform, Providers::closed().previews)
+            .checks()
+            .clone(),
+        queue_app_lists_at(platform),
     )
+}
+
+/// A section switches save's Discover app playlists' refresh, queued on
+/// the platform's jobs table as Discover's `Due::queue_now` queues it,
+/// where nothing runs it.
+pub fn queue_app_lists_at(
+    platform: &Platform,
+) -> droppedneedle::settings::section_prefs::QueueAppLists {
+    let queue = JobQueue::new(platform.db.clone(), platform.clock.clone());
+    Arc::new(move |tx, user_id| {
+        queue.enqueue(
+            tx,
+            droppedneedle_catalog::discover::engine::app_lists::KIND,
+            user_id,
+            &(),
+        )?;
+        Ok(())
+    })
 }
 
 /// [`settings_at`] with the live probes over closed providers, for rigs
@@ -709,7 +813,6 @@ pub fn settings_closed(platform: &Platform) -> droppedneedle::settings::wiring::
     settings_at(
         platform,
         Arc::new(droppedneedle::settings::verify::LiveProbes::new(
-            platform.http.shared().clone(),
             platform.http.same_host_redirects().clone(),
             platform.http.no_redirect().clone(),
             &Providers::closed(),

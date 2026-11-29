@@ -58,13 +58,17 @@ pub async fn request_album_handler(
 }
 
 /// Ask for one exact recording. `POST /api/v3/requests/tracks`. Same
-/// approval gate as albums. Answers 202.
+/// approval gate as albums. Answers 202, or 409 when an indexed library
+/// track already is the recording.
 #[utoipa::path(
     post,
     tag = "requests",
     path = "/api/v3/requests/tracks",
     request_body = TrackIntake,
-    responses((status = 202, body = TrackIntakeResponse))
+    responses(
+        (status = 202, body = TrackIntakeResponse),
+        (status = 409, description = "Already in the library (ALREADY_IN_LIBRARY)"),
+    )
 )]
 pub async fn request_track_handler(
     State(state): State<RequestsState>,
@@ -172,7 +176,7 @@ pub async fn cancel_one_handler(
 
 /// Retry one terminal ask. `POST /api/v3/requests/retry/{musicbrainz_id}`.
 /// Plain users rejoin the queue unless the generation already carries
-/// approval provenance.
+/// approval provenance. A song the library now holds is not fetched again.
 #[utoipa::path(
     post,
     tag = "requests",
@@ -181,6 +185,7 @@ pub async fn cancel_one_handler(
     responses(
         (status = 200, body = ActionResponse),
         (status = 404, description = "No such request on the caller's list"),
+        (status = 409, description = "The library already holds that song"),
     )
 )]
 pub async fn retry_one_handler(
@@ -209,7 +214,7 @@ pub async fn retry_one_handler(
     responses(
         (status = 200, body = ActionResponse),
         (status = 404, description = "No such track request on the caller's list"),
-        (status = 409, description = "No album version to take, or the request needs approval"),
+        (status = 409, description = "No album version to take, the request needs approval, or the library already holds that song"),
     )
 )]
 pub async fn from_album_handler(

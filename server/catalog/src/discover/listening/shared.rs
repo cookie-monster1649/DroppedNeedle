@@ -1,26 +1,26 @@
 //! The ListenBrainz rows other areas read without a user's listening data:
 //! search counts, album pages and the Weekly Mix. They go through the same
-//! cache rows as [`ListeningData`](super::ListeningData), so one artist is
-//! read once whichever feature asks first. The answers are public, so the
-//! keys carry no token; a read lends the person's own link when it goes
-//! out.
+//! rows as [`ListeningData`](super::ListeningData), so one artist is read
+//! once whichever feature asks first. The answers are public, so the keys
+//! carry no token. Similar artists and an artist's album list are kept
+//! facts and lend no one's link; the other reads lend the person's own
+//! link when they go out.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use droppedneedle_media::playback::listening::ListeningStore;
 use droppedneedle_providers::listenbrainz::{
-    ListenBrainzClient, ListenBrainzCredentials, SimilarArtist, TopReleaseGroup,
+    ListenBrainzClient, ListenBrainzCredentials, TopReleaseGroup,
 };
 use droppedneedle_providers::{
     CacheKey, Fetched, Policy, ProviderCacheStore, ProviderError, RequestPriority, Source,
 };
 
-use super::rows::{AlbumRow, ArtistRow, RankedAlbum, ScoredArtist};
-
-/// Similar artists read per artist.
-pub const SIMILAR_ROWS: usize = 25;
-/// An artist's top albums read per artist.
-pub const ARTIST_ALBUM_ROWS: usize = 25;
+use super::rows::{AlbumFacts, AlbumRow, RankedAlbum, ScoredArtist};
+use super::{albums, similar};
+use crate::discover::facts::KeptFacts;
+use crate::metadata::Catalog;
 
 /// Whose ListenBrainz link a read lends: a person's own, looked up only
 /// when no fresh answer is held, so a fresh one costs no store read; or
@@ -58,19 +58,20 @@ fn lower(text: &str) -> String {
     text.trim().to_lowercase()
 }
 
-/// The cache key of an artist's similar artists, `read` rows long.
-pub(super) fn similar_key(artist_mbid: &str, read: usize) -> CacheKey {
+/// The cache key of an artist's top albums: ListenBrainz returns the full list
+/// regardless of requested count, so all counts share one key.
+fn artist_albums_key(artist_mbid: &str) -> CacheKey {
     CacheKey::new(
         Source::ListenBrainz,
-        &["similar_artists", &lower(artist_mbid), &read.to_string()],
+        &["artist_albums", &lower(artist_mbid)],
     )
 }
 
-/// The cache key of an artist's top albums, `read` rows long.
-pub(super) fn artist_albums_key(artist_mbid: &str, read: usize) -> CacheKey {
+/// The cache key of one artist's total ListenBrainz listen count.
+pub fn artist_listen_count_key(artist_mbid: &str) -> CacheKey {
     CacheKey::new(
         Source::ListenBrainz,
-        &["artist_albums", &lower(artist_mbid), &read.to_string()],
+        &["artist_popularity", &lower(artist_mbid)],
     )
 }
 
@@ -91,50 +92,11 @@ fn found_or_missing<T>(rows: Vec<T>) -> Fetched<Vec<T>> {
     }
 }
 
-/// Up to `limit` artists similar to one artist, straight from ListenBrainz.
-/// LB Radio counts the seed among the artists it is asked for and the
-/// client drops it, so one more is asked for (the recorded answer,
-/// `tests/fixtures/listenbrainz/lb_radio_artist.json`, was asked for three
-/// and holds the seed and two others).
-///
-/// # Errors
-///
-/// The typed failure of the call.
-pub(super) async fn similar_from(
-    client: &ListenBrainzClient,
-    artist_mbid: &str,
-    limit: usize,
-    creds: &ListenBrainzCredentials,
-    priority: RequestPriority,
-) -> Result<Vec<ScoredArtist>, ProviderError> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let mut rows = client
-        .similar_artists(artist_mbid, limit + 1, creds, priority)
-        .await?;
-    rows.truncate(limit);
-    Ok(scored_artists(rows))
-}
-
-/// ListenBrainz's similar artists as kept rows.
-fn scored_artists(rows: Vec<SimilarArtist>) -> Vec<ScoredArtist> {
-    rows.into_iter()
-        .map(|row| ScoredArtist {
-            score: row.listen_count as f64,
-            artist: ArtistRow {
-                name: row.artist_name,
-                mbid: Some(row.artist_mbid),
-                listen_count: Some(row.listen_count),
-            },
-        })
-        .collect()
-}
-
-/// ListenBrainz's top release groups as kept rows. A row without a title
-/// stays: it still counts toward an artist's listens, and shelves that show
-/// titles leave it out when they read it.
-pub(super) fn ranked_albums(rows: Vec<TopReleaseGroup>, artist_mbid: &str) -> Vec<RankedAlbum> {
+/// ListenBrainz's top release groups as kept rows, every one as sent: the
+/// gate runs when they are read. A row without a title stays: it still
+/// counts toward an artist's listens, and shelves that show titles leave it
+/// out when they read it.
+fn ranked_albums(rows: Vec<TopReleaseGroup>, artist_mbid: &str) -> Vec<RankedAlbum> {
     rows.into_iter()
         .map(|row| RankedAlbum {
             album: AlbumRow {
@@ -142,20 +104,66 @@ pub(super) fn ranked_albums(rows: Vec<TopReleaseGroup>, artist_mbid: &str) -> Ve
                 title: row.name,
                 artist_name: row.artist_name,
                 artist_mbid: Some(artist_mbid.to_lowercase()),
+                facts: AlbumFacts {
+                    primary_type: row.primary_type,
+                    // ListenBrainz sends none.
+                    secondary_types: None,
+                    first_release_date: row.first_release_date,
+                    listeners: row.listeners,
+                    credited_artist_mbids: row.credited_artist_mbids,
+                },
             },
             listen_count: row.listen_count,
         })
         .collect()
 }
 
-/// One artist's most played release groups, `count` at most, read through
-/// the shared rows. ListenBrainz answers them only with a token: without
-/// one, what is held answers and no fetch is started or joined.
+/// The albums `artist_mbid` may be offered by, `count` at most, read
+/// through the same kept list as [`ListeningData`](super::ListeningData)'s
+/// ([`albums`](super::albums)): the discography through `catalog`, counted
+/// by `client` with no token. `None` is "not yet": no list is kept, or the
+/// artist's discography is still being read, so an answer built without it
+/// is not one to keep.
+///
+/// # Errors
+///
+/// The discography read's failure, for a person, when no list is kept.
+pub async fn artist_albums(
+    catalog: &Catalog,
+    client: &ListenBrainzClient,
+    artist_mbid: &str,
+    count: usize,
+    priority: RequestPriority,
+) -> Result<Option<Vec<RankedAlbum>>, ProviderError> {
+    let (_, namespace) = catalog.upstream().musicbrainz(priority);
+    let reads = Arc::new(albums::CatalogReads {
+        catalog: catalog.clone(),
+        client: client.clone(),
+    });
+    let rows = albums::artist_albums(
+        catalog.facts(),
+        catalog.upstream().cache(),
+        reads,
+        (&namespace, artist_mbid),
+        true,
+        priority,
+    )
+    .await?;
+    Ok(rows.map(|mut rows| {
+        rows.truncate(count);
+        rows
+    }))
+}
+
+/// One artist's most played release groups of every type, `count` at
+/// most, from ListenBrainz and not gated: what the artist's listens add up
+/// from, singles included. ListenBrainz answers them only with a token:
+/// without one, what is held answers and no fetch is started or joined.
 ///
 /// # Errors
 ///
 /// ListenBrainz's failure when no row is kept to stand in.
-pub async fn artist_albums(
+pub async fn artist_release_groups(
     cache: &ProviderCacheStore,
     client: &ListenBrainzClient,
     artist_mbid: &str,
@@ -163,13 +171,23 @@ pub async fn artist_albums(
     lender: &Lender,
     priority: RequestPriority,
 ) -> Result<Vec<RankedAlbum>, ProviderError> {
-    let read = count.max(ARTIST_ALBUM_ROWS);
-    let key = artist_albums_key(artist_mbid, read);
+    let mut rows = release_group_rows(cache, client, artist_mbid, lender, priority).await?;
+    rows.truncate(count);
+    Ok(rows)
+}
+
+/// Every kept row of one artist's top release groups.
+async fn release_group_rows(
+    cache: &ProviderCacheStore,
+    client: &ListenBrainzClient,
+    artist_mbid: &str,
+    lender: &Lender,
+    priority: RequestPriority,
+) -> Result<Vec<RankedAlbum>, ProviderError> {
+    let key = artist_albums_key(artist_mbid);
     if !cache.fresh(&key).await && !has_token(&lender.credentials().await) {
         let held: Option<Vec<RankedAlbum>> = cache.peek(&key).await.flatten();
-        let mut rows = held.unwrap_or_default();
-        rows.truncate(count);
-        return Ok(rows);
+        return Ok(held.unwrap_or_default());
     }
     let (client, mbid, lender) = (client.clone(), artist_mbid.to_owned(), lender.clone());
     let rows = cache
@@ -180,7 +198,7 @@ pub async fn artist_albums(
             move |priority| async move {
                 let creds = lender.credentials().await;
                 match client
-                    .artist_top_release_groups(&mbid, read, &creds, priority)
+                    .artist_top_release_groups(&mbid, usize::MAX, &creds, priority)
                     .await
                 {
                     Ok(rows) => Ok(found_or_missing(ranked_albums(rows, &mbid))),
@@ -191,42 +209,81 @@ pub async fn artist_albums(
             },
         )
         .await?;
-    let mut rows: Vec<RankedAlbum> = rows.unwrap_or_default();
-    rows.truncate(count);
-    Ok(rows)
+    Ok(rows.unwrap_or_default())
 }
 
-/// Artists similar to one artist, `limit` at most, read through the shared
-/// rows.
+/// Artists like one artist, best first, `limit` at most: the one answer
+/// ([`similar`](super::similar)), from the kept facts. No token is sent.
 ///
 /// # Errors
 ///
-/// ListenBrainz's failure when no row is kept to stand in.
+/// "Not yet" while no list is kept and no person waits on the read, or
+/// ListenBrainz's failure.
 pub async fn similar_artists(
+    facts: &KeptFacts,
     cache: &ProviderCacheStore,
     client: &ListenBrainzClient,
     artist_mbid: &str,
     limit: usize,
-    lender: &Lender,
     priority: RequestPriority,
 ) -> Result<Vec<ScoredArtist>, ProviderError> {
-    let read = limit.max(SIMILAR_ROWS);
-    let (client, mbid, lender) = (client.clone(), artist_mbid.to_owned(), lender.clone());
-    let rows = cache
-        .get_or_fetch(
-            &similar_key(artist_mbid, read),
-            Policy::LISTENBRAINZ_ARTIST,
-            priority,
-            move |priority| async move {
-                let creds = lender.credentials().await;
-                let rows = similar_from(&client, &mbid, read, &creds, priority).await?;
-                Ok(found_or_missing(rows))
-            },
-        )
-        .await?;
-    let mut rows: Vec<ScoredArtist> = rows.unwrap_or_default();
+    let reads = similar::ClientReads::new(client);
+    let mut rows = similar::neighbours(facts, cache, reads, artist_mbid, priority).await?;
     rows.truncate(limit);
     Ok(rows)
+}
+
+/// [`similar_artists`] for each of `artist_mbids`, in their order, as one
+/// pass.
+pub async fn similar_artists_each(
+    facts: &KeptFacts,
+    cache: &ProviderCacheStore,
+    client: &ListenBrainzClient,
+    artist_mbids: &[String],
+    limit: usize,
+    priority: RequestPriority,
+) -> Vec<Result<Vec<ScoredArtist>, ProviderError>> {
+    let reads = similar::ClientReads::new(client);
+    similar::neighbours_each(facts, cache, reads, artist_mbids, priority)
+        .await
+        .0
+        .into_iter()
+        .map(|rows| {
+            rows.map(|mut rows| {
+                rows.truncate(limit);
+                rows
+            })
+        })
+        .collect()
+}
+
+/// Listen counts per artist in one anonymous batch (`POST /1/popularity/artist`),
+/// each kept on its own in `ProviderCacheStore`.
+///
+/// # Errors
+///
+/// ListenBrainz's failure, for the ids not held.
+pub async fn artist_listen_counts(
+    cache: &ProviderCacheStore,
+    client: &ListenBrainzClient,
+    artist_mbids: &[String],
+    priority: RequestPriority,
+) -> Result<HashMap<String, i64>, ProviderError> {
+    cache
+        .fetch_each(
+            artist_mbids,
+            artist_listen_count_key,
+            Policy::LISTENBRAINZ_ARTIST,
+            |missing| async move {
+                let creds = ListenBrainzCredentials::default();
+                let found = client.artist_popularity(&missing, &creds, priority).await?;
+                Ok(found
+                    .into_iter()
+                    .filter_map(|(id, pop)| Some((id, pop.listen_count?)))
+                    .collect())
+            },
+        )
+        .await
 }
 
 /// Listen counts per release group, each kept on its own.

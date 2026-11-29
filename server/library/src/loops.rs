@@ -11,7 +11,6 @@ use droppedneedle_kernel::jobs::{
 };
 use tokio::runtime::Handle;
 
-use super::clock::LibraryClock as _;
 use super::identify::queue::Answering;
 use super::publish::PublishError;
 use super::publish::expiry::{self, ExpiryPass, ExpiryReport};
@@ -50,6 +49,8 @@ const UNDO_MOVE_BUSY_CAP: Duration = Duration::from_secs(300);
 pub const RECYCLE_EXPIRY_JOB: &str = "library-recycle-expiry";
 /// The daily look again at unmatched and guessed albums.
 pub const RELOOK_JOB: &str = "library-identify-relook";
+/// The measuring of each track's loudness.
+pub const LOUDNESS_JOB: &str = "library-loudness";
 
 /// Every always-on library loop, by name.
 pub const LOOPS: &[&str] = &[
@@ -64,6 +65,11 @@ pub const LOOPS: &[&str] = &[
     RECYCLE_EXPIRY_JOB,
     LEFTOVERS_JOB,
     RELOOK_JOB,
+    super::management::PREVIEW_CLEANUP_JOB,
+    LOUDNESS_JOB,
+    // Started by the server's builder, which hands it media's transcode
+    // count.
+    super::sound::SOUND_JOB,
 ];
 
 /// Fork: suggestions for artists with no MusicBrainz link (a merge, a
@@ -104,15 +110,16 @@ const SAME_FOLDER_EVERY: Duration = Duration::from_secs(600);
 const SAME_FOLDER_FAILED: &str = "SAME_FOLDER_MERGE_FAILED";
 
 /// Scan idle ceiling: how often the scan loop looks for scheduled work
-/// when nothing wakes it.
-const SUPERVISOR_IDLE_CEILING: Duration = Duration::from_secs(5);
+/// when nothing wakes it (backstop; scan requests notify `"scan"`).
+const SUPERVISOR_IDLE_CEILING: Duration = Duration::from_secs(60);
 
 /// Longest backoff after failed scan turns, short so a failing run never
 /// keeps a requested scan waiting for long.
 const SCAN_BACKOFF_CAP: Duration = Duration::from_secs(30);
 
-/// Identify queue poll cadence.
-const IDENTIFY_POLL: Duration = Duration::from_secs(2);
+/// Identify queue idle ceiling (backstop; offers and retries notify
+/// `"identification"` on commit).
+const IDENTIFY_POLL: Duration = Duration::from_secs(60);
 
 /// After a drain that hit a store error the loop backs off from 2 s,
 /// doubling up to this, plus up to [`IDENTIFY_JITTER`].
@@ -216,6 +223,16 @@ const RELOOK_JITTER: Duration = Duration::from_secs(600);
 /// Row code of a look-again pass that did not run.
 const RELOOK_FAILED: &str = "IDENTIFY_RELOOK_FAILED";
 
+/// The loudness loop looks for unmeasured files this often when nothing
+/// wakes it, starting a minute after boot so startup settles first. A pass
+/// that fails backs it off from 5 s up to 5 minutes.
+const LOUDNESS_EVERY: Duration = Duration::from_secs(600);
+const LOUDNESS_FIRST: Duration = Duration::from_secs(60);
+const LOUDNESS_JITTER: Duration = Duration::from_secs(30);
+const LOUDNESS_BUSY_CAP: Duration = Duration::from_secs(300);
+/// Row code of a loudness pass that failed on the database.
+const LOUDNESS_FAILED: &str = "LOUDNESS_PASS_FAILED";
+
 impl Scans {
     /// Supervisor inputs, rebuilt per call so settings-swap rebuilds
     /// never strand the loop on stale getters.
@@ -296,10 +313,12 @@ impl Scans {
         };
         let settings = self.watcher_settings();
         let registry = self.core.live_registry();
+        let rules = super::settings::inclusion_rules(&registry);
         let action = super::scan::watcher::poll_once(
             &mut state,
             &settings,
             &registry,
+            &rules,
             &(self.core.root_dirs)(),
             &self.pool,
             &self.scan_store,
@@ -308,7 +327,6 @@ impl Scans {
         )
         .await;
         if matches!(action, WatcherAction::Due) {
-            let rules = super::settings::inclusion_rules(&registry);
             ask_for_changes(
                 &mut state,
                 &registry,
@@ -675,8 +693,17 @@ impl Publishing {
         drop(cell);
         // Outside the cell: the undo folder's own lock keeps the sweep off
         // a copy whose reference is still being written.
-        let freed =
-            snapshots::sweep_unreferenced_blobs(&self.db)? + self.core.blobs.sweep(&self.db)?;
+        let management_freed =
+            match super::management::restore::sweep_unreferenced_management_blobs(&self.db) {
+                Ok(count) => count,
+                Err(error) => {
+                    tracing::warn!(%error, "could not sweep unreferenced management blobs");
+                    0
+                }
+            };
+        let freed = snapshots::sweep_unreferenced_blobs(&self.db)?
+            + self.core.blobs.sweep(&self.db)?
+            + management_freed;
         if freed > 0 {
             tracing::info!(freed, "freed before-states no undo needs any more");
         }
@@ -854,7 +881,11 @@ pub(crate) fn start_loops(
         Schedule::new(IDENTIFY_POLL)
             .with_jitter(IDENTIFY_JITTER)
             .with_backoff(Duration::from_secs(1), IDENTIFY_BACKOFF_CAP),
-        identify_tick(services.identification.clone(), handle),
+        identify_tick(
+            services.identification.clone(),
+            setup.wakeups.clone(),
+            handle.clone(),
+        ),
     )?;
     super::contrib::worker::start_upkeep(supervisor, setup.contrib_worker.clone())?;
     crate::jobs::worker::start(setup, services.operations.clone(), supervisor)?;
@@ -903,6 +934,21 @@ pub(crate) fn start_loops(
             }
             Ok(Next::Continue)
         },
+    )?;
+    let mut loudness_asked = setup.wakeups.subscribe(super::loudness::WAKEUP);
+    loudness_asked.mark_changed();
+    supervisor.on_wakeup_blocking(
+        LOUDNESS_JOB,
+        loudness_asked,
+        Schedule::new(LOUDNESS_EVERY)
+            .with_initial_delay(LOUDNESS_FIRST)
+            .with_jitter(LOUDNESS_JITTER)
+            .with_backoff(STORE_BUSY_RETRY, LOUDNESS_BUSY_CAP),
+        loudness_tick(
+            services.loudness.clone(),
+            setup.wakeups.clone(),
+            handle.clone(),
+        ),
     )?;
     let (db, blobs) = (setup.db.clone(), setup.core.blobs.clone());
     supervisor.one_shot(UNDO_MOVE_JOB, move |ctx| undo_move(db, blobs, ctx))?;
@@ -1019,12 +1065,42 @@ pub(crate) fn start_loops(
         },
     )?;
     let publish = services.publishing.clone();
+    let retention_db = setup.db.clone();
+    let retention_clock = setup.core.clock.clone();
+    let mut last_retention_ms: Option<i64> = None;
     supervisor.periodic_blocking(
         PUBLISH_JOB,
         Schedule::new(PUBLISH_MAINTENANCE).with_initial_delay(PUBLISH_MAINTENANCE),
-        move |_ctx| match caught("publish maintenance", || publish.publish_tick())? {
-            Ok(_) => Ok(Next::Continue),
-            Err(error) => Err(TickError::new(PUBLISH_FAILED, error)),
+        move |_ctx| {
+            let outcome = caught("publish maintenance", || publish.publish_tick())?;
+            if let Err(error) = outcome {
+                return Err(TickError::new(PUBLISH_FAILED, error));
+            }
+            let now_ms = retention_clock.now_ms();
+            let due =
+                last_retention_ms.is_none_or(|last| now_ms.saturating_sub(last) >= 86_400_000);
+            if due {
+                match caught("library operational retention", || {
+                    super::retention::prune_operational_history(&retention_db, now_ms)
+                })? {
+                    Ok(report) => {
+                        last_retention_ms = Some(now_ms);
+                        if report.total() > 0 {
+                            tracing::info!(
+                                publish_journal = report.publish_journal,
+                                publish_operations = report.publish_operations,
+                                operation_jobs = report.operation_jobs,
+                                identification_attempts = report.identification_attempts,
+                                "pruned closed library operational history"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "library operational retention sweep failed");
+                    }
+                }
+            }
+            Ok(Next::Continue)
         },
     )?;
     let expiry = services.publishing.clone();
@@ -1091,6 +1167,7 @@ fn scan_tick(scans: Scans, handle: Handle) -> impl FnMut(&TickCtx) -> TickResult
             }
         }
         let mut revision = scans.core.wakeups.revision("scan");
+        let mut ran_scan = false;
         while !stop.is_cancelled() {
             revision = scans.core.wakeups.revision("scan");
             if !drive(
@@ -1100,8 +1177,14 @@ fn scan_tick(scans: Scans, handle: Handle) -> impl FnMut(&TickCtx) -> TickResult
             )? {
                 break;
             }
+            ran_scan = true;
             sweeps_due = true;
             ctx.heartbeat();
+        }
+        if ran_scan {
+            scans.core.wakeups.notify(super::jobs::MANAGEMENT_WAKEUP);
+            scans.core.wakeups.notify(super::jobs::REPAIRS_WAKEUP);
+            scans.core.wakeups.notify(super::jobs::OPERATIONS_WAKEUP);
         }
         let asked = scans.core.wakeups.revision(super::jobs::SWEEP_WAKEUP);
         if asked != sweep_asked {
@@ -1134,7 +1217,7 @@ impl Scans {
             polls.set(polls.get().wrapping_add(1));
             stop.is_cancelled()
                 || self.core.wakeups.revision("scan") != revision
-                || (polls.get() % 32 == 0 && !self.coordinator.current().is_empty())
+                || (polls.get().is_multiple_of(32) && !self.coordinator.current().is_empty())
         };
         match self.scan_store.refresh_album_sweeps(&give_way) {
             Ok((artwork, lyrics)) => artwork.complete && lyrics.complete,
@@ -1146,10 +1229,57 @@ impl Scans {
     }
 }
 
+/// The loudness loop's turn: measure what is due, resting between files on
+/// the loop's own stop. A busy database is no failure: the turn waits a few
+/// seconds, keeps the results it holds and asks for the next turn at once.
+fn loudness_tick(
+    loudness: super::loudness::Loudness,
+    wakeups: super::scan::watcher::WorkWakeups,
+    handle: Handle,
+) -> impl FnMut(&TickCtx) -> TickResult + Send + 'static {
+    let mut sweep = super::loudness::Sweep::default();
+    move |ctx| {
+        let stop = ctx.token();
+        let rest = |wait: Duration| {
+            ctx.heartbeat();
+            matches!(
+                droppedneedle_kernel::db::block_on(
+                    &handle,
+                    "library_loudness_rest",
+                    ctx.sleep(wait)
+                ),
+                Ok(true)
+            )
+        };
+        let pass = caught("loudness pass", || {
+            loudness.pass(
+                &mut sweep,
+                &super::loudness::PACE,
+                &|| stop.is_cancelled(),
+                &rest,
+            )
+        })?;
+        match pass {
+            Ok(_) => Ok(Next::Continue),
+            Err(super::loudness::LoudnessError::Busy(cause)) => {
+                tracing::info!(%cause, "loudness measuring waits: the database is busy");
+                let jitter =
+                    SplitMix64::new(SplitMix64::seed_from_time()).below_duration(STORE_BUSY_RETRY);
+                if rest(STORE_BUSY_RETRY + jitter) {
+                    wakeups.notify(super::loudness::WAKEUP);
+                }
+                Ok(Next::Continue)
+            }
+            Err(error) => Err(TickError::new(LOUDNESS_FAILED, error)),
+        }
+    }
+}
+
 /// The identify loop's turn: drain every due job. A store error backs the
 /// loop off; a resume wakes it at once.
 fn identify_tick(
     identification: Identification,
+    wakeups: super::scan::watcher::WorkWakeups,
     handle: Handle,
 ) -> impl FnMut(&TickCtx) -> TickResult + Send + 'static {
     move |ctx| {
@@ -1158,6 +1288,11 @@ fn identify_tick(
             "library_identify_tick",
             identification.identify_drain(ctx.token()),
         )?;
+        if drain.attempted > 0 {
+            wakeups.notify(super::jobs::MANAGEMENT_WAKEUP);
+            wakeups.notify(super::jobs::REPAIRS_WAKEUP);
+            wakeups.notify(super::jobs::OPERATIONS_WAKEUP);
+        }
         if drain.store_failed {
             return Err(TickError::new(
                 IDENTIFY_STORE_FAILED,
@@ -1168,8 +1303,8 @@ fn identify_tick(
     }
 }
 
-/// The folder watcher's turn: walk, batch, request on due, then
-/// wait as long as the saved settings say.
+/// The folder watcher's turn: walk, batch, request on due, then wait the
+/// saved poll interval, or 20 times the last quick pass when longer.
 struct WatcherTick {
     scans: Scans,
     handle: Handle,
@@ -1193,7 +1328,12 @@ impl Tick for WatcherTick {
             WatcherAction::Idle { sleep_secs } | WatcherAction::Batching { sleep_secs } => {
                 sleep_secs.max(0.0)
             }
-            WatcherAction::Due => self.scans.watcher_settings().poll_interval_seconds.max(1.0),
+            WatcherAction::Due => self
+                .scans
+                .watcher_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .gap(&self.scans.watcher_settings()),
         };
         ctx.sleep(Duration::from_secs_f64(sleep_secs)).await;
         Ok(Next::Continue)

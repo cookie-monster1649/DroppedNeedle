@@ -136,6 +136,10 @@ impl Rig {
                 std::sync::Arc::new(droppedneedle_kernel::clock::SystemClock),
             ),
             droppedneedle_catalog::local::store::LocalCatalog::new(self.runtime.db().clone()),
+            droppedneedle_kernel::jobs::queue::JobQueue::new(
+                self.runtime.db().clone(),
+                std::sync::Arc::new(droppedneedle_kernel::clock::SystemClock),
+            ),
         )
     }
 
@@ -311,6 +315,94 @@ async fn playlist_auth_matrix() {
         "public rows deny others openly"
     );
     assert_eq!(body["error"]["code"], "FORBIDDEN");
+}
+
+/// Anyone but the owner sees a playlist owner's display name only when the
+/// owner chose it: on a locked list row, in the locked playlist's 403 and
+/// on a public playlist. The owner still reads their own name.
+#[tokio::test]
+async fn others_see_an_owner_name_only_when_it_was_chosen() {
+    const QUIET: Identity = ("u-quiet", Role::User);
+    let rig = Rig::open().await;
+    let app = rig.app();
+    let create = |owner: Identity, name: &'static str| {
+        let app = app.clone();
+        async move {
+            let (_, created) = call(
+                &app,
+                Method::POST,
+                "/api/v3/playlists",
+                Some(owner),
+                Some(json!({"name": name})),
+            )
+            .await;
+            created["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let quiet_private = create(QUIET, "Quiet private").await;
+    let quiet_public = create(QUIET, "Quiet public").await;
+    let ada_public = create(ADA, "Ada public").await;
+    for id in [&quiet_public, &ada_public] {
+        call(
+            &app,
+            Method::PATCH,
+            &format!("/api/v3/playlists/{id}/visibility"),
+            Some(if *id == ada_public { ADA } else { QUIET }),
+            Some(json!({"is_public": true})),
+        )
+        .await;
+    }
+
+    let owner_names = |list: &Value| -> Vec<(String, Option<String>)> {
+        list["playlists"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let id = row["id"].as_str().unwrap().to_owned();
+                (id, row["owner_name"].as_str().map(str::to_owned))
+            })
+            .collect()
+    };
+    let (_, list) = call(&app, Method::GET, "/api/v3/playlists", Some(BOB), None).await;
+    let mut seen = owner_names(&list);
+    seen.sort();
+    let mut expected = vec![
+        (quiet_private.clone(), None),
+        (quiet_public.clone(), None),
+        (ada_public.clone(), Some("Ada".to_owned())),
+    ];
+    expected.sort();
+    assert_eq!(seen, expected, "only a chosen name reaches another user");
+
+    let (status, body) = call(
+        &app,
+        Method::GET,
+        &format!("/api/v3/playlists/{quiet_private}"),
+        Some(BOB),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], "PLAYLIST_PRIVATE");
+    assert_eq!(body["error"]["details"]["owner_name"], Value::Null);
+    let (_, public) = call(
+        &app,
+        Method::GET,
+        &format!("/api/v3/playlists/{quiet_public}"),
+        Some(BOB),
+        None,
+    )
+    .await;
+    assert_eq!(public["owner_name"], Value::Null);
+
+    let (_, own) = call(&app, Method::GET, "/api/v3/playlists", Some(QUIET), None).await;
+    let own = owner_names(&own);
+    assert!(
+        own.iter()
+            .any(|(id, name)| *id == quiet_private && name.as_deref() == Some("quiet")),
+        "the owner reads their own name: {own:?}"
+    );
 }
 
 /// Sharing opens a private playlist to the chosen people and no one else.
@@ -720,7 +812,7 @@ async fn cross_user_writes_are_refused_by_the_store() {
     );
     assert!(matches!(
         bob_songs
-            .replace_entries(&id, vec![entry("Four")])
+            .rewrite_served(&id, Vec::new(), vec![entry("Four")])
             .await
             .unwrap(),
         Written::Missing
@@ -1206,7 +1298,9 @@ async fn remote_playlist_import_lands_in_the_users_playlists() {
 
 /// An album landing links the entries every playlist has for it, whoever
 /// owns the playlist, with no one opening it first: what apps read, as
-/// they never resolve sources themselves (#788).
+/// they never resolve sources themselves (#788). A playlist whose only
+/// such entry names a source it does not list (a YouTube radio save) is
+/// found too.
 #[tokio::test]
 async fn a_landing_links_every_playlist_without_a_visit() {
     use droppedneedle_catalog::collections::service::CollectionsService;
@@ -1218,13 +1312,19 @@ async fn a_landing_links_every_playlist_without_a_visit() {
         json!({"track_name": name, "artist_name": "Aurora", "album_name": "First Light",
                "album_id": album_id, "source_type": "", "track_number": track_number})
     };
+    let radio_save = |name: &str, album_id: &str, track_number: i32| {
+        let mut saved = entry(name, album_id, track_number);
+        saved["source_type"] = json!("youtube");
+        saved["track_source_id"] = json!("yt-2");
+        saved
+    };
     let mut playlists = Vec::new();
     for (user, tracks) in [
         (
             ADA,
             json!([entry("Opener", GROUP, 1), entry("Opener", MISSING, 1)]),
         ),
-        (BOB, json!([entry("Second Song", GROUP, 2)])),
+        (BOB, json!([radio_save("Second Song", GROUP, 2)])),
     ] {
         let (_, created) = call(
             &app,
@@ -1275,9 +1375,12 @@ async fn a_landing_links_every_playlist_without_a_visit() {
 /// its album is in (#759): resolving sources points it at the indexed track
 /// at its disc and track number on an album owning its release group, when
 /// the titles agree, else at the track titled the same elsewhere on that
-/// album. Entries with a source, a disagreeing title or an album the
-/// library lacks stay as they are, and a reader of a public playlist links
-/// nothing.
+/// album. An entry whose source lists none it plays from links the same
+/// way: one with an id to play it by keeps that source after the library,
+/// one without becomes the library's. Entries with a source they list, a
+/// local entry that names its file (as v2 left some, with no link), a
+/// disagreeing title or an album the library lacks stay as they are, and a
+/// reader of a public playlist links nothing.
 #[tokio::test]
 async fn resolving_sources_links_imported_entries_to_the_library() {
     const GROUP: &str = "0a0b0c0d-0001-4000-8000-000000000001";
@@ -1301,6 +1404,16 @@ async fn resolving_sources_links_imported_entries_to_the_library() {
     let mut sourced = entry("Opener", GROUP, 1);
     sourced["source_type"] = json!("youtube");
     sourced["track_source_id"] = json!("yt-1");
+    sourced["available_sources"] = json!(["youtube"]);
+    let mut unlisted = entry("Second Song", GROUP, 7);
+    unlisted["source_type"] = json!("youtube");
+    unlisted["track_source_id"] = json!("yt-2");
+    let mut unplayable = entry("Opener", GROUP, 1);
+    unplayable["source_type"] = json!("youtube");
+    unplayable["available_sources"] = json!([]);
+    let mut carried = entry("Opener", GROUP, 1);
+    carried["source_type"] = json!("local");
+    carried["track_source_id"] = json!("v2-file");
     let (status, _) = call(
         &app,
         Method::POST,
@@ -1312,10 +1425,29 @@ async fn resolving_sources_links_imported_entries_to_the_library() {
             sourced,
             entry("Opener", MISSING, 1),
             entry("Second Song", GROUP, 7),
+            unlisted,
+            unplayable,
+            carried,
         ]})),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    rig.runtime
+        .db()
+        .write(
+            droppedneedle_kernel::db::Lane::Foreground,
+            "unlink the carried entry",
+            |tx| {
+                tx.execute(
+                    "UPDATE catalog_playlist_tracks SET library_file_id = NULL \
+                     WHERE track_source_id = 'v2-file'",
+                    [],
+                )?;
+                Ok::<_, droppedneedle_kernel::db::DbError>(())
+            },
+        )
+        .await
+        .unwrap();
     let resolve = format!("/api/v3/playlists/{id}/resolve-sources");
     let one = format!("/api/v3/playlists/{id}");
     let linked = |detail: &Value| {
@@ -1362,8 +1494,109 @@ async fn resolving_sources_links_imported_entries_to_the_library() {
             ("youtube".to_owned(), None),
             (String::new(), None),
             ("local".to_owned(), Some("trk-a2".to_owned())),
+            ("youtube".to_owned(), Some("trk-a2".to_owned())),
+            ("local".to_owned(), Some("trk-a1".to_owned())),
+            ("local".to_owned(), None),
         ]
     );
+    assert_eq!(detail["tracks"][7]["track_source_id"], "v2-file");
+    let kept = &detail["tracks"][5];
+    assert_eq!(kept["track_source_id"], "yt-2", "{kept}");
+    assert_eq!(kept["available_sources"], json!(["local", "youtube"]));
+    let replaced = &detail["tracks"][6];
+    assert_eq!(replaced["track_source_id"], "trk-a1", "{replaced}");
+    assert_eq!(replaced["available_sources"], json!(["local"]));
+}
+
+/// A song whose own album the library lacks still links when the library
+/// holds its exact recording on another album: the entry plays that copy.
+/// A recording held only under a guessed match is not held, so its entry
+/// stays unlinked.
+#[tokio::test]
+async fn a_recording_held_on_another_album_links_its_song() {
+    use droppedneedle_catalog::collections::service::CollectionsService;
+    const GROUP: &str = "0a0b0c0d-0001-4000-8000-000000000001";
+    const ELSEWHERE: &str = "0a0b0c0d-0001-4000-8000-0000000000f1";
+    const HELD: &str = "0a0b0c0d-0001-4000-8000-0000000000a1";
+    const GUESSED: &str = "0a0b0c0d-0001-4000-8000-0000000000a2";
+    let rig = Rig::open().await;
+    let app = rig.app();
+    let entry = |name: &str, recording: &str| {
+        json!({"track_name": name, "artist_name": "Aurora", "album_name": "Elsewhere",
+               "album_id": ELSEWHERE, "source_type": "", "track_number": 1,
+               "recording_mbid": recording})
+    };
+    let (_, created) = call(
+        &app,
+        Method::POST,
+        "/api/v3/playlists",
+        Some(ADA),
+        Some(json!({"name": "Road Trip"})),
+    )
+    .await;
+    let one = format!("/api/v3/playlists/{}", created["id"].as_str().unwrap());
+    call(
+        &app,
+        Method::POST,
+        &format!("{one}/tracks"),
+        Some(ADA),
+        Some(json!({"tracks": [entry("Opener", HELD), entry("Aurora", GUESSED)]})),
+    )
+    .await;
+
+    rig.seed_owned_album(GROUP).await;
+    rig.runtime
+        .db()
+        .write(
+            droppedneedle_kernel::db::Lane::Foreground,
+            "seed other albums' recordings",
+            |tx| {
+                tx.execute_batch(&format!(
+                    "UPDATE local_album_external_identities SET release_mbid = 'rel-a' \
+                     WHERE local_album_id = 'alb-a'; \
+                     INSERT INTO local_track_external_identities (local_track_id, provider, \
+                     recording_mbid, decision_source, selected_at) \
+                     VALUES ('trk-a1', 'musicbrainz', '{HELD}', 'automatic', 1); \
+                     INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, \
+                     album_artist_id, grouping_source, created_at, updated_at) VALUES \
+                     ('alb-g', 'r1', 'gg', 'Elsewhere', 'elsewhere', 'art-a', 'automatic', 1, 1); \
+                     INSERT INTO local_album_external_identities (local_album_id, provider, \
+                     release_group_mbid, release_mbid, decision_source, selected_at) VALUES \
+                     ('alb-g', 'musicbrainz', '{GROUP}', 'rel-g', 'automatic', 1); \
+                     INSERT INTO local_tracks (id, local_album_id, root_id, file_path, \
+                     relative_path, path_hash, file_size_bytes, file_mtime_ns, stat_revision, \
+                     title, title_folded, album_title, album_title_folded, file_format, \
+                     availability, ingest_source, imported_at, membership_source) VALUES \
+                     ('trk-g1', 'alb-g', 'r1', '/m/g1.flac', 'g1.flac', 'hg1', 1, 1, 'sg1', \
+                     'Aurora', 'aurora', 'Elsewhere', 'elsewhere', 'flac', 'indexed', \
+                     'scan', 1, 'automatic'); \
+                     INSERT INTO local_track_external_identities (local_track_id, provider, \
+                     recording_mbid, decision_source, selected_at) \
+                     VALUES ('trk-g1', 'musicbrainz', '{GUESSED}', 'automatic', 1); \
+                     INSERT INTO library_album_match_state (local_album_id, state, reason_code, \
+                     updated_at) VALUES ('alb-g', 'unconfirmed', 'LOW_CONFIDENCE', 1);"
+                ))?;
+                Ok::<_, droppedneedle_kernel::db::DbError>(())
+            },
+        )
+        .await
+        .unwrap();
+
+    let state = rig.state();
+    let pass = || async {
+        CollectionsService::new(&state)
+            .link_library_everywhere()
+            .await
+            .unwrap()
+    };
+    assert_eq!(pass().await, 1, "the held recording links its entry");
+    let (_, detail) = call(&app, Method::GET, &one, Some(ADA), None).await;
+    assert_eq!(detail["tracks"][0]["library_file_id"], "trk-a1");
+    assert!(
+        detail["tracks"][1]["library_file_id"].is_null(),
+        "a guess holds nothing: {detail}"
+    );
+    assert_eq!(pass().await, 0, "a second pass finds nothing left to link");
 }
 
 #[tokio::test]

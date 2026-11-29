@@ -614,7 +614,7 @@ fn get(uri: &str, who: Who) -> (Request<Body>, Who) {
 // The queue journey: a user sees only their own tasks, each failure
 // carries one plain reason from the import decision, a retry clears the
 // album's blocklist and starts a successor, cancel stops it, clear removes
-// finished rows, and the blocklist stays admin only.
+// finished rows, the blocklist stays admin only and an admin clears it.
 #[tokio::test]
 async fn queue_journey_scopes_explains_retries_and_clears() {
     use droppedneedle_acquire::downloads::QUARANTINE_TTL_SECONDS;
@@ -691,6 +691,33 @@ async fn queue_journey_scopes_explains_retries_and_clears() {
     let (_, body) = send(&journal, get("/api/v3/downloads/quarantine", ADMIN)).await;
     assert_eq!(body["items"].as_array().map(Vec::len), Some(0));
 
+    journal
+        .run("test.seed", |store| {
+            let blocked = |identity: &str, album: Option<&str>| {
+                store.record_quarantine(
+                    "soulseek",
+                    identity,
+                    "download_failed",
+                    None,
+                    album,
+                    now_f64(),
+                    QUARANTINE_TTL_SECONDS,
+                )
+            };
+            blocked("peer/b.flac", Some("rg-2"))?;
+            blocked("peer/c.flac", None)
+        })
+        .await
+        .unwrap();
+    let clear = "/api/v3/downloads/quarantine/clear";
+    let (status, _) = send(&journal, post(clear, USER)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = send(&journal, post(clear, ADMIN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cleared"], 2, "every entry, whatever its album");
+    let (_, body) = send(&journal, get("/api/v3/downloads/quarantine", ADMIN)).await;
+    assert_eq!(body["items"].as_array().map(Vec::len), Some(0));
+
     let uri = format!("/api/v3/downloads/tasks/{successor}/cancel");
     let (status, _) = send(&journal, post(&uri, USER)).await;
     assert_eq!(status, StatusCode::OK);
@@ -701,6 +728,104 @@ async fn queue_journey_scopes_explains_retries_and_clears() {
     let (_, body) = send(&journal, get("/api/v3/downloads/activity-summary", USER)).await;
     assert_eq!(body["failed_count"], 1);
     assert_eq!(body["active_count"], 0);
+}
+
+// A settled task's file counts say what landed, not what the last poll
+// saw: the files imported, out of those plus what is still missing.
+// A task that imported nothing keeps its poll's counts.
+#[tokio::test]
+async fn a_settled_task_counts_what_landed() {
+    use droppedneedle_acquire::downloads::landing_rows::{ImportDecisionRow, ImportOutcome};
+    use droppedneedle_acquire::downloads::queue_rows::ProgressColumns;
+
+    let db = AcquireDb::scratch().unwrap();
+    db.add_user("u-ada", "Ada", "user").await.unwrap();
+    let journal = Arc::new(Journal::new(db, quiet_ticks()));
+    journal
+        .run("test.seed", |store| {
+            let now = now_f64();
+            for (id, album) in [("c-short", "rg-1"), ("c-whole", "rg-2"), ("c-none", "rg-3")] {
+                let row = NewTask {
+                    release_group_mbid: album.to_owned(),
+                    ..task(id)
+                };
+                store.insert_task(&row, now)?;
+                store.transition_task(id, TaskStatus::Downloading, now, None)?;
+                // The last poll saw the first file still queued.
+                let poll = ProgressColumns {
+                    files_total: 1,
+                    ..Default::default()
+                };
+                store.record_progress(id, &poll, now)?;
+            }
+            let landed = |id: &str, outcome, imported, missing: &str| {
+                store.record_import_decision(&ImportDecisionRow {
+                    task_id: id.to_owned(),
+                    outcome,
+                    files_imported: imported,
+                    checks_json: "[]".to_owned(),
+                    missing_positions: missing.to_owned(),
+                    decided_at: now,
+                    ..Default::default()
+                })
+            };
+            landed(
+                "c-short",
+                ImportOutcome::Partial,
+                12,
+                "[[1,13],[1,14],[1,15]]",
+            )?;
+            landed("c-short", ImportOutcome::Partial, 2, "[[1,15]]")?;
+            landed("c-whole", ImportOutcome::Imported, 10, "[]")?;
+            landed("c-none", ImportOutcome::Held, 0, "[]")?;
+            store.transition_task("c-short", TaskStatus::Partial, now, None)?;
+            store.transition_task("c-whole", TaskStatus::Completed, now, None)?;
+            store.transition_task("c-none", TaskStatus::Completed, now, None)
+        })
+        .await
+        .unwrap();
+
+    let (status, body) = send(&journal, get("/api/v3/downloads/tasks", USER)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let counts = |id: &str| {
+        let item = body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == id)
+            .unwrap();
+        (item["files_completed"].clone(), item["files_total"].clone())
+    };
+    assert_eq!(
+        counts("c-short"),
+        (json!(14), json!(15)),
+        "both landings, one missing"
+    );
+    assert_eq!(counts("c-whole"), (json!(10), json!(10)));
+    assert_eq!(
+        counts("c-none"),
+        (json!(0), json!(1)),
+        "the poll's counts stay"
+    );
+
+    // Importing the held rest by hand makes the album whole.
+    journal
+        .run("test.seed", |store| {
+            store.complete_after_manual_import("c-short", now_f64())
+        })
+        .await
+        .unwrap();
+    let (_, body) = send(&journal, get("/api/v3/downloads/tasks", USER)).await;
+    let short = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "c-short")
+        .unwrap();
+    assert_eq!(
+        (&short["files_completed"], &short["files_total"]),
+        (&json!(15), &json!(15))
+    );
 }
 
 // A long write on the lane does not hold up the journal's reads: startup
@@ -1207,6 +1332,7 @@ async fn a_redirected_edition_keeps_its_plan_for_later_targets() {
             artist: "artist".to_owned(),
             various_artists: false,
             year: Some(1994),
+            barcode: None,
             tracks: (1..=3)
                 .map(|position| AlbumTrack {
                     disc: 1,
@@ -1215,6 +1341,7 @@ async fn a_redirected_edition_keeps_its_plan_for_later_targets() {
                     duration_seconds: Some(200.0),
                     recording_mbid: format!("rec-{position}"),
                     release_track_mbid: format!("rt-{position}"),
+                    isrcs: Vec::new(),
                 })
                 .collect(),
         },
@@ -1335,10 +1462,10 @@ fn page_catalog(
             listening,
         ),
         LocalCatalog::new(db.clone()),
-        crate::common::bundles::quiet_page_sources(crate::common::bundles::cover_warm_at(
+        crate::common::bundles::quiet_page_sources(
             db,
             Arc::new(droppedneedle_kernel::clock::SystemClock),
-        )),
+        ),
     )
 }
 
@@ -1398,6 +1525,7 @@ impl droppedneedle_acquire::target::lookup::AlbumLookup for PageTracks {
                 artist: "artist".to_owned(),
                 various_artists: false,
                 year: Some(1994),
+                barcode: None,
                 tracks: (1..=3)
                     .map(|position| AlbumTrack {
                         disc: 1,
@@ -1406,6 +1534,7 @@ impl droppedneedle_acquire::target::lookup::AlbumLookup for PageTracks {
                         duration_seconds: Some(200.0),
                         recording_mbid: format!("rec-{position}"),
                         release_track_mbid: format!("rt-{position}"),
+                        isrcs: Vec::new(),
                     })
                     .collect(),
             }))
@@ -1609,4 +1738,152 @@ async fn a_track_ask_for_a_song_the_library_holds_is_settled() {
         )
     );
     assert_ne!(state("t-other").1.as_deref(), Some("already_in_library"));
+}
+
+/// Clearing finished tasks removes their `complete` download attempts while
+/// preserving attempts with open cleanup debt, and acquire operational
+/// retention prunes orphaned `complete` attempts, >180d feed rows, and >180d
+/// settled drop-import jobs without touching active or held work.
+#[tokio::test]
+async fn clear_finished_and_retention_clean_attempts_feed_and_drop_jobs() {
+    use droppedneedle_acquire::flows::retention::{RETENTION_DAYS, prune_operational_history};
+
+    const DAY_MS: i64 = 86_400_000;
+    let now_secs: i64 = 1_800_000_000;
+    let now_ms: i64 = now_secs * 1_000;
+    let old_ms: i64 = now_ms - (RETENTION_DAYS + 5) * DAY_MS;
+    let recent_ms: i64 = now_ms - (RETENTION_DAYS - 5) * DAY_MS;
+
+    let journal = journal().await;
+    journal
+        .run("test.seed_done", |store| {
+            let now = now_f64();
+            store.insert_task(&task("t-done"), now)?;
+            store.transition_task("t-done", TaskStatus::Completed, now, None)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let db = journal.db();
+    let seed_attempt = move |id: &str, task_id: &str, state: &str| {
+        format!(
+            "INSERT INTO download_attempts
+             (id, task_id, source, candidate_index, handle_json, state, created_at, updated_at)
+             VALUES ('{id}', '{task_id}', 'soulseek', 0, '{{}}', '{state}', {old_ms}, {old_ms});"
+        )
+    };
+    db.write("seed.attempts_and_retention", move |tx| {
+        tx.execute_batch(&format!(
+            "INSERT OR IGNORE INTO auth_users (id, display_name, created_at)
+               VALUES ('u-1', 'User', 1);
+             {}{}{}
+             INSERT INTO acquire_new_release_feed
+               (release_group_mbid_lower, release_group_mbid, artist_mbid_lower, artist_name,
+                title, discovered_at)
+             VALUES
+               ('rg-old', 'rg-old', 'ar-1', 'Band', 'Old', {old_ms}),
+               ('rg-new', 'rg-new', 'ar-1', 'Band', 'New', {recent_ms});
+             INSERT INTO drop_import_jobs
+               (id, user_id, status, created_at, upload_name, staging_dir)
+             VALUES
+               ('dj-old-done', 'u-1', 'completed', {old_ms}, 'a.zip', '/tmp/a'),
+               ('dj-old-held', 'u-1', 'completed', {old_ms}, 'b.zip', '/tmp/b'),
+               ('dj-old-live', 'u-1', 'processing', {old_ms}, 'c.zip', '/tmp/c'),
+               ('dj-recent', 'u-1', 'completed', {recent_ms}, 'd.zip', '/tmp/d');
+             INSERT INTO drop_import_items
+               (id, job_id, folder_name, status, updated_at)
+             VALUES
+               (101, 'dj-old-done', 'a', 'imported', {old_ms}),
+               (102, 'dj-old-held', 'b', 'needs_review', {old_ms}),
+               (103, 'dj-old-live', 'c', 'processing', {old_ms}),
+               (104, 'dj-recent', 'd', 'imported', {recent_ms});
+             INSERT INTO acquire_held_entries
+               (id, user_id, origin, group_key, drop_item_id, state, created_at, expires_at)
+             VALUES
+               (201, 'u-1', 'upload', 'g-held', 102, 'held', {old_ms}, {now_ms});",
+            // On completed task `t-done`: one complete attempt (deleted on clear)
+            // and one with open cleanup debt (must survive clear).
+            seed_attempt("att-done-clear", "t-done", "complete"),
+            seed_attempt("att-debt-keep", "t-done", "cleanup_pending"),
+            // On live task `t-live`: complete attempt must survive both clear & retention.
+            seed_attempt("att-live-keep", "t-live", "complete"),
+        ))?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Clear finished tasks (`t-done` is completed).
+    let cleared = journal
+        .run("test.clear", |store| store.clear_finished(None))
+        .await
+        .unwrap();
+    assert_eq!(cleared, 1);
+    let remaining_after_clear: Vec<String> = db
+        .db()
+        .read("read.attempts", |c| {
+            let mut stmt = c.prepare("SELECT id FROM download_attempts ORDER BY id")?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok::<_, droppedneedle_kernel::db::DbError>(rows)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        remaining_after_clear,
+        vec!["att-debt-keep", "att-live-keep", "t-linked-a0"]
+    );
+
+    // Seed pre-existing orphans (no parent task): complete is swept by
+    // retention, needs_attention stays.
+    db.write("seed.orphans", move |tx| {
+        tx.execute_batch(&format!(
+            "{}{}",
+            seed_attempt("att-orphan-done", "t-gone", "complete"),
+            seed_attempt("att-orphan-attn", "t-gone", "needs_attention"),
+        ))?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Retention sweep prunes orphaned `complete` attempts, old feed rows, and
+    // old terminal non-held drop-import jobs.
+    let report = prune_operational_history(db, now_secs).await.unwrap();
+    assert_eq!(report.orphaned_download_attempts, 1);
+    assert_eq!(report.new_release_feed, 1);
+    assert_eq!(report.drop_import_jobs, 1);
+
+    let (attempts, feed, jobs, items): (Vec<String>, Vec<String>, Vec<String>, i64) = db
+        .db()
+        .read("verify.acquire.retention", |c| {
+            let list = |sql: &str| -> rusqlite::Result<Vec<String>> {
+                let mut stmt = c.prepare(sql)?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            };
+            Ok::<_, droppedneedle_kernel::db::DbError>((
+                list("SELECT id FROM download_attempts ORDER BY id")?,
+                list("SELECT release_group_mbid_lower FROM acquire_new_release_feed ORDER BY 1")?,
+                list("SELECT id FROM drop_import_jobs ORDER BY id")?,
+                c.query_row("SELECT COUNT(*) FROM drop_import_items", [], |r| r.get(0))?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        attempts,
+        vec![
+            "att-debt-keep",
+            "att-live-keep",
+            "att-orphan-attn",
+            "t-linked-a0"
+        ]
+    );
+    assert_eq!(feed, vec!["rg-new"]);
+    assert_eq!(jobs, vec!["dj-old-held", "dj-old-live", "dj-recent"]);
+    assert_eq!(items, 3);
 }

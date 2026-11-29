@@ -21,6 +21,7 @@ mod access;
 mod acquisition;
 mod appearance;
 // Fork: live playlist folders.
+mod backups;
 mod fork_playlist_folders;
 mod library;
 mod listening;
@@ -31,6 +32,7 @@ mod plugins;
 pub use access::*;
 pub use acquisition::*;
 pub use appearance::*;
+pub use backups::*;
 pub use fork_playlist_folders::*;
 pub use library::*;
 pub use listening::*;

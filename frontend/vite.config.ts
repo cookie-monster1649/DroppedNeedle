@@ -3,18 +3,46 @@ import { playwright } from '@vitest/browser-playwright';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { defineConfig } from 'vitest/config';
 
-// `$env/dynamic/public` reads an SSR-injected global absent in the chromium test env and throws on import; alias to an empty-env stub so component tests can load
+// Browser specs read an empty public env, so a PUBLIC_API_URL set where they run cannot point their API URLs elsewhere
 const envPublicStub = fileURLToPath(new URL('./src/lib/test/env-public-stub.ts', import.meta.url));
+
+function manualChunks(id: string): string | undefined {
+	const path = id.replace(/\\/g, '/');
+	if (path.includes('/node_modules/lucide-svelte/')) return 'icons';
+	if (
+		path.includes('/node_modules/@tanstack/') &&
+		!path.includes('/node_modules/@tanstack/svelte-query-devtools')
+	) {
+		return 'query';
+	}
+	if (path.includes('/node_modules/svelte/')) return 'svelte';
+	if (
+		path.includes('/src/lib/media/') ||
+		path.includes('/src/lib/utils/') ||
+		path.includes('/src/lib/stores/') ||
+		path.includes('/src/lib/queries/')
+	) {
+		return 'core';
+	}
+	return undefined;
+}
 
 export default defineConfig({
 	plugins: [sveltekit()],
+	build: {
+		rollupOptions: {
+			output: {
+				manualChunks
+			}
+		}
+	},
 	test: {
 		expect: { requireAssertions: true },
 		projects: [
 			{
 				extends: true,
 				resolve: {
-					alias: { '$env/dynamic/public': envPublicStub }
+					alias: { '$env/static/public': envPublicStub }
 				},
 				test: {
 					name: 'client',
