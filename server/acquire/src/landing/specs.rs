@@ -193,6 +193,34 @@ pub struct QualityPolicy {
     pub held_tier: Option<String>,
 }
 
+impl QualityPolicy {
+    /// Fork: drop every recipe entry above `cap` and lower the band's
+    /// ceiling to match. Left as is when the cap is not below the ceiling or
+    /// would leave no entry (warned).
+    pub fn cap_for_upgrade(&mut self, cap: &str) {
+        use droppedneedle_kernel::runtime_config::sections::{recipe_within, tier_rank};
+        let (Some(cap_rank), Some(max_rank)) = (tier_rank(cap), tier_rank(&self.quality_max))
+        else {
+            return;
+        };
+        if cap_rank >= max_rank {
+            return;
+        }
+        let Some(recipe) = recipe_within(&self.quality_recipe, cap) else {
+            tracing::warn!(
+                cap,
+                "upgrade_quality_max leaves no recipe entry; using the full recipe"
+            );
+            return;
+        };
+        self.quality_recipe = recipe;
+        cap.clone_into(&mut self.quality_max);
+        if tier_rank(&self.quality_min).is_some_and(|min| min > cap_rank) {
+            cap.clone_into(&mut self.quality_min);
+        }
+    }
+}
+
 impl Default for QualityPolicy {
     fn default() -> Self {
         Self {
@@ -2068,5 +2096,27 @@ mod tests {
                 "{name} in {folder}/{stem}"
             );
         }
+    }
+
+    /// Fork: the landing check an upgrade runs against no longer lists
+    /// FLAC once upgrade_quality_max is mp3_320; a request's still does.
+    #[test]
+    fn upgrade_landing_policy_drops_flac_under_the_cap() {
+        let saved = recipe_for_range("mp3_320", "lossless", &[]);
+        let request = QualityPolicy {
+            quality_min: "mp3_320".to_owned(),
+            quality_max: "lossless".to_owned(),
+            quality_recipe: saved.clone(),
+            held_tier: None,
+        };
+        let mut upgrade = request.clone();
+        upgrade.cap_for_upgrade("mp3_320");
+        assert!(names_format(&request.quality_recipe, "flac"));
+        assert!(!names_format(&upgrade.quality_recipe, "flac"));
+        assert!(names_format(&upgrade.quality_recipe, "mp3"));
+        assert_eq!(upgrade.quality_max, "mp3_320");
+        let mut open = request.clone();
+        open.cap_for_upgrade("lossless");
+        assert_eq!(open.quality_recipe, saved);
     }
 }

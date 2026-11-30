@@ -15917,6 +15917,12 @@ export interface components {
              */
             upgrade_allowed: boolean;
             /**
+             * @description Best tier an upgrade download may take; recipe entries above it are
+             *     skipped for upgrades. Requests keep the full recipe.
+             * @default lossless
+             */
+            upgrade_quality_max: string;
+            /**
              * Format: int64
              * @description Usenet retention in days (0 unknown).
              * @default 0

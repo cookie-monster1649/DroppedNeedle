@@ -5,10 +5,11 @@
 //! The band and the recipe are the gate at the pick, so a folder the landing
 //! would refuse or hold is never fetched. The recipe orders what is left.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use droppedneedle_kernel::runtime_config::sections::{
-    DownloadPolicy as SavedPolicy, QualityRecipeEntry,
+    DownloadPolicy as SavedPolicy, QualityRecipeEntry, recipe_within, tier_rank,
 };
 
 use crate::landing::quality::{RecipeFit, in_range, recipe_fit, tier_for};
@@ -39,6 +40,8 @@ pub struct DownloadPolicy {
     pub quality_max: String,
     /// The saved recipe, earlier entries preferred.
     pub quality_recipe: Vec<QualityRecipeEntry>,
+    /// Fork: best tier an upgrade download may take.
+    pub upgrade_quality_max: String,
     /// Search window handed to slskd per query rung.
     pub search_timeout: Duration,
     /// Extra poll time past the search window: slskd fills
@@ -64,10 +67,41 @@ impl DownloadPolicy {
             quality_min: saved.quality_min.clone(),
             quality_max: saved.quality_max.clone(),
             quality_recipe: saved.quality_recipe.clone(),
+            upgrade_quality_max: saved.upgrade_quality_max.clone(),
             search_timeout: Duration::from_secs(12),
             completion_grace: Duration::from_secs(30),
             poll_interval: Duration::from_millis(500),
         }
+    }
+
+    /// Fork: the rules one task works to. An upgrade drops every recipe
+    /// entry above `upgrade_quality_max` and lowers the band's ceiling to
+    /// match; any other task keeps the rules as saved.
+    #[must_use]
+    pub fn for_task(&self, upgrade: bool) -> Cow<'_, Self> {
+        let (Some(cap), Some(max)) = (
+            tier_rank(&self.upgrade_quality_max),
+            tier_rank(&self.quality_max),
+        ) else {
+            return Cow::Borrowed(self);
+        };
+        if !upgrade || cap >= max {
+            return Cow::Borrowed(self);
+        }
+        let Some(recipe) = recipe_within(&self.quality_recipe, &self.upgrade_quality_max) else {
+            tracing::warn!(
+                cap = %self.upgrade_quality_max,
+                "upgrade_quality_max leaves no recipe entry; using the full recipe"
+            );
+            return Cow::Borrowed(self);
+        };
+        let mut out = self.clone();
+        out.quality_recipe = recipe;
+        out.quality_max.clone_from(&self.upgrade_quality_max);
+        if tier_rank(&out.quality_min).is_some_and(|min| min > cap) {
+            out.quality_min.clone_from(&self.upgrade_quality_max);
+        }
+        Cow::Owned(out)
     }
 
     /// Whether `tier` sits inside the band, as the landing checks it.

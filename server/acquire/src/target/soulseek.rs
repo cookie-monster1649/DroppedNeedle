@@ -59,10 +59,12 @@ fn miss(
 }
 
 /// Search and pick. `keep` drops hits that may not be tried again
-/// (quarantined files, peers this task already tried).
+/// (quarantined files, peers this task already tried). Fork: `upgrade`
+/// holds the pick to the recipe capped at `upgrade_quality_max`.
 pub async fn choose<H: SlskdHttp>(
     repo: &SlskdRepository<H>,
     target: &SearchTarget,
+    upgrade: bool,
     keep: impl Fn(&SearchResult) -> bool,
 ) -> Result<SoulseekChoice, SoulseekMiss> {
     let request = RankRequest {
@@ -71,7 +73,8 @@ pub async fn choose<H: SlskdHttp>(
         single_track: target.track.is_some(),
         release_preferred: target.release_preferred,
     };
-    let policy = repo.policy();
+    let policy = repo.policy().for_task(upgrade);
+    let policy = policy.as_ref();
     let mut hits: Vec<SearchResult> = Vec::new();
     if target.has_album() {
         hits = repo

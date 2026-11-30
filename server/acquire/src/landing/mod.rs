@@ -467,6 +467,11 @@ impl LandingService {
             quality_recipe: settings.quality_recipe.clone(),
             held_tier: None,
         };
+        // Fork: an upgrade is judged against the recipe capped at
+        // upgrade_quality_max, so a FLAC landing is not kept for it.
+        if target.origin == "upgrade" {
+            policy.cap_for_upgrade(&settings.upgrade_quality_max);
+        }
         if target.origin == "upgrade" && !target.release_group_mbid.is_empty() {
             policy.held_tier = library
                 .held_tier(&target.release_group_mbid, target.planned_album_id())

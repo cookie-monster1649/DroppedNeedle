@@ -1107,7 +1107,7 @@ async fn album_search_finds_the_same_title_with_different_punctuation() {
         tracklist_unread: false,
     };
 
-    let result = choose(&repository(&mock), &target, |_| true).await;
+    let result = choose(&repository(&mock), &target, false, |_| true).await;
     let queries = mock.search_texts();
     let choice = result.unwrap_or_else(|reason| panic!("{reason:?}; queries: {queries:?}"));
     assert_eq!(choice.pick.coverage, 2);
