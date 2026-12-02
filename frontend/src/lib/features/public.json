@@ -111,6 +111,7 @@
 		"components/RecycleBinFolderAccept.svelte",
 		"components/RecycledRemovals.svelte",
 		"components/ScriptWorkbench.svelte",
+		"components/SingleAlbumOrganizeModal.svelte",
 		"queries/DuplicateQueries.svelte.ts",
 		"queries/LibraryActivityQueries.svelte.ts",
 		"queries/LibraryManagementMutations.svelte.ts",
@@ -160,6 +161,7 @@
 		"queries/ConnectionsMutations.svelte.ts",
 		"queries/ConnectionsQuery.svelte.ts",
 		"queries/connect-apps.svelte.ts",
+		"queries/listening-history.svelte.ts",
 		"queries/scrobble-preferences.svelte.ts"
 	],
 	"remote-library": [
@@ -183,10 +185,13 @@
 	],
 	"settings": [
 		"components/qualityTiers.ts",
+		"components/soundAnalysisStatus.ts",
 		"queries/AdvancedSettingsReads.svelte.ts",
+		"queries/SectionSettingsQueries.svelte.ts",
 		"queries/musicbrainz/types.ts",
 		"queries/plex.svelte.ts",
-		"queries/plugins/PluginSourceQueries.svelte.ts"
+		"queries/plugins/PluginSourceQueries.svelte.ts",
+		"queries/section-prefs.svelte.ts"
 	],
 	"spotify": [
 		"components/LikedSongsCard.svelte",

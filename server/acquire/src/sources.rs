@@ -25,6 +25,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 
@@ -92,9 +93,12 @@ fn sab_error(error: SabnzbdError) -> SourceError {
         | SabnzbdError::NzbTooLarge => {
             SourceError::rejected(Reason::DownloadFailed, error.to_string())
         }
+        SabnzbdError::NzbPaced { retry_after } => SourceError::Paced {
+            detail: error.to_string(),
+            retry_after,
+        },
         SabnzbdError::Api(_)
         | SabnzbdError::NzbRefused { .. }
-        | SabnzbdError::NzbPaced { .. }
         | SabnzbdError::AmbiguousIdentity
         | SabnzbdError::HostNotWhitelisted => SourceError::Unavailable(error.to_string()),
     }
@@ -109,10 +113,13 @@ fn nzbget_error(error: NzbgetError) -> SourceError {
         | NzbgetError::NzbTooLarge => {
             SourceError::rejected(Reason::DownloadFailed, error.to_string())
         }
-        NzbgetError::Api(_)
-        | NzbgetError::NzbRefused { .. }
-        | NzbgetError::NzbPaced { .. }
-        | NzbgetError::AmbiguousIdentity => SourceError::Unavailable(error.to_string()),
+        NzbgetError::NzbPaced { retry_after } => SourceError::Paced {
+            detail: error.to_string(),
+            retry_after,
+        },
+        NzbgetError::Api(_) | NzbgetError::NzbRefused { .. } | NzbgetError::AmbiguousIdentity => {
+            SourceError::Unavailable(error.to_string())
+        }
     }
 }
 
@@ -451,6 +458,139 @@ impl SlskdSource {
     async fn discard_records(&self, handle: &SourceHandle) -> Result<bool, SourceError> {
         let repo_handle =
             super::slskd::repository::TaskHandle::new(&handle.username, handle.filenames.clone());
+        if handle.filenames.is_empty() {
+            return self
+                .repo
+                .discard_client_artifacts(&repo_handle)
+                .await
+                .map_err(client_error);
+        }
+
+        let status = self
+            .repo
+            .get_status(&repo_handle)
+            .await
+            .map_err(client_error)?;
+        if status.has_active_transfer {
+            self.repo
+                .abort_active(&repo_handle)
+                .await
+                .map_err(client_error)?;
+        }
+        if status.matched_transfers > 0 && status.succeeded_filenames.is_empty() {
+            return self
+                .repo
+                .discard_client_artifacts(&repo_handle)
+                .await
+                .map_err(client_error);
+        }
+
+        let downloads_folder = self.repo.downloads_folder().clone();
+        let username = handle.username.clone();
+        let succeeded_only = (status.matched_transfers > 0 && !status.has_active_transfer)
+            .then_some(status.succeeded_filenames.as_slice());
+        let files = slskd_cleanup_files(handle, succeeded_only);
+
+        let removed = tokio::task::spawn_blocking(move || -> Result<(), std::io::Error> {
+            let real_mount = match downloads_folder.resolve() {
+                Ok(real) => real,
+                Err(crate::landing::confine::FolderFault::Unresolved) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "slskd downloads folder could not be resolved",
+                    ));
+                }
+                Err(crate::landing::confine::FolderFault::Link) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "slskd downloads subfolder is a symbolic link",
+                    ));
+                }
+            };
+            let locator = super::slskd::Locator::new(downloads_folder.clone(), None);
+            let mounts = [downloads_folder];
+            let folders = [real_mount.clone()];
+            let mut parents: HashSet<PathBuf> = HashSet::new();
+
+            for (filename, size) in &files {
+                let Some(located) = locator.locate_for_removal(&username, filename, *size)? else {
+                    continue;
+                };
+                let crate::landing::confine::Place::Inside(resolved) =
+                    crate::landing::confine::place(&located, &mounts)
+                else {
+                    continue;
+                };
+                let expected_size = size.and_then(|bytes| u64::try_from(bytes).ok());
+                if crate::landing::confine::remove_beneath_if_size(
+                    &folders,
+                    &resolved,
+                    expected_size,
+                )? && let Some(parent) = resolved.parent()
+                {
+                    parents.insert(parent.to_path_buf());
+                }
+            }
+
+            let mut parent_dirs: Vec<PathBuf> = parents.into_iter().collect();
+            parent_dirs.sort_by(|left, right| {
+                right
+                    .components()
+                    .count()
+                    .cmp(&left.components().count())
+                    .then_with(|| left.cmp(right))
+            });
+            for parent in parent_dirs {
+                let mut current = parent;
+                for _ in 0..3 {
+                    if current == real_mount || !current.starts_with(&real_mount) {
+                        break;
+                    }
+                    match crate::landing::confine::remove_dir_beneath(&folders, &current) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                                || matches!(
+                                    error.raw_os_error(),
+                                    Some(libc::ENOTEMPTY | libc::EEXIST)
+                                ) =>
+                        {
+                            break;
+                        }
+                        Err(error) => {
+                            tracing::debug!(
+                                path = %current.display(),
+                                %error,
+                                "could not remove empty slskd parent folder"
+                            );
+                            break;
+                        }
+                    }
+                    let Some(next) = current.parent() else {
+                        break;
+                    };
+                    current = next.to_path_buf();
+                }
+            }
+            Ok(())
+        })
+        .await;
+
+        match removed {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                return Err(SourceError::LocalFault(format!(
+                    "failed to remove completed slskd files: {error}"
+                )));
+            }
+            Err(error) => {
+                return Err(SourceError::LocalFault(format!(
+                    "slskd file cleanup task failed: {error}"
+                )));
+            }
+        }
+
         self.repo
             .discard_client_artifacts(&repo_handle)
             .await
@@ -507,6 +647,61 @@ impl DownloadSource for SlskdSource {
     }
 }
 
+/// Build the deduplicated `(filename, positive_size)` list to clean up from
+/// disk for a slskd handle. When `succeeded_only` is provided (a non-active
+/// batch whose transfers are still present in slskd), only files confirmed as
+/// succeeded are kept so never-downloaded files in a partial batch are never
+/// hunted on disk.
+fn slskd_cleanup_files(
+    handle: &SourceHandle,
+    succeeded_only: Option<&[String]>,
+) -> Vec<(String, Option<i64>)> {
+    use unicode_normalization::UnicodeNormalization as _;
+
+    let exact_key = |value: &str| value.replace('\\', "/");
+    let nfc_key = |value: &str| exact_key(value).nfc().collect::<String>();
+
+    let mut deduped: Vec<(String, Option<i64>)> = Vec::new();
+    let mut index_by_name: HashMap<String, usize> = HashMap::new();
+    for (index, filename) in handle.filenames.iter().enumerate() {
+        let size = handle.sizes.get(index).copied().filter(|size| *size > 0);
+        if let Some(&existing) = index_by_name.get(filename) {
+            if deduped[existing].1.is_none() && size.is_some() {
+                deduped[existing].1 = size;
+            }
+        } else {
+            index_by_name.insert(filename.clone(), deduped.len());
+            deduped.push((filename.clone(), size));
+        }
+    }
+
+    let Some(succeeded) = succeeded_only else {
+        return deduped;
+    };
+    let succeeded_exact: HashSet<String> = succeeded.iter().map(|name| exact_key(name)).collect();
+    let mut succeeded_nfc: HashMap<String, HashSet<String>> = HashMap::new();
+    for name in succeeded {
+        let exact = exact_key(name);
+        succeeded_nfc
+            .entry(nfc_key(name))
+            .or_default()
+            .insert(exact);
+    }
+
+    deduped
+        .into_iter()
+        .filter(|(filename, _)| {
+            let exact = exact_key(filename);
+            if succeeded_exact.contains(&exact) {
+                return true;
+            }
+            succeeded_nfc
+                .get(&nfc_key(filename))
+                .is_some_and(|spellings| spellings.len() == 1)
+        })
+        .collect()
+}
+
 /// The queue's correlation handle for one journaled handle.
 fn queue_handle(handle: &SourceHandle) -> super::usenet::sabnzbd::TaskHandle {
     super::usenet::sabnzbd::TaskHandle {
@@ -514,6 +709,32 @@ fn queue_handle(handle: &SourceHandle) -> super::usenet::sabnzbd::TaskHandle {
         job_name: handle.job_name.clone(),
         nzo_id: handle.nzo_id.clone(),
     }
+}
+
+/// Whether `dir_name` is a DroppedNeedle job folder matching `job_name`.
+///
+/// Matches `job_name` exactly or `<job_name>.<positive-digits>` (SABnzbd
+/// collision suffix), requiring a `droppedneedle-` prefix. When `job_name`
+/// is empty, falls back to the strict `droppedneedle-<32hex>-<n>` shape.
+fn matches_job_folder(dir_name: &str, job_name: &str) -> bool {
+    if job_name.is_empty() {
+        return super::downloads::orphans::job_name_parts(dir_name).is_some();
+    }
+    if !job_name.starts_with("droppedneedle-") || job_name == "droppedneedle-" {
+        return false;
+    }
+    if dir_name == job_name {
+        return true;
+    }
+    let Some(suffix) = dir_name
+        .strip_prefix(job_name)
+        .and_then(|rest| rest.strip_prefix('.'))
+    else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+        && suffix.bytes().any(|b| b != b'0')
 }
 
 /// The Usenet download clients (SABnzbd and NZBGet) plus the indexers they
@@ -632,19 +853,20 @@ impl UsenetSource {
         refusal
     }
 
-    /// The best release for a task that is neither blocklisted nor already
-    /// tried by it. Usenet has no folder search, so a single track is
-    /// fetched as part of an album release; only when every album release
-    /// is used up does the walk go on to releases found for the track
-    /// alone, with the reason recorded. Nothing to take answers why:
-    /// [`Reason::NothingAllowed`] when the settings refused what was listed.
+    /// The best releases for a task that are neither blocklisted nor
+    /// already tried, in preference order. Usenet has no folder search, so
+    /// a single track is fetched as part of an album release; only when
+    /// every album release is used up does the walk go on to releases
+    /// found for the track alone, with the reason recorded. Nothing to
+    /// take answers why: [`Reason::NothingAllowed`] when the settings
+    /// refused what was listed.
     async fn pick(
         &self,
         task: &TaskRow,
         target: &SearchTarget,
         blocked: &Blocklist,
         tried: &HashSet<String>,
-    ) -> Result<IndexerResult, Reason> {
+    ) -> Result<Vec<IndexerResult>, Reason> {
         // Fork: an upgrade is judged against the capped recipe and band.
         let policy = self.policy.for_task(task.origin == DispatchOrigin::Upgrade);
         let usable = |hit: &IndexerResult| {
@@ -657,8 +879,9 @@ impl UsenetSource {
             (Vec::new(), Vec::new())
         };
         let album_count = albums.len();
-        if let Some(pick) = albums.into_iter().find(usable) {
-            return Ok(pick);
+        let albums: Vec<IndexerResult> = albums.into_iter().filter(usable).collect();
+        if !albums.is_empty() {
+            return Ok(albums);
         }
         let miss = |refused: &[IndexerResult]| {
             if refused.iter().any(usable) {
@@ -680,16 +903,25 @@ impl UsenetSource {
             )
             .await;
         refused.extend(more_refused);
-        let Some(lone) = found.into_iter().find(usable) else {
+        let found: Vec<IndexerResult> = found.into_iter().filter(usable).collect();
+        if found.is_empty() {
             return Err(miss(&refused));
-        };
+        }
         let reason = match (track.no_album, album_count) {
             (Some(reason), _) => reason,
             (None, 0) => TrackReason::NoAlbumRelease,
             (None, _) => TrackReason::AlbumReleasesExhausted,
         };
         self.targets.record_lone_track(task, reason);
-        Ok(lone)
+        Ok(found)
+    }
+
+    /// The shortest grab wait any configured indexer asks for right now.
+    fn indexer_wait(&self) -> Option<Duration> {
+        self.indexers
+            .iter()
+            .filter_map(|indexer| indexer.grab_wait())
+            .min()
     }
 }
 
@@ -813,7 +1045,7 @@ impl UsenetSource {
                 return Ok(SourceHandle {
                     job_name,
                     nzo_id,
-                    pinned: matches!(pin, Some(Pin::Release { .. })),
+                    pinned: matches!(&pin, Some(Pin::Release { .. })),
                     ..SourceHandle::new(SourceTag::Usenet)
                 });
             }
@@ -828,53 +1060,102 @@ impl UsenetSource {
         }
         let target = resolve_target(&self.targets, &task).await?;
         let blocked = blocklist(&self.journal, &SourceTag::Usenet).await?;
-        let pinned_pick = matches!(pin, Some(Pin::Release { .. }));
-        let pick = match pin {
-            // The release a person picked, found again by its identity (even
-            // outside the download settings: they judged it): the NZB link
-            // is never stored.
-            Some(Pin::Release { identity }) => self
-                .unblocked_albums(&target, &blocked, RequestPriority::BackgroundSync)
-                .await
-                .into_iter()
-                .find(|hit| usenet_identity(&hit.usenet.title, hit.usenet.size_bytes) == identity)
-                .ok_or_else(|| {
-                    SourceError::rejected(
-                        Reason::NoSource,
-                        "The Usenet release you picked is no longer listed by your indexers.",
-                    )
-                })?,
-            _ => {
-                let tried = tried_releases(&self.journal, task_id, &SourceTag::Usenet).await?;
-                self.pick(&task, &target, &automatic, &tried)
-                    .await
-                    .map_err(|reason| {
-                        SourceError::rejected(
-                            reason,
-                            format!("usenet has no candidate {candidate_index} for {task_id}"),
-                        )
-                    })?
-            }
-        };
         let category = self
             .category
             .as_deref()
             .filter(|cat| !cat.is_empty() && *cat != "*");
+        // The release a person picked, found again by its identity (even
+        // outside the download settings: they judged it): the NZB link is
+        // never stored. A paced grab waits for that release; another one is
+        // never fetched behind the person's back.
+        if let Some(Pin::Release { identity }) = &pin {
+            let found = self
+                .unblocked_albums(&target, &blocked, RequestPriority::BackgroundSync)
+                .await
+                .into_iter()
+                .find(|hit| usenet_identity(&hit.usenet.title, hit.usenet.size_bytes) == *identity);
+            let Some(pick) = found else {
+                // A capped indexer lists nothing, the picked release
+                // included: wait for its cap rather than call it gone.
+                if let Some(wait) = self.indexer_wait() {
+                    return Err(SourceError::Paced {
+                        detail: format!(
+                            "the picked usenet release waits at its indexer's grab cap for {task_id}"
+                        ),
+                        retry_after: Some(wait.as_secs()),
+                    });
+                }
+                return Err(SourceError::rejected(
+                    Reason::NoSource,
+                    "The Usenet release you picked is no longer listed by your indexers.",
+                ));
+            };
+            let handle = self
+                .add_release(adds, &task, &job_name, &pick, category)
+                .await
+                .map_err(usenet_error)?;
+            return Ok(SourceHandle {
+                job_name: handle.job_name,
+                nzo_id: handle.nzo_id,
+                release_identity: usenet_identity(&pick.usenet.title, pick.usenet.size_bytes),
+                pinned: true,
+                ..SourceHandle::new(SourceTag::Usenet)
+            });
+        }
+        let tried = tried_releases(&self.journal, task_id, &SourceTag::Usenet).await?;
+        let hits = match self.pick(&task, &target, &automatic, &tried).await {
+            Ok(hits) => hits,
+            Err(reason) => {
+                // A capped indexer may hold the release; wait it out instead
+                // of failing the task as having no source.
+                if let Some(wait) = self.indexer_wait() {
+                    return Err(SourceError::Paced {
+                        detail: format!("usenet indexers are at their grab caps for {task_id}"),
+                        retry_after: Some(wait.as_secs()),
+                    });
+                }
+                return Err(SourceError::rejected(
+                    reason,
+                    format!("usenet has no candidate {candidate_index} for {task_id}"),
+                ));
+            }
+        };
+        let mut pacing = Pacing::default();
+        if let Some(handle) = self
+            .enqueue_hits(&task, &job_name, category, hits, &mut pacing)
+            .await?
+        {
+            return Ok(handle);
+        }
+        // Every eligible release was on an indexer that is pacing grabs.
+        Err(SourceError::Paced {
+            detail: format!("usenet indexers are pacing grabs for {task_id}"),
+            retry_after: pacing.shortest,
+        })
+    }
+
+    /// Add one release through the client new jobs go to.
+    async fn add_release(
+        &self,
+        adds: &super::usenet::queue::UsenetQueue,
+        task: &TaskRow,
+        job_name: &str,
+        hit: &IndexerResult,
+        category: Option<&str>,
+    ) -> Result<super::usenet::sabnzbd::TaskHandle, UsenetError> {
         let indexer_client = self
             .indexers
             .iter()
-            .find_map(|indexer| indexer.grab_client(&pick.usenet.indexer_id));
+            .find_map(|indexer| indexer.grab_client(&hit.usenet.indexer_id));
         let grab = match &indexer_client {
             Some(client) => NzbGrab::Indexer(client),
             None => NzbGrab::Direct,
         };
-        // Worker-built job name: the counter keeps failover
-        // attempts distinct on the client and matches the orphan shape.
-        let handle = if task.download_type == "track" {
+        if task.download_type == "track" {
             adds.enqueue_track(
-                task_id,
-                &job_name,
-                Some(pick.usenet.nzb_url.as_str()),
+                task.id.as_str(),
+                job_name,
+                Some(hit.usenet.nzb_url.as_str()),
                 grab,
                 category,
                 None,
@@ -883,9 +1164,9 @@ impl UsenetSource {
             .await
         } else {
             adds.enqueue_album_as(
-                task_id,
-                &job_name,
-                Some(pick.usenet.nzb_url.as_str()),
+                task.id.as_str(),
+                job_name,
+                Some(hit.usenet.nzb_url.as_str()),
                 grab,
                 category,
                 None,
@@ -893,14 +1174,54 @@ impl UsenetSource {
             )
             .await
         }
-        .map_err(usenet_error)?;
-        Ok(SourceHandle {
-            job_name: handle.job_name,
-            nzo_id: handle.nzo_id,
-            release_identity: usenet_identity(&pick.usenet.title, pick.usenet.size_bytes),
-            pinned: pinned_pick,
-            ..SourceHandle::new(SourceTag::Usenet)
-        })
+    }
+
+    /// Enqueue the first release that can be grabbed now. A release whose
+    /// indexer is at its cap or resting is left for another indexer's; a
+    /// grab the indexer paces moves on the same way. `None` when every
+    /// release was paced, with `pacing` naming the wait.
+    async fn enqueue_hits(
+        &self,
+        task: &TaskRow,
+        job_name: &str,
+        category: Option<&str>,
+        hits: Vec<IndexerResult>,
+        pacing: &mut Pacing,
+    ) -> Result<Option<SourceHandle>, SourceError> {
+        let adds = self.clients.adds();
+        for hit in hits {
+            let indexer_id = hit.usenet.indexer_id.clone();
+            if pacing.indexers.contains(&indexer_id) {
+                continue;
+            }
+            if let Some(client) = self
+                .indexers
+                .iter()
+                .find_map(|indexer| indexer.grab_client(&indexer_id))
+                && let Some(wait) = client.grab_wait()
+            {
+                pacing.note(&indexer_id, Some(wait.as_secs()));
+                continue;
+            }
+            match self.add_release(adds, task, job_name, &hit, category).await {
+                Ok(handle) => {
+                    return Ok(Some(SourceHandle {
+                        job_name: handle.job_name,
+                        nzo_id: handle.nzo_id,
+                        release_identity: usenet_identity(&hit.usenet.title, hit.usenet.size_bytes),
+                        ..SourceHandle::new(SourceTag::Usenet)
+                    }));
+                }
+                Err(UsenetError::Sabnzbd(SabnzbdError::NzbPaced { retry_after })) => {
+                    pacing.note(&indexer_id, retry_after);
+                }
+                Err(UsenetError::Nzbget(NzbgetError::NzbPaced { retry_after })) => {
+                    pacing.note(&indexer_id, retry_after);
+                }
+                Err(error) => return Err(usenet_error(error)),
+            }
+        }
+        Ok(None)
     }
 
     async fn progress(&self, handle: &SourceHandle) -> Result<TransferProgress, SourceError> {
@@ -952,6 +1273,99 @@ impl UsenetSource {
 
     async fn discard_records(&self, handle: &SourceHandle) -> Result<bool, SourceError> {
         let queue_handle = queue_handle(handle);
+        let seen = match self.clients.inspect_materialization(&queue_handle).await {
+            Ok(seen) => seen,
+            Err(UsenetError::ClientGone(name)) => {
+                tracing::info!(
+                    client = name,
+                    job = %handle.job_name,
+                    "client gone; nothing to discard"
+                );
+                return Ok(true);
+            }
+            Err(error) => return Err(usenet_error(error)),
+        };
+        if seen.state == "completed" {
+            if !seen.mount_healthy {
+                return Err(SourceError::LocalFault(format!(
+                    "downloads mount is unavailable for completed job {}",
+                    handle.job_name
+                )));
+            }
+            if seen.workspace_path.is_empty() {
+                tracing::warn!(
+                    job = %handle.job_name,
+                    remote_storage = %seen.remote_storage,
+                    "completed job has no resolved local folder; skipping local removal"
+                );
+            } else {
+                let workspace = PathBuf::from(&seen.workspace_path);
+                let basename = workspace.file_name().and_then(|name| name.to_str());
+                if basename.is_some_and(|name| matches_job_folder(name, &handle.job_name)) {
+                    let mounts: Vec<crate::landing::confine::DownloadsFolder> = self
+                        .clients
+                        .downloads_mounts(&queue_handle)
+                        .map_err(usenet_error)?
+                        .into_iter()
+                        .map(crate::landing::confine::DownloadsFolder::from)
+                        .collect();
+                    let job_name = handle.job_name.clone();
+                    let removed = tokio::task::spawn_blocking(move || {
+                        let folders: Vec<PathBuf> = mounts
+                            .iter()
+                            .filter_map(|mount| mount.resolve().ok())
+                            .collect();
+                        let resolved = match crate::landing::confine::place(&workspace, &mounts) {
+                            crate::landing::confine::Place::Inside(resolved) => resolved,
+                            crate::landing::confine::Place::Outside => {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidInput,
+                                    "completed job folder is outside the downloads mount or through a link",
+                                ));
+                            }
+                            crate::landing::confine::Place::Unknown => {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::NotFound,
+                                    "downloads mount could not be resolved",
+                                ));
+                            }
+                        };
+                        if !resolved
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| matches_job_folder(name, &job_name))
+                        {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "resolved job folder name does not match",
+                            ));
+                        }
+                        crate::landing::confine::remove_tree_beneath(&folders, &resolved)
+                    })
+                    .await;
+                    match removed {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            return Err(SourceError::LocalFault(format!(
+                                "failed to remove completed job folder {}: {error}",
+                                seen.workspace_path
+                            )));
+                        }
+                        Err(error) => {
+                            return Err(SourceError::LocalFault(format!(
+                                "completed job folder removal task failed: {error}"
+                            )));
+                        }
+                    }
+                } else {
+                    tracing::warn!(
+                        job = %handle.job_name,
+                        path = %seen.workspace_path,
+                        "completed job folder name does not match; skipping local removal"
+                    );
+                }
+            }
+        }
         self.clients
             .discard_client_artifacts(&queue_handle)
             .await
@@ -964,6 +1378,24 @@ impl UsenetSource {
             .abort(&queue_handle)
             .await
             .map_err(usenet_error)
+    }
+}
+
+/// The indexers one enqueue walk found pacing grabs, and the shortest wait
+/// any of them named.
+#[derive(Default)]
+struct Pacing {
+    indexers: HashSet<String>,
+    shortest: Option<u64>,
+}
+
+impl Pacing {
+    /// Record that `indexer_id` is pacing, for `wait` when it said.
+    fn note(&mut self, indexer_id: &str, wait: Option<u64>) {
+        if let Some(wait) = wait {
+            self.shortest = Some(self.shortest.map_or(wait, |current| current.min(wait)));
+        }
+        self.indexers.insert(indexer_id.to_owned());
     }
 }
 

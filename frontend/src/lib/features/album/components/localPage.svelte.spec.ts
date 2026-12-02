@@ -39,7 +39,8 @@ const album: RouteData<'GET /api/v3/library/albums/{id}'> = {
 	favorite: false,
 	date_added: 1,
 	row_revision: 3,
-	listing_revision: 1
+	listing_revision: 1,
+	can_forget: false
 };
 
 const track: RouteData<'GET /api/v3/library/albums/{id}/tracks'>['items'][number] = {
@@ -114,6 +115,183 @@ beforeEach(() => {
 	);
 });
 
+describe('forgetting an empty local-only album', () => {
+	const forgetRoute = 'POST /api/v3/library/albums/{id}/forget' as const;
+
+	const signIn = (role: 'admin' | 'user') =>
+		authStore.setUser(
+			toAuthUser({
+				id: 'user-1',
+				display_name: 'Someone',
+				role,
+				email: null,
+				avatar_url: null,
+				username: 'someone',
+				username_display: 'Someone'
+			})
+		);
+
+	it('shows Forget album hero button and menu item for admin when can_forget is true, and navigates to library on confirm', async () => {
+		signIn('admin');
+		vi.mocked(goto).mockClear();
+		const api = fakeLibrary({ downloadAllowed: true });
+		api.use({
+			'GET /api/v3/library/albums/{id}': { ...album, track_count: 0, can_forget: true },
+			'GET /api/v3/library/albums/{id}/tracks': { items: [], total: 0, offset: 0, limit: 100 },
+			'GET /api/v3/library/albums': { items: [], total: 0, next: null },
+			'GET /api/v3/library/albums/{album_id}/removals': { items: [] },
+			'GET /api/v3/library/retag-pairs': { items: [], next_cursor: null, total: 0 },
+			[forgetRoute]: { id: album.id, forgotten_track_ids: ['local-track-1'] }
+		});
+
+		await renderWithQuery(LocalAlbumPage, { albumId: album.id });
+		const heroButton = page.getByRole('button', { name: 'Forget album', exact: true });
+		await expect.element(heroButton).toBeVisible();
+
+		await page.getByLabelText('More album actions').click();
+		await expect.element(page.getByRole('menuitem', { name: 'Forget album...' })).toBeVisible();
+		await page.getByRole('menuitem', { name: 'Forget album...' }).click();
+
+		await expect.element(page.getByRole('dialog')).toBeVisible();
+		await page.getByRole('dialog').getByRole('button', { name: 'Forget album' }).click();
+
+		await vi.waitFor(() => expect(api.calls(forgetRoute)).toHaveLength(1));
+		expect(api.calls(forgetRoute)[0].body).toEqual({
+			expected_revision: 3,
+			expected_listing_revision: 1
+		});
+		await vi.waitFor(() => expect(vi.mocked(goto)).toHaveBeenCalled());
+		expect(vi.mocked(goto).mock.calls.at(-1)?.[0]).toMatch(/\/library$/);
+	});
+
+	it('hides Forget album for plain users and when can_forget is false', async () => {
+		signIn('user');
+		const api = fakeLibrary({ downloadAllowed: true });
+		api.use({
+			'GET /api/v3/library/albums/{id}': { ...album, track_count: 0, can_forget: true },
+			'GET /api/v3/library/albums/{id}/tracks': { items: [], total: 0, offset: 0, limit: 100 }
+		});
+		const userView = await renderWithQuery(LocalAlbumPage, { albumId: album.id });
+		await expect.element(page.getByText('No files')).toBeVisible();
+		await expect
+			.element(page.getByRole('button', { name: 'Forget album', exact: true }))
+			.not.toBeInTheDocument();
+		await expect.element(page.getByLabelText('More album actions')).not.toBeInTheDocument();
+		userView.unmount();
+
+		signIn('admin');
+		api.use({
+			'GET /api/v3/library/albums/{id}': { ...album, track_count: 0, can_forget: false },
+			'GET /api/v3/library/albums/{id}/tracks': { items: [], total: 0, offset: 0, limit: 100 },
+			'GET /api/v3/library/albums': { items: [], total: 0, next: null },
+			'GET /api/v3/library/albums/{album_id}/removals': { items: [] },
+			'GET /api/v3/library/retag-pairs': { items: [], next_cursor: null, total: 0 }
+		});
+		await renderWithQuery(LocalAlbumPage, { albumId: album.id });
+		await expect.element(page.getByText('No files')).toBeVisible();
+		await expect
+			.element(page.getByRole('button', { name: 'Forget album', exact: true }))
+			.not.toBeInTheDocument();
+		await page.getByLabelText('More album actions').click();
+		await expect.element(page.getByRole('menuitem', { name: 'Split album...' })).toBeVisible();
+		await expect
+			.element(page.getByRole('menuitem', { name: 'Forget album...' }))
+			.not.toBeInTheDocument();
+	});
+});
+
+describe('organizing a single album from the local album menu', () => {
+	const signIn = (role: 'admin' | 'trusted') =>
+		authStore.setUser(
+			toAuthUser({
+				id: 'user-1',
+				display_name: 'Someone',
+				role,
+				email: null,
+				avatar_url: null,
+				username: 'someone',
+				username_display: 'Someone'
+			})
+		);
+
+	it('shows Organize this album for admins on live albums and hides it for non-admins or keeps_own_tags', async () => {
+		signIn('admin');
+		const api = fakeLibrary({ downloadAllowed: true });
+		api.use({
+			'GET /api/v3/library/albums': { items: [], total: 0, next: null },
+			'GET /api/v3/library/albums/{album_id}/removals': { items: [] },
+			'GET /api/v3/library/retag-pairs': { items: [], next_cursor: null, total: 0 }
+		});
+		const adminView = await renderWithQuery(LocalAlbumPage, { albumId: album.id });
+		await expect.element(page.getByText('Unmatched Song', { exact: true })).toBeVisible();
+		await page.getByLabelText('More album actions').click();
+		await expect
+			.element(page.getByRole('menuitem', { name: 'Organize this album...' }))
+			.toBeVisible();
+		adminView.unmount();
+
+		api.use({
+			'GET /api/v3/library/albums/{album_id}/edition': {
+				album_id: album.id,
+				candidates: [],
+				edition_kind: 'none',
+				files_by_itself: false,
+				keeps_own_tags: true,
+				identifying: false,
+				identity_revision: 0,
+				placing: null,
+				reason: { code: 'FOLDER_KEEPS_TAGS', message: 'Folder keeps its own tags.', action: '' },
+				release_mbid: null,
+				release_group_mbid: null,
+				state: 'unidentified',
+				undo_available: false,
+				writing: false,
+				disputed_tracks: [],
+				looks_wrong: false,
+				looks_wrong_count: 0
+			}
+		});
+		const keptView = await renderWithQuery(LocalAlbumPage, { albumId: album.id });
+		await expect
+			.element(page.getByText('Folder keeps its own tags', { exact: true }))
+			.toBeVisible();
+		await page.getByLabelText('More album actions').click();
+		await expect
+			.element(page.getByRole('menuitem', { name: 'Organize this album...' }))
+			.not.toBeInTheDocument();
+		keptView.unmount();
+
+		signIn('trusted');
+		api.use({
+			'GET /api/v3/library/albums/{album_id}/edition': {
+				album_id: album.id,
+				candidates: [],
+				edition_kind: 'none',
+				files_by_itself: false,
+				keeps_own_tags: false,
+				identifying: false,
+				identity_revision: 0,
+				placing: null,
+				reason: { code: 'UNIDENTIFIED', message: 'Not matched yet.', action: '' },
+				release_mbid: null,
+				release_group_mbid: null,
+				state: 'unidentified',
+				undo_available: false,
+				writing: false,
+				disputed_tracks: [],
+				looks_wrong: false,
+				looks_wrong_count: 0
+			}
+		});
+		await renderWithQuery(LocalAlbumPage, { albumId: album.id });
+		await expect.element(page.getByText('Unmatched Song', { exact: true })).toBeVisible();
+		await page.getByLabelText('More album actions').click();
+		await expect
+			.element(page.getByRole('menuitem', { name: 'Organize this album...' }))
+			.not.toBeInTheDocument();
+	});
+});
+
 describe('local album page track menu', () => {
 	it('hides the button and omits the menu Download item when restricted', async () => {
 		expect.assertions(4);
@@ -127,6 +305,74 @@ describe('local album page track menu', () => {
 		await (await page.getByLabelText('More actions').all())[0].click();
 		await expect.element(page.getByRole('menuitem', { name: 'Add to Queue' })).toBeVisible();
 		expect(page.getByRole('menuitem', { name: 'Download' }).elements()).toHaveLength(0);
+	});
+});
+
+describe('a local album with no files left', () => {
+	it('shows no files and reads no edition', async () => {
+		const editionRoute = 'GET /api/v3/library/albums/{album_id}/edition' as const;
+		const planRoute = 'GET /api/v3/library/albums/{album_id}/edition/plan' as const;
+		authStore.setUser(
+			toAuthUser({
+				id: 'user-1',
+				display_name: 'Someone',
+				role: 'trusted',
+				email: null,
+				avatar_url: null,
+				username: 'someone',
+				username_display: 'Someone'
+			})
+		);
+		const api = fakeLibrary({ downloadAllowed: true });
+		api.use({
+			'GET /api/v3/library/albums/{id}': { ...album, track_count: 0 },
+			'GET /api/v3/library/albums/{id}/tracks': { items: [], total: 0, offset: 0, limit: 100 },
+			'GET /api/v3/library/albums/{album_id}/removals': { items: [] },
+			[editionRoute]: {
+				album_id: album.id,
+				candidates: [],
+				edition_kind: 'release',
+				files_by_itself: true,
+				keeps_own_tags: false,
+				identifying: false,
+				identity_revision: 0,
+				placing: null,
+				reason: { code: 'CHOSEN', message: '', action: '' },
+				release_mbid: 'release-1',
+				release_group_mbid: 'group-1',
+				state: 'chosen',
+				undo_available: false,
+				writing: false,
+				disputed_tracks: [],
+				looks_wrong: false,
+				looks_wrong_count: 0
+			},
+			[planRoute]: {
+				album_id: album.id,
+				artist_name: album.artist_name,
+				title: album.title,
+				release_group_mbid: 'group-1',
+				release_mbid: 'release-1',
+				identity_revision: 0,
+				is_current: true,
+				same_album: true,
+				edition: { title: album.title, disc_count: 1, track_count: 0, formats: ['CD'] },
+				kept_count: 0,
+				missing_count: 0,
+				other_version_count: 0,
+				duplicate_count: 0,
+				extra_count: 0,
+				files: [],
+				tracks: []
+			}
+		});
+		const view = await renderWithQuery(LocalAlbumPage, { albumId: album.id });
+
+		await expect.element(page.getByText('No files')).toBeVisible();
+		await vi.waitFor(() => expect(view.client.isFetching()).toBe(0));
+		await expect.element(page.getByRole('button', { name: /^Edition:/ })).not.toBeInTheDocument();
+		expect(api.calls(editionRoute)).toHaveLength(0);
+		expect(api.calls(planRoute)).toHaveLength(0);
 	});
 });
 
@@ -397,5 +643,182 @@ describe('local album page for a Deezer-matched album', () => {
 		await expect.element(page.getByText('Open on Deezer')).toBeVisible();
 		await page.getByText("Use Deezer's title and artist...").click();
 		await expect.element(page.getByText(/and no MusicBrainz ids/)).toBeVisible();
+	});
+});
+
+describe('forgetting an empty local-only album', () => {
+	const forgetRoute = 'POST /api/v3/library/albums/{id}/forget' as const;
+
+	const signIn = (role: 'admin' | 'user') =>
+		authStore.setUser(
+			toAuthUser({
+				id: 'user-1',
+				display_name: 'Someone',
+				role,
+				email: null,
+				avatar_url: null,
+				username: 'someone',
+				username_display: 'Someone'
+			})
+		);
+
+	it('shows Forget album hero button and menu item for admin when can_forget is true, and navigates to library on confirm', async () => {
+		signIn('admin');
+		vi.mocked(goto).mockClear();
+		const api = fakeLibrary({ downloadAllowed: true });
+		api.use({
+			'GET /api/v3/library/albums/{id}': { ...album, track_count: 0, can_forget: true },
+			'GET /api/v3/library/albums/{id}/tracks': { items: [], total: 0, offset: 0, limit: 100 },
+			'GET /api/v3/library/albums': { items: [], total: 0, next: null },
+			'GET /api/v3/library/albums/{album_id}/removals': { items: [] },
+			'GET /api/v3/library/retag-pairs': { items: [], next_cursor: null, total: 0 },
+			[forgetRoute]: { id: album.id, forgotten_track_ids: ['local-track-1'] }
+		});
+
+		await renderWithQuery(LocalAlbumPage, { albumId: album.id });
+		const heroButton = page.getByRole('button', { name: 'Forget album', exact: true });
+		await expect.element(heroButton).toBeVisible();
+
+		await page.getByLabelText('More album actions').click();
+		await expect.element(page.getByRole('menuitem', { name: 'Forget album...' })).toBeVisible();
+		await page.getByRole('menuitem', { name: 'Forget album...' }).click();
+
+		await expect.element(page.getByRole('dialog')).toBeVisible();
+		await page.getByRole('dialog').getByRole('button', { name: 'Forget album' }).click();
+
+		await vi.waitFor(() => expect(api.calls(forgetRoute)).toHaveLength(1));
+		expect(api.calls(forgetRoute)[0].body).toEqual({
+			expected_revision: 3,
+			expected_listing_revision: 1
+		});
+		await vi.waitFor(() => expect(vi.mocked(goto)).toHaveBeenCalled());
+		expect(vi.mocked(goto).mock.calls.at(-1)?.[0]).toMatch(/\/library$/);
+	});
+
+	it('hides Forget album for plain users and when can_forget is false', async () => {
+		signIn('user');
+		const api = fakeLibrary({ downloadAllowed: true });
+		api.use({
+			'GET /api/v3/library/albums/{id}': { ...album, track_count: 0, can_forget: true },
+			'GET /api/v3/library/albums/{id}/tracks': { items: [], total: 0, offset: 0, limit: 100 }
+		});
+		const userView = await renderWithQuery(LocalAlbumPage, { albumId: album.id });
+		await expect.element(page.getByText('No files')).toBeVisible();
+		await expect
+			.element(page.getByRole('button', { name: 'Forget album', exact: true }))
+			.not.toBeInTheDocument();
+		await expect.element(page.getByLabelText('More album actions')).not.toBeInTheDocument();
+		userView.unmount();
+
+		signIn('admin');
+		api.use({
+			'GET /api/v3/library/albums/{id}': { ...album, track_count: 0, can_forget: false },
+			'GET /api/v3/library/albums/{id}/tracks': { items: [], total: 0, offset: 0, limit: 100 },
+			'GET /api/v3/library/albums': { items: [], total: 0, next: null },
+			'GET /api/v3/library/albums/{album_id}/removals': { items: [] },
+			'GET /api/v3/library/retag-pairs': { items: [], next_cursor: null, total: 0 }
+		});
+		await renderWithQuery(LocalAlbumPage, { albumId: album.id });
+		await expect.element(page.getByText('No files')).toBeVisible();
+		await expect
+			.element(page.getByRole('button', { name: 'Forget album', exact: true }))
+			.not.toBeInTheDocument();
+		await page.getByLabelText('More album actions').click();
+		await expect.element(page.getByRole('menuitem', { name: 'Split album...' })).toBeVisible();
+		await expect
+			.element(page.getByRole('menuitem', { name: 'Forget album...' }))
+			.not.toBeInTheDocument();
+	});
+});
+
+describe('organizing a single album from the local album menu', () => {
+	const signIn = (role: 'admin' | 'trusted') =>
+		authStore.setUser(
+			toAuthUser({
+				id: 'user-1',
+				display_name: 'Someone',
+				role,
+				email: null,
+				avatar_url: null,
+				username: 'someone',
+				username_display: 'Someone'
+			})
+		);
+
+	it('shows Organize this album for admins on live albums and hides it for non-admins or keeps_own_tags', async () => {
+		signIn('admin');
+		const api = fakeLibrary({ downloadAllowed: true });
+		api.use({
+			'GET /api/v3/library/albums': { items: [], total: 0, next: null },
+			'GET /api/v3/library/albums/{album_id}/removals': { items: [] },
+			'GET /api/v3/library/retag-pairs': { items: [], next_cursor: null, total: 0 }
+		});
+		const adminView = await renderWithQuery(LocalAlbumPage, { albumId: album.id });
+		await expect.element(page.getByText('Unmatched Song', { exact: true })).toBeVisible();
+		await page.getByLabelText('More album actions').click();
+		await expect
+			.element(page.getByRole('menuitem', { name: 'Organize this album...' }))
+			.toBeVisible();
+		adminView.unmount();
+
+		api.use({
+			'GET /api/v3/library/albums/{album_id}/edition': {
+				album_id: album.id,
+				candidates: [],
+				edition_kind: 'none',
+				files_by_itself: false,
+				keeps_own_tags: true,
+				identifying: false,
+				identity_revision: 0,
+				placing: null,
+				reason: { code: 'FOLDER_KEEPS_TAGS', message: 'Folder keeps its own tags.', action: '' },
+				release_mbid: null,
+				release_group_mbid: null,
+				state: 'unidentified',
+				undo_available: false,
+				writing: false,
+				disputed_tracks: [],
+				looks_wrong: false,
+				looks_wrong_count: 0
+			}
+		});
+		const keptView = await renderWithQuery(LocalAlbumPage, { albumId: album.id });
+		await expect
+			.element(page.getByText('Folder keeps its own tags', { exact: true }))
+			.toBeVisible();
+		await page.getByLabelText('More album actions').click();
+		await expect
+			.element(page.getByRole('menuitem', { name: 'Organize this album...' }))
+			.not.toBeInTheDocument();
+		keptView.unmount();
+
+		signIn('trusted');
+		api.use({
+			'GET /api/v3/library/albums/{album_id}/edition': {
+				album_id: album.id,
+				candidates: [],
+				edition_kind: 'none',
+				files_by_itself: false,
+				keeps_own_tags: false,
+				identifying: false,
+				identity_revision: 0,
+				placing: null,
+				reason: { code: 'UNIDENTIFIED', message: 'Not matched yet.', action: '' },
+				release_mbid: null,
+				release_group_mbid: null,
+				state: 'unidentified',
+				undo_available: false,
+				writing: false,
+				disputed_tracks: [],
+				looks_wrong: false,
+				looks_wrong_count: 0
+			}
+		});
+		await renderWithQuery(LocalAlbumPage, { albumId: album.id });
+		await expect.element(page.getByText('Unmatched Song', { exact: true })).toBeVisible();
+		await page.getByLabelText('More album actions').click();
+		await expect
+			.element(page.getByRole('menuitem', { name: 'Organize this album...' }))
+			.not.toBeInTheDocument();
 	});
 });

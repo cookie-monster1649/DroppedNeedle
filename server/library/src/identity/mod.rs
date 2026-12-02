@@ -55,10 +55,13 @@ pub use automatic::{
     fill_carried_edition, retract, seal_automatic,
 };
 pub use copies::{
-    COPIES_JOIN_UNDONE_REASON, COPIES_JOINED_REASON, JoinedCopy, ReleaseCopy, copy_join_undoable,
-    copy_on_release, undo_copy_join,
+    COPIES_JOIN_UNDONE_REASON, COPIES_JOINED_REASON, JoinedCopy, ReleaseCopy, SiblingCopy,
+    copy_join_undoable, copy_on_release, undo_copy_join,
 };
-pub(crate) use copies::{copies_overlap, record_copy, split_copies};
+pub(crate) use copies::{
+    copies_share, has_unplaced_file, record_copy, sibling_copies_for_groups,
+    split_copies_for_release, split_releases,
+};
 pub use custom::{Custom, custom_edition};
 pub(crate) use fold::fold_legacy;
 pub use fold::{
@@ -267,6 +270,39 @@ pub(crate) fn delete_album_row(
             Ok(deleted > 0)
         }
     }
+}
+
+/// Delete identity and custom-edition rows owned by forgotten albums and
+/// tracks (`album_ids_json`, `track_ids_json`), raise the catalog revision
+/// above their match revisions, and detach any surviving identity rows from
+/// the forgotten identification attempts (`attempt_ids_json`).
+pub(crate) fn forget_albums(
+    tx: &Transaction<'_>,
+    album_ids_json: &str,
+    track_ids_json: &str,
+    attempt_ids_json: &str,
+) -> rusqlite::Result<()> {
+    let max_rev: i64 = tx
+        .prepare_cached(sql::FORGET_MAX_ALBUM_REVISION.text())?
+        .query_row(params![album_ids_json], |row| row.get(0))?;
+    raise_catalog(tx, max_rev)?;
+    for statement in [
+        sql::FORGET_CUSTOM_EDITION_ACTIVE,
+        sql::FORGET_CUSTOM_EDITION_TRACKS,
+        sql::FORGET_CUSTOM_EDITION_MANIFESTS,
+    ] {
+        tx.prepare_cached(statement.text())?
+            .execute(params![album_ids_json])?;
+    }
+    tx.prepare_cached(sql::FORGET_TRACK_IDENTITIES.text())?
+        .execute(params![track_ids_json])?;
+    tx.prepare_cached(sql::FORGET_ALBUM_IDENTITIES.text())?
+        .execute(params![album_ids_json])?;
+    tx.prepare_cached(sql::FORGET_DETACH_ALBUM_ATTEMPTS.text())?
+        .execute(params![attempt_ids_json])?;
+    tx.prepare_cached(sql::FORGET_DETACH_TRACK_ATTEMPTS.text())?
+        .execute(params![attempt_ids_json])?;
+    Ok(())
 }
 
 #[cfg(test)]

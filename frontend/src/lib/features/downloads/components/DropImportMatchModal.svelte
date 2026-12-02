@@ -102,9 +102,9 @@
 					<p class="truncate text-sm font-medium">
 						{album.title}
 						{#if sourceBadge(album.musicbrainz_id)}
-							<span class="badge badge-xs badge-ghost ml-1 align-middle"
-								>{sourceBadge(album.musicbrainz_id)}</span
-							>
+							<span class="badge badge-xs badge-ghost ml-1 align-middle">
+								{sourceBadge(album.musicbrainz_id)}
+							</span>
 						{/if}
 					</p>
 					<p class="truncate text-xs text-muted">

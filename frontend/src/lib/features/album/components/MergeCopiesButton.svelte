@@ -115,7 +115,7 @@
 </script>
 
 <Button variant="outline" size="sm" icon={Combine} loading={busy} onclick={start}>
-	Merge albums
+	Merge all, keep best files
 </Button>
 
 <Modal
@@ -147,8 +147,10 @@
 				asking = false;
 				pending = null;
 				duplicates = [];
-			}}>Cancel</Button
+			}}
 		>
+			Cancel
+		</Button>
 		<Button variant="primary" onclick={confirmDuplicates}>Keep best and merge</Button>
 	{/snippet}
 </Modal>

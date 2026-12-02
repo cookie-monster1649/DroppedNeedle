@@ -84,9 +84,9 @@
 
 {#if spotify}
 	<p class="mt-2.5 text-sm text-muted">
-		Connected. Go to your <a href={withBasePath('/playlists')} class="link link-primary"
-			>Playlists</a
-		> to import from Spotify.
+		Connected. Go to your <a href={withBasePath('/playlists')} class="link link-primary">
+			Playlists
+		</a> to import from Spotify.
 	</p>
 {:else}
 	<p class="mt-2.5 text-sm text-muted">

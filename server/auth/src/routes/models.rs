@@ -51,7 +51,7 @@ pub struct LoginBody {
 pub struct SetupBody {
     /// Login username, 3-32 chars.
     pub username: String,
-    /// Initial password, at least 12 chars.
+    /// Initial password (meets the configured minimum length).
     pub password: String,
     /// Display name; defaults to the username casing.
     pub display_name: Option<String>,
@@ -69,8 +69,9 @@ pub struct SetupBody {
 pub struct SetupStatusBody {
     /// True when no users exist yet and setup must run.
     pub setup_required: bool,
-    /// True when setup also needs the code from the server log: the server
-    /// was started fresh from v2 and no account exists yet.
+    /// True when setup also needs the code from the server log: a v2 backup
+    /// is kept and no account exists yet, whether this server started fresh
+    /// or was upgraded with settings and no users.
     pub code_required: bool,
 }
 
@@ -222,6 +223,8 @@ pub struct AuthProvidersBody {
     /// The login page starts OIDC sign-in at once (`/login?local` still
     /// shows the other methods); never true while `oidc` is false.
     pub oidc_auto_redirect: bool,
+    /// Minimum length (in characters) for new or changed local passwords.
+    pub min_password_length: u32,
 }
 
 /// Settings-completion poll answer: the raw auth token, untouched.

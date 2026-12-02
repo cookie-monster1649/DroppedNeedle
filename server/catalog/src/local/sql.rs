@@ -58,8 +58,8 @@ use super::player::{
 use super::stores::{AlbumSort, ArtistScope, ArtistSort, TrackSort};
 use droppedneedle_library::identity::asked_groups;
 use droppedneedle_library::{
-    all_owners, best_guess_listed, copy_of_group, named_group_guess, not_found_listed,
-    not_yet_identified, owns_group, recording_mbid,
+    album_can_forget, all_owners, best_guess_listed, copy_of_group, named_group_guess,
+    not_found_listed, not_yet_identified, owns_group, recording_mbid,
 };
 
 /// An album that has not been merged into another, over an album alias.
@@ -352,8 +352,8 @@ droppedneedle_kernel::sql! {
     /// One live album by id.
     pub(crate) ALBUM_BY_ID = "SELECT " + ALBUM_COLUMNS + " " + ALBUM_JOINS
         + " WHERE a.id = ? AND " + (live_album!("a")) + " GROUP BY a.id";
-    /// What only an album's own page shows: its revisions and its newest
-    /// pending identification review.
+    /// What only an album's own page shows: its revisions, its newest
+    /// pending identification review, and whether it can be forgotten.
     pub(crate) ALBUM_PAGE_STATE = "SELECT a.row_revision AS row_revision, \
         a.listing_revision AS listing_revision, \
         (SELECT r.id FROM library_identify_reviews r \
@@ -369,8 +369,17 @@ droppedneedle_kernel::sql! {
               AND l.external_entity_type = 'track')) \
          WHERE t.local_album_id = a.id AND t.availability = 'indexed' \
          GROUP BY x.spotify_album_id ORDER BY COUNT(*) DESC, x.spotify_album_id LIMIT 1) \
-         AS spotify_album_id \
+         AS spotify_album_id, \
+        " + (album_can_forget!("a")) + " AS can_forget \
         FROM local_albums a WHERE a.id = ?";
+    /// Revisions, pending review and forget eligibility for one album page.
+    pub(crate) row AlbumPageStateRow for [ALBUM_PAGE_STATE] {
+        row_revision: i64,
+        listing_revision: i64,
+        pending_review_id: Option<String>,
+        spotify_album_id: Option<String>,
+        can_forget: bool,
+    }
     /// Why library management leaves an album's files alone: a person's
     /// exclusion first, else the app's step back.
     pub(crate) MANAGEMENT_HOLD = "SELECT 'your_choice' AS kind, \
@@ -1305,6 +1314,21 @@ droppedneedle_kernel::sql! {
     /// Some albums' held tracks and the release that may tell their
     /// edition's count.
     family ALBUM_EDITION_TRACKS = album_edition_tracks;
+    /// The first indexed track title of some albums, for distinguishing copies.
+    family ALBUM_SAMPLE_TRACKS = album_sample_tracks;
+    /// One album's first indexed track title.
+    pub(crate) row AlbumSampleTrackRow for family [album_sample_tracks] {
+        album_id: String,
+        sample_track_title: Option<String>,
+    }
+    /// The newest locally stored MusicBrainz release document for each asked
+    /// release MBID.
+    family STORED_RELEASE_DOCUMENTS = stored_release_documents;
+    /// One stored release document row.
+    pub(crate) row StoredReleaseDocumentRow for family [stored_release_documents] {
+        entity_id: String,
+        canonical_payload_json: String,
+    }
     /// The matched MusicBrainz ids of some artists.
     family PLAYER_ARTIST_IDS = player_artist_ids;
     /// The tag ids of some artists.
@@ -3076,6 +3100,33 @@ pub(crate) fn album_edition_tracks(ids: ListLen) -> String {
         named_group_guess!("a.id"),
         musicbrainz!("ae"),
         marks(ids)
+    )
+}
+
+/// For `ids` albums: each album's id and the title of its first indexed track
+/// by disc, track number and title.
+pub(crate) fn album_sample_tracks(ids: ListLen) -> String {
+    format!(
+        "SELECT a.id AS album_id, \
+         (SELECT t.title FROM local_tracks t WHERE {} \
+          ORDER BY COALESCE(t.disc_number, 0), COALESCE(t.track_number, 0), t.title, t.id LIMIT 1) \
+         AS sample_track_title \
+         FROM local_albums a WHERE a.id IN ({})",
+        album_track!("t", "a.id"),
+        marks(ids)
+    )
+}
+
+/// The newest locally stored MusicBrainz release documents for `release_mbids`
+/// (lowercased).
+pub(crate) fn stored_release_documents(release_mbids: ListLen) -> String {
+    format!(
+        "SELECT entity_id, canonical_payload_json \
+         FROM library_management_metadata_snapshots \
+         WHERE provider = 'musicbrainz' AND entity_kind = 'release' \
+         AND entity_id IN ({}) \
+         ORDER BY fetched_at DESC, id DESC",
+        marks(release_mbids)
     )
 }
 

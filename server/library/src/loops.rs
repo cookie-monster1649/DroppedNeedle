@@ -456,11 +456,11 @@ impl Identification {
                         // before automatic management plans the album.
                         if let Err(error) = self
                             .identify_store
-                            .link_and_merge_album_artists(&report.job.local_album_id)
+                            .link_and_merge_album_artists(&report.survivor_album_id)
                         {
                             tracing::warn!(
                                 %error,
-                                album_id = report.job.local_album_id,
+                                album_id = report.survivor_album_id,
                                 "the album's artist links could not be worked out; a later sweep tries again"
                             );
                         }
@@ -477,7 +477,7 @@ impl Identification {
                                 | super::identify::models::IdentificationOutcome::EditionUncertain
                         ) {
                             let identification = self.clone();
-                            let album = report.job.local_album_id.clone();
+                            let album = report.survivor_album_id.clone();
                             let queued = tokio::task::spawn_blocking(move || {
                                 identification.queue_automatic_management(&album);
                             })
@@ -1071,7 +1071,7 @@ pub(crate) fn start_loops(
     supervisor.periodic_blocking(
         PUBLISH_JOB,
         Schedule::new(PUBLISH_MAINTENANCE).with_initial_delay(PUBLISH_MAINTENANCE),
-        move |_ctx| {
+        move |ctx| {
             let outcome = caught("publish maintenance", || publish.publish_tick())?;
             if let Err(error) = outcome {
                 return Err(TickError::new(PUBLISH_FAILED, error));
@@ -1080,17 +1080,25 @@ pub(crate) fn start_loops(
             let due =
                 last_retention_ms.is_none_or(|last| now_ms.saturating_sub(last) >= 86_400_000);
             if due {
+                let go_on = || {
+                    ctx.heartbeat();
+                    !ctx.token().is_cancelled()
+                };
                 match caught("library operational retention", || {
-                    super::retention::prune_operational_history(&retention_db, now_ms)
+                    super::retention::prune_operational_history_until(&retention_db, now_ms, &go_on)
                 })? {
-                    Ok(report) => {
-                        last_retention_ms = Some(now_ms);
+                    Ok((report, completed)) => {
+                        if completed {
+                            last_retention_ms = Some(now_ms);
+                        }
                         if report.total() > 0 {
                             tracing::info!(
                                 publish_journal = report.publish_journal,
                                 publish_operations = report.publish_operations,
                                 operation_jobs = report.operation_jobs,
                                 identification_attempts = report.identification_attempts,
+                                expired_metadata_snapshots = report.expired_metadata_snapshots,
+                                completed,
                                 "pruned closed library operational history"
                             );
                         }

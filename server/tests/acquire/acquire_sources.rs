@@ -12,11 +12,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use crate::common::acquire::no_targets;
 use axum::Router;
 use axum::http::{StatusCode, header};
+use axum::response::IntoResponse;
 use axum::routing::get;
 use droppedneedle_acquire::db::AcquireDb;
 use droppedneedle_acquire::downloads::journal::Journal;
@@ -29,14 +31,18 @@ use droppedneedle_acquire::slskd::{
 use droppedneedle_acquire::sources::{SlskdSource, UsenetSource};
 use droppedneedle_acquire::target::SearchTarget;
 use droppedneedle_acquire::usenet::indexer::{Indexer, IndexerQuery, PluginIndexers};
-use droppedneedle_acquire::usenet::newznab::{NewznabIndexer, NewznabIndexerEntry};
+use droppedneedle_acquire::usenet::newznab::{
+    NewznabClient, NewznabIndexer, NewznabIndexerEntry, usenet_identity,
+};
+use droppedneedle_acquire::usenet::nzbget::{NzbgetClient, NzbgetQueue};
 use droppedneedle_acquire::usenet::policy::UsenetPolicy;
 use droppedneedle_acquire::usenet::prowlarr::{ProwlarrClient, ProwlarrIndexer};
-use droppedneedle_acquire::usenet::queue::UsenetQueue;
+use droppedneedle_acquire::usenet::queue::{UsenetClients, UsenetQueue};
 use droppedneedle_acquire::usenet::sabnzbd::{SabnzbdClient, SabnzbdQueue};
 use droppedneedle_kernel::runtime_config::ConfigStore;
 use droppedneedle_kernel::runtime_config::crypto::Crypto;
 use droppedneedle_kernel::runtime_config::sections::PluginConfig;
+use droppedneedle_kernel::test_support::ManualClock;
 use droppedneedle_plugins::host::PluginHost;
 use droppedneedle_plugins::process::ProcessLauncher;
 use droppedneedle_plugins::runtime::RuntimeState;
@@ -207,6 +213,7 @@ async fn sabnzbd_conforms() {
         SabnzbdClient::new(
             reqwest::Client::new(),
             grab_http(),
+            public_grab_http(),
             &sab,
             "SABKEY",
             3,
@@ -374,6 +381,7 @@ async fn a_usenet_job_stays_with_the_client_that_took_it() {
     let clients = LiveClients::new(
         http.no_redirect().clone(),
         http.same_host_redirects().clone(),
+        http.public_no_redirect().clone(),
         newznab_indexers(),
         ClientLives::new(&rig.settings),
         dir.join("slskd"),
@@ -583,6 +591,7 @@ async fn a_usenet_pick_grabs_through_its_indexer() {
         SabnzbdClient::new(
             reqwest::Client::new(),
             grab_http(),
+            public_grab_http(),
             &sab,
             "SABKEY",
             3,
@@ -675,6 +684,7 @@ async fn a_copy_turned_down_as_not_better_is_not_picked_again() {
         SabnzbdClient::new(
             reqwest::Client::new(),
             grab_http(),
+            public_grab_http(),
             &sab,
             "SABKEY",
             3,
@@ -847,6 +857,14 @@ fn grab_http() -> reqwest::Client {
         .clone()
 }
 
+/// The client a public-only NZB hop goes through: no redirect, public only.
+fn public_grab_http() -> reqwest::Client {
+    droppedneedle_kernel::http_client::HttpClientFactory::new()
+        .expect("http client factory")
+        .public_no_redirect()
+        .clone()
+}
+
 /// A refused key is no releases, never a failure.
 async fn refused(who: &str, indexer: &dyn Indexer) {
     let target = album("Radiohead", "In Rainbows");
@@ -998,6 +1016,7 @@ async fn a_redirect_takes_no_key_elsewhere() {
     let clients = LiveClients::new(
         http.no_redirect().clone(),
         http.same_host_redirects().clone(),
+        http.public_no_redirect().clone(),
         Providers::closed().newznab,
         ClientLives::new(&settings),
         dir.join("slskd"),
@@ -1464,6 +1483,1333 @@ async fn plugins_conform() {
         (local.status, local.outcome_code),
         (TaskStatus::Queued, Some(Reason::LocalFault)),
         "a local failure moves on, saying why"
+    );
+}
+
+const NZB: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file subject="dummy"></file></nzb>"#;
+
+/// What the feeds answer `t=caps` with: no daily limits, so caps never
+/// concern the searches these tests make.
+const FEED_CAPS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<caps><server appversion="1.0" version="0.1" title="Test" strapline="Test"/>
+<limits max="100" default="100"/>
+<searching><search available="yes" supportedParams="q"/><audio-search available="no" supportedParams=""/></searching>
+<categories><category id="3000" name="Audio"><subcat id="3040" name="Lossless"/></category></categories></caps>"#;
+
+/// Policy for the pacing tests: short timeouts, the default band.
+fn test_policy() -> UsenetPolicy {
+    UsenetPolicy {
+        indexer_timeout: Duration::from_secs(10),
+        enqueue_timeout: Duration::from_secs(10),
+        poll_timeout: Duration::from_secs(10),
+        ..UsenetPolicy::v2_defaults()
+    }
+}
+
+/// The 300 MB release the feeds below list.
+const FEED_SIZE: u64 = 314_572_800;
+
+/// How a feed's one release link answers a grab.
+#[derive(Clone, Copy)]
+enum GrabAnswer {
+    /// A real NZB.
+    Nzb,
+    /// A 429 with this `Retry-After`, then a real NZB.
+    FirstPaced(u64),
+}
+
+/// A Newznab feed at `/api` listing one release, its grab link counting
+/// calls, and the `<newznab:apilimits>` line it advertises when given.
+struct Feed {
+    base: String,
+    grabs: Arc<AtomicUsize>,
+    _server: droppedneedle_testkit::usenet::ServerGuard,
+}
+
+async fn one_release_feed(title: &str, limits: &str, grab: GrabAnswer) -> Feed {
+    let grabs = Arc::new(AtomicUsize::new(0));
+    let body = Arc::new(std::sync::Mutex::new(String::new()));
+    let listed = Arc::clone(&body);
+    let router = Router::new()
+        .route(
+            "/api",
+            get(
+                move |axum::extract::Query(params): axum::extract::Query<
+                    HashMap<String, String>,
+                >| {
+                    let caps = params.get("t").is_some_and(|kind| kind == "caps");
+                    let body = if caps {
+                        FEED_CAPS.to_owned()
+                    } else {
+                        listed.lock().map(|body| body.clone()).unwrap_or_default()
+                    };
+                    async move {
+                        let content_type = if caps {
+                            "application/xml"
+                        } else {
+                            "application/rss+xml"
+                        };
+                        ([(header::CONTENT_TYPE, content_type)], body)
+                    }
+                },
+            ),
+        )
+        .route(
+            "/getnzb/release.nzb",
+            get({
+                let grabs = Arc::clone(&grabs);
+                move || {
+                    let call = grabs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async move {
+                        match grab {
+                            GrabAnswer::Nzb => (
+                                [(header::CONTENT_TYPE, "application/x-nzb")],
+                                NZB.to_owned(),
+                            )
+                                .into_response(),
+                            GrabAnswer::FirstPaced(secs) if call == 0 => (
+                                StatusCode::TOO_MANY_REQUESTS,
+                                [(header::RETRY_AFTER, secs.to_string())],
+                            )
+                                .into_response(),
+                            GrabAnswer::FirstPaced(_) => (
+                                [(header::CONTENT_TYPE, "application/x-nzb")],
+                                NZB.to_owned(),
+                            )
+                                .into_response(),
+                        }
+                    }
+                }
+            }),
+        );
+    let (base, server) = serve_loopback(router).await.expect("feed serves");
+    if let Ok(mut body) = body.lock() {
+        *body = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+ <channel>{limits}
+  <item>
+   <title>{title}</title>
+   <guid>{title}</guid>
+   <enclosure url="{base}/getnzb/release.nzb" length="{FEED_SIZE}" type="application/x-nzb"/>
+   <newznab:attr name="category" value="3040"/>
+   <newznab:attr name="size" value="{FEED_SIZE}"/>
+   <newznab:attr name="files" value="12"/>
+  </item>
+ </channel>
+</rss>"#
+        );
+    }
+    Feed {
+        base,
+        grabs,
+        _server: server,
+    }
+}
+
+/// The indexers' Newznab clients over a clock the test drives, so a cap's
+/// wait is measured from the test's time.
+fn newznab_on_clock(clock: &Arc<ManualClock>) -> NewznabIndexers {
+    let http = droppedneedle_kernel::http_client::HttpClientFactory::new().expect("http");
+    Providers::unpaced_on(
+        Arc::new(droppedneedle_providers::ReqwestWire::new(&http)),
+        Arc::clone(clock) as Arc<dyn droppedneedle_kernel::clock::Clock>,
+        ProviderEndpoints::closed(),
+    )
+    .newznab
+}
+
+/// A Usenet source over `clients` and one Newznab entry per tuple, in
+/// priority order.
+async fn source_over(
+    journal: &Arc<Journal>,
+    clients: UsenetClients,
+    entries: Vec<(&str, NewznabClient, u32)>,
+) -> UsenetSource {
+    let indexers: Vec<Arc<dyn Indexer>> = entries
+        .into_iter()
+        .map(|(id, client, priority)| {
+            Arc::new(NewznabIndexer::new(
+                vec![NewznabIndexerEntry {
+                    client,
+                    id: id.to_owned(),
+                    name: id.to_owned(),
+                    categories: vec![3040],
+                    enabled: true,
+                    priority,
+                    limit: 100,
+                }],
+                WAIT,
+                WAIT,
+            )) as Arc<dyn Indexer>
+        })
+        .collect();
+    UsenetSource::new(
+        clients,
+        indexers,
+        test_policy(),
+        Arc::clone(journal),
+        None,
+        no_targets(journal).await,
+    )
+}
+
+/// A SABnzbd queue at its mock, with its downloads mount under `dir`.
+fn sab_queue(base: &str, dir: &Path) -> UsenetQueue {
+    UsenetQueue::Sabnzbd(Arc::new(SabnzbdQueue::new(
+        SabnzbdClient::new(
+            reqwest::Client::new(),
+            grab_http(),
+            public_grab_http(),
+            base,
+            "SABKEY",
+            2,
+            Duration::from_millis(1),
+        ),
+        base,
+        "SABKEY",
+        dir.join("complete"),
+        test_policy(),
+    )))
+}
+
+/// A paced grab through the source seam keeps the wait the indexer named,
+/// for SABnzbd and NZBGet alike, and never looks like a rejected release.
+#[tokio::test]
+async fn nzb_paced_retry_after_survives_the_source_seam() {
+    use droppedneedle_acquire::downloads::sources::SourceError;
+
+    const NOW: i64 = 1_700_000_000;
+    let clock = Arc::new(ManualClock::at(NOW * 1000));
+    let oldest = time::OffsetDateTime::from_unix_timestamp(NOW - 86_400 + 120)
+        .expect("stamp")
+        .format(&time::format_description::well_known::Rfc2822)
+        .expect("rfc2822");
+    let limits = format!(
+        r#"<newznab:apilimits apiCurrent="1" apiMax="100" grabCurrent="1" grabMax="1" grabOldestTime="{oldest}"/>"#
+    );
+    let feed = one_release_feed("Portishead - Dummy (1994) [FLAC]", &limits, GrabAnswer::Nzb).await;
+    let newznab = newznab_on_clock(&clock);
+    let client = newznab.client("paced", "Paced", &format!("{}/api", feed.base), "NZKEY");
+    let dir = ScratchDir::new("paced-seam");
+
+    let sab = SabnzbdMock::new();
+    let (sab_base, _sab_server) = serve_loopback(sab.router()).await.expect("sab serves");
+    let journal = journal_with_task("t-sab-paced", "Portishead", "Dummy").await;
+    let source = source_over(
+        &journal,
+        sab_queue(&sab_base, &dir).into(),
+        vec![("paced", client.clone(), 1)],
+    )
+    .await;
+    let error = source
+        .enqueue("t-sab-paced", 0)
+        .await
+        .expect_err("the grab is paced");
+    assert!(
+        matches!(
+            error,
+            SourceError::Paced {
+                retry_after: Some(120),
+                ..
+            }
+        ),
+        "SABnzbd: {error:?}"
+    );
+    assert_eq!(
+        feed.grabs.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a capped grab is never sent"
+    );
+
+    let nzbget = NzbgetMock::new();
+    let (nzbget_base, _nzbget_server) = serve_loopback(nzbget.router())
+        .await
+        .expect("nzbget serves");
+    let queue = NzbgetQueue::new(
+        NzbgetClient::new(
+            droppedneedle_kernel::http_client::HttpClientFactory::new()
+                .expect("http")
+                .same_host_redirects()
+                .clone(),
+            grab_http(),
+            public_grab_http(),
+            &nzbget_base,
+            "",
+            "",
+            2,
+            Duration::from_millis(1),
+        ),
+        &nzbget_base,
+        dir.join("nzbget"),
+        test_policy(),
+    );
+    let journal = journal_with_task("t-nzb-paced", "Portishead", "Dummy").await;
+    let source = source_over(
+        &journal,
+        UsenetQueue::Nzbget(Arc::new(queue)).into(),
+        vec![("paced", client, 1)],
+    )
+    .await;
+    let error = source
+        .enqueue("t-nzb-paced", 0)
+        .await
+        .expect_err("the grab is paced");
+    assert!(
+        matches!(
+            error,
+            SourceError::Paced {
+                retry_after: Some(120),
+                ..
+            }
+        ),
+        "NZBGet: {error:?}"
+    );
+}
+
+/// A capped indexer's warm search cache is not served, and the pick falls
+/// through to the next indexer's release instead of retrying the capped one.
+#[tokio::test]
+async fn capped_indexer_is_skipped_in_cache_and_enqueue_pick() {
+    let clock = Arc::new(ManualClock::at(1_700_000_000_000));
+    let newznab = newznab_on_clock(&clock);
+    let primed = "Portishead - Dummy (1994) [FLAC]";
+    let other = "Portishead - Dummy (1994) [FLAC] [Remaster]";
+    let capped = one_release_feed(
+        primed,
+        r#"<newznab:apilimits apiCurrent="1" apiMax="100" grabCurrent="1" grabMax="1"/>"#,
+        GrabAnswer::Nzb,
+    )
+    .await;
+    let fresh = one_release_feed(other, "", GrabAnswer::Nzb).await;
+    let dir = ScratchDir::new("capped-indexer");
+    let sab = SabnzbdMock::new();
+    let (sab_base, _sab_server) = serve_loopback(sab.router()).await.expect("sab serves");
+    let journal = journal_with_task("t-skip", "Portishead", "Dummy").await;
+    let source = source_over(
+        &journal,
+        sab_queue(&sab_base, &dir).into(),
+        vec![
+            (
+                "capped",
+                newznab.client("capped", "Capped", &format!("{}/api", capped.base), "NZKEY"),
+                1,
+            ),
+            (
+                "fresh",
+                newznab.client("fresh", "Fresh", &format!("{}/api", fresh.base), "NZKEY"),
+                2,
+            ),
+        ],
+    )
+    .await;
+
+    // The first look warms both caches; the cap is read from this answer.
+    let first = source
+        .search(&album("Portishead", "Dummy"))
+        .await
+        .expect("searches");
+    let titles: Vec<&str> = first
+        .iter()
+        .map(|candidate| candidate.view.title.as_str())
+        .collect();
+    assert!(titles.contains(&primed), "{titles:?}");
+    assert!(titles.contains(&other), "{titles:?}");
+
+    // The capped indexer's cached copy is not served again.
+    let second = source
+        .search(&album("Portishead", "Dummy"))
+        .await
+        .expect("searches");
+    let titles: Vec<&str> = second
+        .iter()
+        .map(|candidate| candidate.view.title.as_str())
+        .collect();
+    assert!(!titles.contains(&primed), "capped cache served: {titles:?}");
+    assert!(titles.contains(&other), "{titles:?}");
+
+    let handle = source.enqueue("t-skip", 0).await.expect("takes the other");
+    assert_eq!(
+        handle.release_identity,
+        usenet_identity(other, FEED_SIZE),
+        "the pick moves to the indexer that can still grab"
+    );
+    assert_eq!(
+        capped.grabs.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the capped indexer is never asked"
+    );
+    assert_eq!(
+        fresh.grabs.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the other indexer's grab is sent"
+    );
+}
+
+/// A grab the indexer answers with a 429 moves the pick to the next
+/// indexer rather than failing the task; when every indexer is capped the
+/// task waits instead of being rejected as having no source.
+#[tokio::test]
+async fn paced_grabs_fall_over_and_pace_the_task_when_every_indexer_is_capped() {
+    use droppedneedle_acquire::downloads::sources::SourceError;
+
+    let clock = Arc::new(ManualClock::at(1_700_000_000_000));
+    let newznab = newznab_on_clock(&clock);
+    let first_choice = "Portishead - Dummy (1994) [FLAC]";
+    let other = "Portishead - Dummy (1994) [FLAC] [Remaster]";
+    let paced = one_release_feed(first_choice, "", GrabAnswer::FirstPaced(120)).await;
+    let fresh = one_release_feed(other, "", GrabAnswer::Nzb).await;
+    let dir = ScratchDir::new("paced-grab");
+    let sab = SabnzbdMock::new();
+    let (sab_base, _sab_server) = serve_loopback(sab.router()).await.expect("sab serves");
+    let journal = journal_with_task("t-fallover", "Portishead", "Dummy").await;
+    let source = source_over(
+        &journal,
+        sab_queue(&sab_base, &dir).into(),
+        vec![
+            (
+                "paced",
+                newznab.client("paced", "Paced", &format!("{}/api", paced.base), "NZKEY"),
+                1,
+            ),
+            (
+                "fresh",
+                newznab.client("fresh", "Fresh", &format!("{}/api", fresh.base), "NZKEY"),
+                2,
+            ),
+        ],
+    )
+    .await;
+    let handle = source
+        .enqueue("t-fallover", 0)
+        .await
+        .expect("the next indexer takes it");
+    assert_eq!(
+        handle.release_identity,
+        usenet_identity(other, FEED_SIZE),
+        "the paced release is skipped"
+    );
+    assert_eq!(
+        paced.grabs.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the paced grab was asked once"
+    );
+    assert_eq!(
+        fresh.grabs.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the other indexer's grab is sent"
+    );
+
+    // Every indexer capped: the task waits for the shortest cap.
+    let capped_a = one_release_feed(
+        first_choice,
+        r#"<newznab:apilimits apiCurrent="1" apiMax="100" grabCurrent="1" grabMax="1"/>"#,
+        GrabAnswer::Nzb,
+    )
+    .await;
+    let capped_b = one_release_feed(
+        other,
+        r#"<newznab:apilimits apiCurrent="1" apiMax="100" grabCurrent="1" grabMax="1"/>"#,
+        GrabAnswer::Nzb,
+    )
+    .await;
+    let journal = journal_with_task("t-both-capped", "Portishead", "Dummy").await;
+    let source = source_over(
+        &journal,
+        UsenetQueue::Sabnzbd(Arc::new(SabnzbdQueue::new(
+            SabnzbdClient::new(
+                reqwest::Client::new(),
+                grab_http(),
+                public_grab_http(),
+                &sab_base,
+                "SABKEY",
+                2,
+                Duration::from_millis(1),
+            ),
+            &sab_base,
+            "SABKEY",
+            dir.join("complete"),
+            test_policy(),
+        )))
+        .into(),
+        vec![
+            (
+                "capped-a",
+                newznab.client(
+                    "capped-a",
+                    "Capped A",
+                    &format!("{}/api", capped_a.base),
+                    "NZKEY",
+                ),
+                1,
+            ),
+            (
+                "capped-b",
+                newznab.client(
+                    "capped-b",
+                    "Capped B",
+                    &format!("{}/api", capped_b.base),
+                    "NZKEY",
+                ),
+                2,
+            ),
+        ],
+    )
+    .await;
+    let error = source
+        .enqueue("t-both-capped", 0)
+        .await
+        .expect_err("both indexers are capped");
+    assert!(
+        matches!(
+            error,
+            SourceError::Paced {
+                retry_after: Some(_),
+                ..
+            }
+        ),
+        "a capped pick is paced, never rejected: {error:?}"
+    );
+    assert_eq!(
+        capped_a.grabs.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no capped grab is sent"
+    );
+    assert_eq!(
+        capped_b.grabs.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no capped grab is sent"
+    );
+}
+
+fn nzbget_queue(base: &str, mount: PathBuf) -> UsenetQueue {
+    UsenetQueue::Nzbget(Arc::new(NzbgetQueue::new(
+        NzbgetClient::new(
+            reqwest::Client::new(),
+            grab_http(),
+            public_grab_http(),
+            base,
+            "",
+            "",
+            2,
+            Duration::from_millis(1),
+        ),
+        base,
+        mount,
+        test_policy(),
+    )))
+}
+
+#[tokio::test]
+async fn usenet_discard_removes_completed_job_folder_in_category_for_sabnzbd_and_nzbget() {
+    let dir = ScratchDir::new("usenet-discard-ok");
+    let journal = journal_with_task("t-discard", "Portishead", "Dummy").await;
+
+    // SABnzbd: completed job inside a category subfolder with sidecars and nested folders.
+    let sab_mock = SabnzbdMock::new();
+    let (sab_base, _sab_server) = serve_loopback(sab_mock.router()).await.expect("sab serves");
+    let sab_mount = dir.join("complete");
+    let sab_cat = sab_mount.join("music");
+    let sab_job_name = "droppedneedle-0123456789abcdef0123456789abcdef-0";
+    let sab_job = sab_cat.join(sab_job_name);
+    let sab_sibling = sab_cat.join("other-album");
+    std::fs::create_dir_all(sab_job.join("disc1")).expect("sab job tree");
+    std::fs::create_dir_all(&sab_sibling).expect("sab sibling");
+    std::fs::write(sab_job.join("cover.jpg"), b"jpg").expect("cover");
+    std::fs::write(sab_job.join("album.nfo"), b"nfo").expect("nfo");
+    std::fs::write(sab_job.join("disc1/01.flac"), b"flac").expect("track");
+    std::fs::write(sab_sibling.join("keep.flac"), b"keep").expect("sibling");
+    sab_mock.history_job(
+        "SABnzbd_nzo_done1",
+        sab_job_name,
+        "Completed",
+        &format!("/data/Downloads/complete/music/{sab_job_name}"),
+        1024,
+        "",
+    );
+    let sab_source = UsenetSource::new(
+        sab_queue(&sab_base, &dir).into(),
+        Vec::new(),
+        test_policy(),
+        journal.clone(),
+        None,
+        no_targets(&journal).await,
+    );
+    let sab_handle = SourceHandle {
+        job_name: sab_job_name.to_owned(),
+        nzo_id: "SABnzbd_nzo_done1".to_owned(),
+        ..SourceHandle::new(SourceTag::Usenet)
+    };
+    assert!(
+        sab_source
+            .discard(&sab_handle)
+            .await
+            .expect("sabnzbd discard succeeds")
+    );
+    assert!(!sab_job.exists(), "SABnzbd job folder removed");
+    assert!(sab_cat.is_dir(), "SABnzbd category folder stays");
+    assert!(
+        sab_sibling.join("keep.flac").is_file(),
+        "SABnzbd sibling stays"
+    );
+    assert!(
+        sab_mock.state().history_slots.is_empty(),
+        "SABnzbd history cleared"
+    );
+
+    // NZBGet: completed job inside a category subfolder with sidecars and nested folders.
+    let nzb_mock = NzbgetMock::new();
+    let (nzb_base, _nzb_server) = serve_loopback(nzb_mock.router())
+        .await
+        .expect("nzbget serves");
+    let nzb_mount = dir.join("nzbget");
+    let nzb_cat = nzb_mount.join("music");
+    let nzb_job_name = "droppedneedle-0123456789abcdef0123456789abcdef-1";
+    let nzb_job = nzb_cat.join(nzb_job_name);
+    let nzb_sibling = nzb_cat.join("other-album");
+    std::fs::create_dir_all(nzb_job.join("sub")).expect("nzb job tree");
+    std::fs::create_dir_all(&nzb_sibling).expect("nzb sibling");
+    std::fs::write(nzb_job.join("cover.jpg"), b"jpg").expect("cover");
+    std::fs::write(nzb_job.join("album.cue"), b"cue").expect("cue");
+    std::fs::write(nzb_job.join("sub/01.flac"), b"flac").expect("track");
+    std::fs::write(nzb_sibling.join("keep.flac"), b"keep").expect("sibling");
+    nzb_mock.history_job(
+        7,
+        nzb_job_name,
+        "SUCCESS/ALL",
+        &format!("/downloads/completed/music/{nzb_job_name}"),
+        1024,
+    );
+    let nzb_source = UsenetSource::new(
+        nzbget_queue(&nzb_base, nzb_mount).into(),
+        Vec::new(),
+        test_policy(),
+        journal.clone(),
+        None,
+        no_targets(&journal).await,
+    );
+    let nzb_handle = SourceHandle {
+        job_name: nzb_job_name.to_owned(),
+        nzo_id: "7".to_owned(),
+        ..SourceHandle::new(SourceTag::Usenet)
+    };
+    assert!(
+        nzb_source
+            .discard(&nzb_handle)
+            .await
+            .expect("nzbget discard succeeds")
+    );
+    assert!(!nzb_job.exists(), "NZBGet job folder removed");
+    assert!(nzb_cat.is_dir(), "NZBGet category folder stays");
+    assert!(
+        nzb_sibling.join("keep.flac").is_file(),
+        "NZBGet sibling stays"
+    );
+    assert!(
+        nzb_mock.state().history.is_empty(),
+        "NZBGet history cleared"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn usenet_discard_fails_closed_without_clearing_history_on_faults() {
+    use droppedneedle_acquire::downloads::SourceError;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let dir = ScratchDir::new("usenet-discard-faults");
+    let journal = journal_with_task("t-fault", "Portishead", "Dummy").await;
+    let sab_mock = SabnzbdMock::new();
+    let (sab_base, _sab_server) = serve_loopback(sab_mock.router()).await.expect("sab serves");
+    let mount = dir.join("complete");
+    let cat = mount.join("music");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&cat).expect("category");
+    std::fs::create_dir_all(outside.join("secret")).expect("outside");
+    std::fs::write(outside.join("secret/keep.txt"), b"secret").expect("secret");
+
+    // 1. Symlink at the job folder: refused, outside untouched, history stays.
+    let sym_job = "droppedneedle-sym-0";
+    std::os::unix::fs::symlink(outside.join("secret"), cat.join(sym_job)).expect("symlink");
+    sab_mock.history_job(
+        "SABnzbd_nzo_sym",
+        sym_job,
+        "Completed",
+        &format!("/data/Downloads/complete/music/{sym_job}"),
+        128,
+        "",
+    );
+    let source = UsenetSource::new(
+        sab_queue(&sab_base, &dir).into(),
+        Vec::new(),
+        test_policy(),
+        journal.clone(),
+        None,
+        no_targets(&journal).await,
+    );
+    let sym_handle = SourceHandle {
+        job_name: sym_job.to_owned(),
+        nzo_id: "SABnzbd_nzo_sym".to_owned(),
+        ..SourceHandle::new(SourceTag::Usenet)
+    };
+    let err = source
+        .discard(&sym_handle)
+        .await
+        .expect_err("symlink job must fail closed");
+    assert!(
+        matches!(err, SourceError::LocalFault(_)),
+        "expected LocalFault, got {err:?}"
+    );
+    assert!(
+        outside.join("secret/keep.txt").is_file(),
+        "symlink target untouched"
+    );
+    assert_eq!(
+        sab_mock.state().history_slots.len(),
+        1,
+        "history kept after symlink fault"
+    );
+
+    // 2. Read-only job folder: removal fails with EACCES, history stays.
+    let ro_job = "droppedneedle-ro-0";
+    let ro_dir = cat.join(ro_job);
+    std::fs::create_dir_all(&ro_dir).expect("ro dir");
+    std::fs::write(ro_dir.join("cover.jpg"), b"jpg").expect("cover");
+    let _guard = RestoreMode(ro_dir.clone());
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).expect("chmod 555");
+    sab_mock.state().history_slots.clear();
+    sab_mock.history_job(
+        "SABnzbd_nzo_ro",
+        ro_job,
+        "Completed",
+        &format!("/data/Downloads/complete/music/{ro_job}"),
+        128,
+        "",
+    );
+    let ro_handle = SourceHandle {
+        job_name: ro_job.to_owned(),
+        nzo_id: "SABnzbd_nzo_ro".to_owned(),
+        ..SourceHandle::new(SourceTag::Usenet)
+    };
+    let err = source
+        .discard(&ro_handle)
+        .await
+        .expect_err("read-only folder must fail closed");
+    assert!(
+        matches!(err, SourceError::LocalFault(_)),
+        "expected LocalFault, got {err:?}"
+    );
+    assert!(ro_dir.join("cover.jpg").is_file(), "read-only file stays");
+    assert_eq!(
+        sab_mock.state().history_slots.len(),
+        1,
+        "history kept after read-only fault"
+    );
+    drop(_guard);
+
+    // 3. Offline / missing mount: refused without clearing history.
+    let missing_dir = ScratchDir::new("usenet-discard-offline");
+    let offline_source = UsenetSource::new(
+        sab_queue(&sab_base, &missing_dir).into(),
+        Vec::new(),
+        test_policy(),
+        journal.clone(),
+        None,
+        no_targets(&journal).await,
+    );
+    let err = offline_source
+        .discard(&ro_handle)
+        .await
+        .expect_err("offline mount must fail closed");
+    assert!(
+        matches!(err, SourceError::LocalFault(_)),
+        "expected LocalFault, got {err:?}"
+    );
+    assert_eq!(
+        sab_mock.state().history_slots.len(),
+        1,
+        "history kept when mount is unhealthy"
+    );
+}
+
+#[tokio::test]
+async fn usenet_discard_handles_collision_suffix_refuses_foreign_and_client_gone() {
+    let dir = ScratchDir::new("usenet-discard-names");
+    let journal = journal_with_task("t-names", "Portishead", "Dummy").await;
+    let sab_mock = SabnzbdMock::new();
+    let (sab_base, _sab_server) = serve_loopback(sab_mock.router()).await.expect("sab serves");
+    let cat = dir.join("complete/music");
+    std::fs::create_dir_all(&cat).expect("category");
+
+    // 1. SABnzbd collision-suffixed folder (`<job>.2`) is removed.
+    let job_name = "droppedneedle-0123456789abcdef0123456789abcdef-0";
+    let suffixed = cat.join(format!("{job_name}.2"));
+    std::fs::create_dir_all(&suffixed).expect("suffixed folder");
+    std::fs::write(suffixed.join("cover.jpg"), b"jpg").expect("cover");
+    sab_mock.history_job(
+        "SABnzbd_nzo_col",
+        job_name,
+        "Completed",
+        &format!("/data/Downloads/complete/music/{job_name}.2"),
+        128,
+        "",
+    );
+    let source = UsenetSource::new(
+        sab_queue(&sab_base, &dir).into(),
+        Vec::new(),
+        test_policy(),
+        journal.clone(),
+        None,
+        no_targets(&journal).await,
+    );
+    let col_handle = SourceHandle {
+        job_name: job_name.to_owned(),
+        nzo_id: "SABnzbd_nzo_col".to_owned(),
+        ..SourceHandle::new(SourceTag::Usenet)
+    };
+    assert!(
+        source
+            .discard(&col_handle)
+            .await
+            .expect("discards suffixed")
+    );
+    assert!(!suffixed.exists(), "collision-suffixed job folder removed");
+    assert!(sab_mock.state().history_slots.is_empty());
+
+    // 2. Foreign folder name is left untouched on disk while history clears.
+    let foreign = cat.join("someone-elses-album");
+    std::fs::create_dir_all(&foreign).expect("foreign folder");
+    std::fs::write(foreign.join("01.flac"), b"flac").expect("foreign file");
+    sab_mock.history_job(
+        "SABnzbd_nzo_for",
+        "droppedneedle-foreign-0",
+        "Completed",
+        "/data/Downloads/complete/music/someone-elses-album",
+        128,
+        "",
+    );
+    let foreign_handle = SourceHandle {
+        job_name: "droppedneedle-foreign-0".to_owned(),
+        nzo_id: "SABnzbd_nzo_for".to_owned(),
+        ..SourceHandle::new(SourceTag::Usenet)
+    };
+    assert!(
+        source
+            .discard(&foreign_handle)
+            .await
+            .expect("foreign folder skips local remove")
+    );
+    assert!(
+        foreign.join("01.flac").is_file(),
+        "foreign folder must stay untouched"
+    );
+
+    // 3. ClientGone (NZBGet handle when only SABnzbd is configured) still returns Ok(true).
+    let gone_handle = SourceHandle {
+        job_name: "droppedneedle-gone-0".to_owned(),
+        nzo_id: "42".to_owned(),
+        ..SourceHandle::new(SourceTag::Usenet)
+    };
+    assert!(
+        source
+            .discard(&gone_handle)
+            .await
+            .expect("ClientGone returns Ok(true)")
+    );
+}
+
+fn slskd_source_for(
+    mock: &MockSlskd,
+    downloads: impl Into<droppedneedle_acquire::landing::DownloadsFolder>,
+    journal: Arc<Journal>,
+    targets: Arc<droppedneedle_acquire::target::Targets>,
+) -> SlskdSource {
+    let repo = SlskdRepository::new(
+        SlskdClient::new(ReqwestSlskdHttp::new(
+            reqwest::Client::new(),
+            &mock.base_url(),
+            MOCK_API_KEY,
+        )),
+        &mock.base_url(),
+        MOCK_API_KEY,
+        downloads,
+        DownloadPolicy {
+            search_timeout: Duration::from_secs(2),
+            completion_grace: Duration::from_secs(2),
+            poll_interval: Duration::from_millis(10),
+            ..DownloadPolicy::default()
+        },
+    );
+    SlskdSource::new(Arc::new(repo), journal, targets)
+}
+
+#[tokio::test]
+async fn slskd_discard_removes_enqueued_files_and_empty_folders_while_keeping_siblings() {
+    let mock = MockSlskd::start().await.expect("mock starts");
+    let dir = ScratchDir::new("slskd-discard-ok");
+    let mount = dir.join("downloads");
+    let journal = journal_with_task("t-slskd-clean", "Portishead", "Dummy").await;
+    let targets = no_targets(&journal).await;
+
+    // Case 1: album with disc subfolder, leftover track and sidecars -> all removed + empty folders rmdir'd.
+    let disc_dir = mount.join("Dummy (1994)/Disc 1");
+    std::fs::create_dir_all(&disc_dir).expect("disc dir");
+    std::fs::write(disc_dir.join("01 Mysterons.flac"), b"flac-data").expect("track");
+    std::fs::write(disc_dir.join("cover.jpg"), b"jpg").expect("cover");
+    let track_remote = r"@@music\Dummy (1994)\Disc 1\01 Mysterons.flac".to_owned();
+    let cover_remote = r"@@music\Dummy (1994)\Disc 1\cover.jpg".to_owned();
+    mock.inject_transfer("peer", &track_remote, 9, "Completed, Succeeded", None, None);
+    mock.inject_transfer("peer", &cover_remote, 3, "Completed, Succeeded", None, None);
+
+    let source = slskd_source_for(&mock, mount.clone(), journal.clone(), targets.clone());
+    let handle = SourceHandle {
+        username: "peer".to_owned(),
+        filenames: vec![track_remote.clone(), cover_remote.clone()],
+        sizes: vec![9, 3],
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    assert!(source.discard(&handle).await.expect("discard succeeds"));
+    assert!(!disc_dir.exists(), "empty disc folder removed");
+    assert!(
+        !mount.join("Dummy (1994)").exists(),
+        "empty parent album folder removed"
+    );
+    assert!(mount.is_dir(), "mount root stays");
+    let status = source.poll(&handle).await.expect("polls");
+    assert!(
+        status.succeeded_filenames.is_empty(),
+        "slskd history cleared"
+    );
+
+    // Case 2: sibling unrelated file + size-mismatched file stay untouched and keep folder non-empty.
+    let shared_dir = mount.join("Shared Album");
+    std::fs::create_dir_all(&shared_dir).expect("shared dir");
+    std::fs::write(shared_dir.join("01.flac"), b"good").expect("good");
+    std::fs::write(shared_dir.join("02.flac"), b"wrong-length").expect("mismatch");
+    std::fs::write(shared_dir.join("unrelated.txt"), b"keep me").expect("sibling");
+    let good_remote = r"@@music\Shared Album\01.flac".to_owned();
+    let mismatch_remote = r"@@music\Shared Album\02.flac".to_owned();
+    mock.inject_transfer("peer", &good_remote, 4, "Completed, Succeeded", None, None);
+    mock.inject_transfer(
+        "peer",
+        &mismatch_remote,
+        999,
+        "Completed, Succeeded",
+        None,
+        None,
+    );
+    let shared_handle = SourceHandle {
+        username: "peer".to_owned(),
+        filenames: vec![good_remote, mismatch_remote],
+        sizes: vec![4, 999],
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    assert!(
+        source
+            .discard(&shared_handle)
+            .await
+            .expect("discard succeeds")
+    );
+    assert!(
+        !shared_dir.join("01.flac").exists(),
+        "matching file removed"
+    );
+    assert!(
+        shared_dir.join("02.flac").is_file(),
+        "size-mismatched file kept"
+    );
+    assert!(
+        shared_dir.join("unrelated.txt").is_file(),
+        "unrelated sibling kept"
+    );
+    assert!(shared_dir.is_dir(), "non-empty folder kept");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn slskd_discard_fails_closed_without_clearing_history_on_mount_faults() {
+    use droppedneedle_acquire::downloads::SourceError;
+    use droppedneedle_acquire::landing::DownloadsFolder;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let mock = MockSlskd::start().await.expect("mock starts");
+    let dir = ScratchDir::new("slskd-discard-faults");
+    let journal = journal_with_task("t-slskd-fault", "Portishead", "Dummy").await;
+    let targets = no_targets(&journal).await;
+    let remote = r"@@music\Dummy\cover.jpg".to_owned();
+    mock.inject_transfer("peer", &remote, 3, "Completed, Succeeded", None, None);
+    let handle = SourceHandle {
+        username: "peer".to_owned(),
+        filenames: vec![remote.clone()],
+        sizes: vec![3],
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+
+    // 1. Missing/offline mount fails closed without clearing slskd transfer records.
+    let offline = slskd_source_for(
+        &mock,
+        dir.join("missing-mount"),
+        journal.clone(),
+        targets.clone(),
+    );
+    let err = offline
+        .discard(&handle)
+        .await
+        .expect_err("offline mount must fail closed");
+    assert!(
+        matches!(err, SourceError::LocalFault(_)),
+        "expected LocalFault, got {err:?}"
+    );
+    let progress = offline.poll(&handle).await.expect("polls");
+    assert_eq!(
+        progress.succeeded_filenames,
+        vec![remote.clone()],
+        "slskd transfer record kept after offline mount fault"
+    );
+
+    // 2. Linked downloads subfolder fails closed without clearing slskd transfer records.
+    let root = dir.join("root");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&root).expect("root");
+    std::fs::create_dir_all(outside.join("Dummy")).expect("outside");
+    std::fs::write(outside.join("Dummy/cover.jpg"), b"jpg").expect("outside cover");
+    std::os::unix::fs::symlink(&outside, root.join("sub")).expect("linked sub");
+    let linked = slskd_source_for(
+        &mock,
+        DownloadsFolder::with_subpath(root, "sub"),
+        journal.clone(),
+        targets.clone(),
+    );
+    let err = linked
+        .discard(&handle)
+        .await
+        .expect_err("linked subfolder must fail closed");
+    assert!(
+        matches!(err, SourceError::LocalFault(_)),
+        "expected LocalFault, got {err:?}"
+    );
+    assert!(
+        outside.join("Dummy/cover.jpg").is_file(),
+        "linked target untouched"
+    );
+    let progress = linked.poll(&handle).await.expect("polls");
+    assert_eq!(
+        progress.succeeded_filenames,
+        vec![remote.clone()],
+        "slskd transfer record kept after linked subfolder fault"
+    );
+
+    // 3. Read-only folder fails closed without clearing slskd transfer records.
+    let mount = dir.join("downloads");
+    let album = mount.join("Dummy");
+    std::fs::create_dir_all(&album).expect("album");
+    std::fs::write(album.join("cover.jpg"), b"jpg").expect("cover");
+    let _guard = RestoreMode(album.clone());
+    std::fs::set_permissions(&album, std::fs::Permissions::from_mode(0o555)).expect("chmod 555");
+    let ro = slskd_source_for(&mock, mount, journal, targets);
+    let err = ro
+        .discard(&handle)
+        .await
+        .expect_err("read-only folder must fail closed");
+    assert!(
+        matches!(err, SourceError::LocalFault(_)),
+        "expected LocalFault, got {err:?}"
+    );
+    let progress = ro.poll(&handle).await.expect("polls");
+    assert_eq!(
+        progress.succeeded_filenames,
+        vec![remote],
+        "slskd transfer record kept after read-only fault"
+    );
+    drop(_guard);
+    assert!(album.join("cover.jpg").is_file(), "read-only file stays");
+}
+
+#[tokio::test]
+async fn slskd_discard_aborts_active_transfers_and_skips_disk_for_queued_only() {
+    let mock = MockSlskd::start().await.expect("mock starts");
+    let dir = ScratchDir::new("slskd-discard-states");
+    let journal = journal_with_task("t-slskd-states", "Portishead", "Dummy").await;
+    let targets = no_targets(&journal).await;
+
+    // 1. Queued-only transfer skips disk cleanup completely (works even on missing mount).
+    let queued_remote = r"@@music\Dummy\01.flac".to_owned();
+    mock.inject_transfer_progress(
+        "peer",
+        &queued_remote,
+        100,
+        0,
+        "Queued, Remotely",
+        None,
+        None,
+    );
+    let offline_source = slskd_source_for(
+        &mock,
+        dir.join("missing-mount"),
+        journal.clone(),
+        targets.clone(),
+    );
+    let queued_handle = SourceHandle {
+        username: "peer".to_owned(),
+        filenames: vec![queued_remote.clone()],
+        sizes: vec![100],
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    assert!(
+        offline_source
+            .discard(&queued_handle)
+            .await
+            .expect("queued-only discard skips missing mount")
+    );
+    let client = SlskdClient::new(ReqwestSlskdHttp::new(
+        reqwest::Client::new(),
+        &mock.base_url(),
+        MOCK_API_KEY,
+    ));
+    assert!(
+        client
+            .get_downloads("peer")
+            .await
+            .expect("downloads")
+            .is_empty(),
+        "queued transfer cleared in slskd"
+    );
+
+    // 2. Active transfer alongside a completed file: aborts active transfer, removes completed file, clears slskd.
+    let mount = dir.join("downloads");
+    let album = mount.join("Mixed");
+    std::fs::create_dir_all(&album).expect("album");
+    std::fs::write(album.join("01.flac"), b"done").expect("done file");
+    let done_remote = r"@@music\Mixed\01.flac".to_owned();
+    let active_remote = r"@@music\Mixed\02.flac".to_owned();
+    mock.inject_transfer("peer", &done_remote, 4, "Completed, Succeeded", None, None);
+    mock.inject_transfer_progress("peer", &active_remote, 100, 50, "InProgress", None, None);
+    let source = slskd_source_for(&mock, mount.clone(), journal.clone(), targets.clone());
+    let mixed_handle = SourceHandle {
+        username: "peer".to_owned(),
+        filenames: vec![done_remote, active_remote],
+        sizes: vec![4, 100],
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    assert!(
+        source
+            .discard(&mixed_handle)
+            .await
+            .expect("mixed discard succeeds")
+    );
+    assert!(!album.join("01.flac").exists(), "completed file removed");
+    assert!(!album.exists(), "empty album folder removed");
+    assert!(
+        client
+            .get_downloads("peer")
+            .await
+            .expect("downloads")
+            .is_empty(),
+        "both active and completed transfers cleared in slskd"
+    );
+
+    // 3. Already-purged slskd history (matched_transfers == 0, e.g. 90-day expiry): still removes files on disk.
+    let expired_dir = mount.join("Expired");
+    std::fs::create_dir_all(&expired_dir).expect("expired dir");
+    std::fs::write(expired_dir.join("01.flac"), b"old!").expect("old file");
+    let expired_handle = SourceHandle {
+        username: "ghost".to_owned(),
+        filenames: vec![r"@@music\Expired\01.flac".to_owned()],
+        sizes: vec![4],
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    assert!(
+        source
+            .discard(&expired_handle)
+            .await
+            .expect("expired discard succeeds")
+    );
+    assert!(
+        !expired_dir.exists(),
+        "expired file and empty folder removed"
+    );
+
+    // 4. Empty filenames handle skips disk without faulting on missing mount.
+    let empty_handle = SourceHandle {
+        username: "peer".to_owned(),
+        filenames: Vec::new(),
+        sizes: Vec::new(),
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    assert!(
+        offline_source
+            .discard(&empty_handle)
+            .await
+            .expect("empty handle succeeds")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn slskd_discard_protects_unrelated_copies_keeps_completed_on_abort_fault_and_preserves_peer_dir()
+ {
+    use droppedneedle_acquire::downloads::SourceError;
+
+    let mock = MockSlskd::start().await.expect("mock starts");
+    let dir = ScratchDir::new("slskd-discard-regression");
+    let mount = dir.join("downloads");
+    let journal = journal_with_task("t-slskd-reg", "Portishead", "Dummy").await;
+    let targets = no_targets(&journal).await;
+
+    // 1. Already-removed imported track in Dummy (1994)/01.flac must NOT delete a same-named,
+    // same-sized User Manual Copy/01.flac or flat 01.flac.
+    let imported_dir = mount.join("Dummy (1994)");
+    let manual_dir = mount.join("User Manual Copy");
+    std::fs::create_dir_all(&imported_dir).expect("imported dir");
+    std::fs::create_dir_all(&manual_dir).expect("manual dir");
+    std::fs::write(imported_dir.join("cover.jpg"), b"jpg").expect("leftover cover");
+    std::fs::write(manual_dir.join("01.flac"), b"same6b").expect("manual copy");
+    std::fs::write(mount.join("01.flac"), b"same6b").expect("flat copy");
+
+    let track_remote = r"@@music\Dummy (1994)\01.flac".to_owned();
+    let cover_remote = r"@@music\Dummy (1994)\cover.jpg".to_owned();
+    mock.inject_transfer("peer", &track_remote, 6, "Completed, Succeeded", None, None);
+    mock.inject_transfer("peer", &cover_remote, 3, "Completed, Succeeded", None, None);
+    let source = slskd_source_for(&mock, mount.clone(), journal.clone(), targets.clone());
+    let handle = SourceHandle {
+        username: "peer".to_owned(),
+        filenames: vec![track_remote, cover_remote],
+        sizes: vec![6, 3],
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    assert!(source.discard(&handle).await.expect("discard succeeds"));
+    assert!(
+        !imported_dir.exists(),
+        "leftover cover and empty album folder removed"
+    );
+    assert!(
+        manual_dir.join("01.flac").is_file(),
+        "unrelated User Manual Copy/01.flac must never be deleted"
+    );
+    assert!(
+        mount.join("01.flac").is_file(),
+        "unrelated flat 01.flac must never be deleted"
+    );
+
+    // 2. Active + completed transfer on an offline mount: active transfer is aborted while the
+    // completed transfer record stays in slskd and discard returns Err(SourceError::LocalFault).
+    let done_remote = r"@@music\HalfDone\01.flac".to_owned();
+    let active_remote = r"@@music\HalfDone\02.flac".to_owned();
+    mock.inject_transfer("peer", &done_remote, 6, "Completed, Succeeded", None, None);
+    mock.inject_transfer_progress("peer", &active_remote, 100, 40, "InProgress", None, None);
+    let offline_source = slskd_source_for(
+        &mock,
+        dir.join("missing-mount"),
+        journal.clone(),
+        targets.clone(),
+    );
+    let mixed_handle = SourceHandle {
+        username: "peer".to_owned(),
+        filenames: vec![done_remote.clone(), active_remote.clone()],
+        sizes: vec![6, 100],
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    let err = offline_source
+        .discard(&mixed_handle)
+        .await
+        .expect_err("offline mount must fail closed");
+    assert!(
+        matches!(err, SourceError::LocalFault(_)),
+        "expected LocalFault, got {err:?}"
+    );
+    let client = SlskdClient::new(ReqwestSlskdHttp::new(
+        reqwest::Client::new(),
+        &mock.base_url(),
+        MOCK_API_KEY,
+    ));
+    let remaining = client.get_downloads("peer").await.expect("downloads");
+    let remaining_names: Vec<&str> = remaining.iter().map(|t| t.filename.as_str()).collect();
+    assert_eq!(
+        remaining_names,
+        vec![done_remote.as_str()],
+        "active transfer aborted while completed transfer record stays intact"
+    );
+
+    // 3. Sibling album under {mount}/alice/Album B/ preserves {mount}/alice/ while removing
+    // {mount}/alice/Album A/.
+    let alice_a = mount.join("alice/Album A");
+    let alice_b = mount.join("alice/Album B");
+    std::fs::create_dir_all(&alice_a).expect("alice album a");
+    std::fs::create_dir_all(&alice_b).expect("alice album b");
+    std::fs::write(alice_a.join("01.flac"), b"tracka").expect("track a");
+    std::fs::write(alice_b.join("01.flac"), b"trackb").expect("track b");
+    let alice_remote = r"@@music\Album A\01.flac".to_owned();
+    mock.inject_transfer(
+        "alice",
+        &alice_remote,
+        6,
+        "Completed, Succeeded",
+        None,
+        None,
+    );
+    let alice_handle = SourceHandle {
+        username: "alice".to_owned(),
+        filenames: vec![alice_remote],
+        sizes: vec![6],
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    assert!(
+        source
+            .discard(&alice_handle)
+            .await
+            .expect("alice discard succeeds")
+    );
+    assert!(!alice_a.exists(), "alice/Album A removed");
+    assert!(mount.join("alice").is_dir(), "alice peer dir preserved");
+    assert!(
+        alice_b.join("01.flac").is_file(),
+        "sibling album under alice/Album B preserved"
+    );
+
+    // 4. Partial batch (01.flac succeeded, 02.flac errored) only cleans succeeded files and never
+    // removes an unrelated same-named file on disk for the errored entry.
+    let partial_dir = mount.join("Partial");
+    std::fs::create_dir_all(&partial_dir).expect("partial dir");
+    std::fs::write(partial_dir.join("01.flac"), b"good11").expect("good11");
+    std::fs::write(partial_dir.join("02.flac"), b"keep22").expect("keep22");
+    let partial_ok = r"@@music\Partial\01.flac".to_owned();
+    let partial_err = r"@@music\Partial\02.flac".to_owned();
+    mock.inject_transfer("peer", &partial_ok, 6, "Completed, Succeeded", None, None);
+    mock.inject_transfer("peer", &partial_err, 6, "Completed, Errored", None, None);
+    let partial_handle = SourceHandle {
+        username: "peer".to_owned(),
+        filenames: vec![partial_ok.clone(), partial_ok, partial_err],
+        sizes: vec![0, 6, 6],
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    assert!(
+        source
+            .discard(&partial_handle)
+            .await
+            .expect("partial discard succeeds")
+    );
+    assert!(
+        !partial_dir.join("01.flac").exists(),
+        "succeeded file removed (dedup kept positive size)"
+    );
+    assert!(
+        partial_dir.join("02.flac").is_file(),
+        "errored file in partial batch is never hunted on disk"
     );
 }
 

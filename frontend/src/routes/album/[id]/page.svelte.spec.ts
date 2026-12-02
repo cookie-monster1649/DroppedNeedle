@@ -5,12 +5,16 @@ import { toastStore } from '$lib/stores/toast';
 import { apiError, fakeApi, type FakeApi, type RouteData } from '$lib/test/api';
 import { renderWithQuery } from '$lib/test/render';
 
-const h = vi.hoisted(() => ({ goto: vi.fn(), url: new URL('http://localhost/album/x') }));
+const h = vi.hoisted(() => ({
+	goto: vi.fn(),
+	getUrl: () => new URL('http://localhost/album/x'),
+	setUrl: (_next: URL) => {}
+}));
 
 vi.mock('$app/state', () => ({
 	page: {
 		get url() {
-			return h.url;
+			return h.getUrl();
 		}
 	}
 }));
@@ -40,6 +44,12 @@ import { toAuthUser } from '$lib/features/auth/queries/types';
 
 const albumId = '3f3a6d95-326e-4384-80b0-0744f20f24ff';
 const localAlbumId = 'local-album-1';
+
+let pageUrl = $state(new URL('http://localhost/album/x'));
+h.getUrl = () => pageUrl;
+h.setUrl = (next: URL) => {
+	pageUrl = next;
+};
 
 type Basic = RouteData<'GET /api/v3/albums/{album_id}/basic'>;
 type Status = RouteData<'GET /api/v3/library/albums/{id}/status'>;
@@ -119,7 +129,8 @@ function localAlbum(): RouteData<'GET /api/v3/library/albums/{id}'> {
 		total_size_bytes: 4,
 		track_count: 4,
 		row_revision: 1,
-		listing_revision: 1
+		listing_revision: 1,
+		can_forget: false
 	};
 }
 
@@ -291,7 +302,7 @@ beforeEach(async () => {
 	libraryStore.removeMbid(albumId);
 	status = notHeld;
 	guessContradicted = false;
-	h.url = new URL('http://localhost/album/x');
+	pageUrl = new URL('http://localhost/album/x');
 	plan = null;
 	history = { items: [] };
 	editionFetch = null;
@@ -602,6 +613,67 @@ describe('choosing the edition to request', () => {
 		await vi.waitFor(() => expect(api.calls(requestRoute)).toHaveLength(1));
 		expect(api.calls(requestRoute)[0].body).not.toHaveProperty('release_mbid', expect.anything());
 	});
+
+	it('picks the edition of an album removed to the recycle bin', async () => {
+		const editionRoute = 'GET /api/v3/library/albums/{album_id}/edition' as const;
+		const planRoute = 'GET /api/v3/library/albums/{album_id}/edition/plan' as const;
+		const removalsRoute = 'GET /api/v3/library/albums/{album_id}/removals' as const;
+		editions();
+		// The copy was removed: the status names it but holds no files.
+		status = (id) =>
+			id === albumId
+				? { album_id: localAlbumId, in_library: false, track_count: 0, tracks: [] }
+				: notHeld(id);
+		api.use({
+			'GET /api/v3/library/albums/{id}': ({ params }) =>
+				params.id === localAlbumId
+					? { ...localAlbum(), track_count: 0 }
+					: apiError(404, 'NOT_FOUND', 'Unknown album'),
+			'GET /api/v3/albums/{album_id}/basic': ({ params }) => ({
+				...basic(params.album_id),
+				in_library: false
+			})
+		});
+		plan = {
+			album_id: localAlbumId,
+			artist_name: 'Lumen',
+			title: 'Daylight Hours',
+			release_group_mbid: albumId,
+			release_mbid: 'release-remaster',
+			identity_revision: 0,
+			is_current: true,
+			same_album: true,
+			edition: { title: 'Daylight Hours', disc_count: 1, track_count: 4, formats: ['CD'] },
+			kept_count: 0,
+			missing_count: 4,
+			other_version_count: 0,
+			duplicate_count: 0,
+			extra_count: 0,
+			files: [],
+			tracks: []
+		};
+		const view = await renderPage();
+		await vi.waitFor(() =>
+			expect(
+				api.calls('GET /api/v3/library/albums/{id}').some((call) => call.params.id === localAlbumId)
+			).toBe(true)
+		);
+		await vi.waitFor(() => expect(view.client.isFetching()).toBe(0));
+
+		await expect.element(page.getByRole('button', { name: /^To get: Remaster\./ })).toBeVisible();
+		await expect.element(page.getByRole('button', { name: /^Edition:/ })).not.toBeInTheDocument();
+		expect(api.calls(planRoute)).toHaveLength(0);
+		expect(api.calls(editionRoute)).toHaveLength(0);
+
+		await page.getByRole('button', { name: /^To get: Remaster\./ }).click();
+		const sheet = page.getByRole('dialog');
+		await expect.element(sheet.getByRole('button', { name: /Deluxe/ })).toBeVisible();
+		await expect.element(sheet.getByText('Yours now')).not.toBeInTheDocument();
+
+		window.scrollTo(0, document.body.scrollHeight);
+		await vi.waitFor(() => expect(api.calls(removalsRoute).length).toBeGreaterThan(0));
+		expect(api.calls(removalsRoute)[0].params.album_id).toBe(localAlbumId);
+	});
 });
 
 describe('a copy the library holds under the same name', () => {
@@ -868,7 +940,7 @@ describe('a local album opened by its own id', () => {
 
 	it('opens the edition sheet that Check albums asks for there', async () => {
 		guessContradicted = true;
-		h.url = new URL(`http://localhost/album/${localAlbumId}?edition=choose`);
+		pageUrl = new URL(`http://localhost/album/${localAlbumId}?edition=choose`);
 		await renderLocal();
 
 		await vi.waitFor(() => expect(editionSheet.open).toBe(true));
@@ -927,5 +999,586 @@ describe('the reads of a cold album page', () => {
 			.filter((call) => call.method === 'GET')
 			.map((call) => `${call.url.pathname}${call.url.search}`);
 		expect(reads.filter((read, i) => reads.indexOf(read) !== i)).toEqual([]);
+	});
+});
+
+describe('empty copies and forgetting an empty album', () => {
+	const forgetRoute = 'POST /api/v3/library/albums/{id}/forget' as const;
+	const liveCopyId = 'local-album-live';
+
+	function emptyCopy(overrides: Partial<RouteData<'GET /api/v3/library/albums/{id}'>> = {}) {
+		return {
+			...localAlbum(),
+			id: localAlbumId,
+			track_count: 0,
+			total_duration_seconds: 0,
+			total_size_bytes: 0,
+			format: null,
+			row_revision: 7,
+			listing_revision: 2,
+			can_forget: true,
+			...overrides
+		};
+	}
+
+	function liveCopy() {
+		return {
+			...localAlbum(),
+			id: liveCopyId,
+			track_count: 4,
+			format: 'flac',
+			can_forget: false
+		};
+	}
+
+	it('hides a 0-track copy from Copies in your library', async () => {
+		const secondLiveId = 'local-album-live-2';
+		status = (id) => ({
+			album_id: id === albumId ? liveCopyId : id,
+			in_library: true,
+			track_count: 4,
+			tracks: []
+		});
+		api.use({
+			'GET /api/v3/library/albums/{id}': ({ params }) =>
+				params.id === liveCopyId
+					? { ...liveCopy(), title: 'Daylight Hours (FLAC)' }
+					: params.id === localAlbumId
+						? emptyCopy({ title: 'Daylight Hours (Empty)' })
+						: apiError(404, 'NOT_FOUND', 'Unknown album'),
+			'GET /api/v3/library/albums/{id}/copies': {
+				items: [emptyCopy({ title: 'Daylight Hours (Empty)' })],
+				total: 1,
+				next: null
+			}
+		});
+
+		const firstView = await renderPage(albumId);
+		await expect.element(page.getByText('In Library').first()).toBeVisible();
+		await vi.waitFor(() => {
+			expect(api.calls('GET /api/v3/library/albums/{id}').length).toBeGreaterThanOrEqual(1);
+			expect(api.calls('GET /api/v3/library/albums/{id}/copies').length).toBeGreaterThanOrEqual(1);
+			expect(firstView.client.isFetching()).toBe(0);
+		});
+		await expect
+			.element(page.getByRole('region', { name: 'Copies in your library' }))
+			.not.toBeInTheDocument();
+		firstView.unmount();
+
+		// Positive case: 2 live copies + 1 empty copy renders only the 2 live copies.
+		api.use({
+			'GET /api/v3/library/albums/{id}/copies': {
+				items: [
+					{ ...liveCopy(), id: secondLiveId, title: 'Daylight Hours (MP3)', format: 'mp3' },
+					emptyCopy({ title: 'Daylight Hours (Empty)' })
+				],
+				total: 2,
+				next: null
+			}
+		});
+		const secondView = await renderPage(albumId);
+		const copiesSection = page.getByRole('region', { name: 'Copies in your library' });
+		await expect.element(copiesSection).toBeVisible();
+		await expect.element(copiesSection.getByText('Daylight Hours (FLAC)')).toBeVisible();
+		await expect.element(copiesSection.getByText('Daylight Hours (MP3)')).toBeVisible();
+		await expect.element(copiesSection.getByText('Daylight Hours (Empty)')).not.toBeInTheDocument();
+		secondView.unmount();
+	});
+
+	it('keeps an empty duplicate open by its local id with EmptyCopyNote and live copy link', async () => {
+		status = (id) => ({
+			album_id: id === localAlbumId ? localAlbumId : liveCopyId,
+			in_library: id !== localAlbumId,
+			track_count: id === localAlbumId ? 0 : 4,
+			tracks: []
+		});
+		api.use({
+			'GET /api/v3/library/albums/{id}': ({ params }) =>
+				params.id === localAlbumId
+					? emptyCopy()
+					: params.id === liveCopyId
+						? liveCopy()
+						: apiError(404, 'NOT_FOUND', 'Unknown album'),
+			'GET /api/v3/library/albums/{id}/tracks': { items: [], total: 0, offset: 0, limit: 100 },
+			'GET /api/v3/library/albums': { items: [], total: 0, next: null },
+			'GET /api/v3/library/albums/{id}/copies': {
+				items: [liveCopy()],
+				total: 1,
+				next: null
+			},
+			[forgetRoute]: { id: localAlbumId, forgotten_track_ids: ['file-0'] }
+		});
+
+		await renderWithQuery(AlbumRoute, { data: { albumId: localAlbumId } });
+		await expect.element(page.getByText('This copy has no files')).toBeVisible();
+		const liveLink = page.getByRole('link', { name: /Open live copy \(FLAC · 4 tracks\)/ });
+		await expect.element(liveLink).toBeVisible();
+		await expect.element(liveLink).toHaveAttribute('href', `/album/${albumId}`);
+		expect(h.goto).not.toHaveBeenCalled();
+
+		const forgetBtn = page.getByRole('button', { name: 'Forget empty copy' });
+		await expect.element(forgetBtn).toBeVisible();
+		await forgetBtn.click();
+
+		const dialog = page.getByRole('dialog');
+		await expect
+			.element(dialog)
+			.toHaveTextContent('Any hearts or ratings on this copy move to your live copy.');
+		await dialog.getByRole('button', { name: 'Forget album' }).click();
+
+		await vi.waitFor(() => expect(api.calls(forgetRoute)).toHaveLength(1));
+		expect(api.calls(forgetRoute)[0].params.id).toBe(localAlbumId);
+		expect(api.calls(forgetRoute)[0].body).toEqual({
+			expected_revision: 7,
+			expected_listing_revision: 2
+		});
+		await vi.waitFor(() =>
+			expect(
+				h.goto.mock.calls.some(
+					([dest]) => typeof dest === 'string' && dest.endsWith(`/album/${albumId}`)
+				)
+			).toBe(true)
+		);
+	});
+
+	it('redirects a solo empty album to its release group where admin can forget it from the menu', async () => {
+		status = () => ({
+			album_id: localAlbumId,
+			in_library: false,
+			track_count: 0,
+			tracks: []
+		});
+		api.use({
+			'GET /api/v3/library/albums/{id}': ({ params }) =>
+				params.id === localAlbumId ? emptyCopy() : apiError(404, 'NOT_FOUND', 'Unknown album'),
+			'GET /api/v3/library/albums/{id}/copies': { items: [], total: 0, next: null },
+			[forgetRoute]: { id: localAlbumId, forgotten_track_ids: ['file-0'] }
+		});
+
+		const routeView = await renderWithQuery(AlbumRoute, { data: { albumId: localAlbumId } });
+		await vi.waitFor(() =>
+			expect(
+				h.goto.mock.calls.some(
+					([dest]) => typeof dest === 'string' && dest.endsWith(`/album/${albumId}`)
+				)
+			).toBe(true)
+		);
+		routeView.unmount();
+
+		const shown = vi.spyOn(toastStore, 'show');
+		const view = await renderPage(albumId);
+		try {
+			await expect.element(page.getByText('No files')).toBeVisible();
+			await page.getByLabelText('More album actions').click();
+			await page.getByRole('menuitem', { name: 'Forget album...' }).click();
+			await expect
+				.element(page.getByRole('dialog'))
+				.toHaveTextContent('Files on disk and play history are untouched.');
+			await page.getByRole('dialog').getByRole('button', { name: 'Forget album' }).click();
+
+			await vi.waitFor(() => expect(api.calls(forgetRoute)).toHaveLength(1));
+			expect(api.calls(forgetRoute)[0].params.id).toBe(localAlbumId);
+			expect(api.calls(forgetRoute)[0].body).toEqual({
+				expected_revision: 7,
+				expected_listing_revision: 2
+			});
+			expect(shown).toHaveBeenCalledWith(expect.objectContaining({ message: 'Album forgotten' }));
+		} finally {
+			shown.mockRestore();
+			view.unmount();
+		}
+	});
+
+	it('refetches album detail and shows the server message when forget is refused on stale revision', async () => {
+		status = () => ({
+			album_id: localAlbumId,
+			in_library: false,
+			track_count: 0,
+			tracks: []
+		});
+		let detailCalls = 0;
+		api.use({
+			'GET /api/v3/library/albums/{id}': ({ params }) => {
+				if (params.id !== localAlbumId) return apiError(404, 'NOT_FOUND', 'Unknown album');
+				detailCalls += 1;
+				return emptyCopy({ row_revision: detailCalls === 1 ? 7 : 8 });
+			},
+			'GET /api/v3/library/albums/{id}/copies': { items: [], total: 0, next: null },
+			[forgetRoute]: apiError(
+				409,
+				'STALE_REVISION',
+				'This album changed after you opened it, so nothing was removed.'
+			)
+		});
+
+		await renderPage(albumId);
+		await page.getByLabelText('More album actions').click();
+		await page.getByRole('menuitem', { name: 'Forget album...' }).click();
+		const beforeDetailCalls = detailCalls;
+		await page.getByRole('dialog').getByRole('button', { name: 'Forget album' }).click();
+
+		await expect
+			.element(page.getByRole('alert'))
+			.toHaveTextContent('This album changed after you opened it, so nothing was removed.');
+		await vi.waitFor(() => expect(detailCalls).toBeGreaterThan(beforeDetailCalls));
+		await expect.element(page.getByRole('dialog')).toBeVisible();
+	});
+});
+
+describe('per-copy album switcher and admin merge', () => {
+	const copy1Id = 'local-copy-1';
+	const copy2Id = 'local-copy-2';
+
+	function makeCopy(
+		id: string,
+		overrides: Partial<RouteData<'GET /api/v3/library/albums/{id}'>>
+	): RouteData<'GET /api/v3/library/albums/{id}'> {
+		return {
+			...localAlbum(),
+			id,
+			title: 'Daylight Hours',
+			track_count: 1,
+			format: 'flac',
+			...overrides
+		};
+	}
+
+	function setupTwoCopies(): void {
+		const copy1 = makeCopy(copy1Id, {
+			expected_track_count: 4,
+			release_mbid: 'release-remaster',
+			edition_label: '1998 · US · CD',
+			sample_track_title: 'Infinite ❤️ Without Fulfillment',
+			date_added: 100
+		});
+		const copy2 = makeCopy(copy2Id, {
+			expected_track_count: 6,
+			release_mbid: 'release-deluxe-6',
+			edition_label: '2018 · US · CD · Deluxe',
+			sample_track_title: 'Bonus Finale',
+			date_added: 200
+		});
+		const copy1Track = { ...localTrack(0, copy1Id), id: 'track-c1' };
+		const copy2Track = {
+			...localTrack(0, copy2Id),
+			id: 'track-c2',
+			title: 'Bonus Finale',
+			disc_number: 1,
+			track_number: 6
+		};
+		const plan1: Plan = {
+			album_id: copy1Id,
+			artist_name: 'Lumen',
+			title: 'Daylight Hours',
+			release_group_mbid: albumId,
+			release_mbid: 'release-remaster',
+			identity_revision: 1,
+			is_current: true,
+			same_album: true,
+			edition: {
+				title: 'Daylight Hours',
+				disambiguation: null,
+				date: '1998-07-07',
+				country: 'US',
+				disc_count: 2,
+				track_count: 4,
+				formats: ['CD']
+			},
+			kept_count: 1,
+			missing_count: 3,
+			other_version_count: 0,
+			duplicate_count: 0,
+			extra_count: 0,
+			files: [
+				{
+					local_track_id: 'track-c1',
+					title: 'Infinite ❤️ Without Fulfillment',
+					disc_number: 1,
+					track_number: 1,
+					edition_disc_number: 1,
+					edition_position: 1,
+					fate: 'keep',
+					length_ms: 95327,
+					match_written: false,
+					matched_by_hand: false,
+					note: null
+				}
+			],
+			tracks: songs.map(([disc, position, title, length], i) => ({
+				disc_number: disc,
+				position,
+				title,
+				length_ms: length,
+				local_track_id: i === 0 ? 'track-c1' : null,
+				recording_mbid: `rec-1-${i}`,
+				release_track_mbid: `rt-1-${i}`
+			}))
+		};
+		const deluxeSongs: [number, number, string, number][] = [
+			[1, 1, 'Deluxe Intro', 90000],
+			[1, 2, 'Deluxe Two', 180000],
+			[1, 3, 'Deluxe Three', 190000],
+			[1, 4, 'Deluxe Four', 200000],
+			[1, 5, 'Deluxe Five', 210000],
+			[1, 6, 'Bonus Finale', 240000]
+		];
+		const plan2: Plan = {
+			album_id: copy2Id,
+			artist_name: 'Lumen',
+			title: 'Daylight Hours',
+			release_group_mbid: albumId,
+			release_mbid: 'release-deluxe-6',
+			identity_revision: 2,
+			is_current: true,
+			same_album: true,
+			edition: {
+				title: 'Daylight Hours',
+				disambiguation: 'Deluxe',
+				date: '2018-07-07',
+				country: 'US',
+				disc_count: 1,
+				track_count: 6,
+				formats: ['CD']
+			},
+			kept_count: 1,
+			missing_count: 5,
+			other_version_count: 0,
+			duplicate_count: 0,
+			extra_count: 0,
+			files: [
+				{
+					local_track_id: 'track-c2',
+					title: 'Bonus Finale',
+					disc_number: 1,
+					track_number: 6,
+					edition_disc_number: 1,
+					edition_position: 6,
+					fate: 'keep',
+					length_ms: 240000,
+					match_written: false,
+					matched_by_hand: false,
+					note: null
+				}
+			],
+			tracks: deluxeSongs.map(([disc, position, title, length], i) => ({
+				disc_number: disc,
+				position,
+				title,
+				length_ms: length,
+				local_track_id: i === 5 ? 'track-c2' : null,
+				recording_mbid: `rec-2-${i}`,
+				release_track_mbid: `rt-2-${i}`
+			}))
+		};
+
+		status = (id) => {
+			if (id === copy2Id) {
+				return {
+					album_id: copy2Id,
+					in_library: true,
+					track_count: 1,
+					tracks: [{ ...copy2Track, below_cutoff: false, current_tier: 'lossless' }]
+				};
+			}
+			return {
+				album_id: copy1Id,
+				in_library: true,
+				track_count: 1,
+				tracks: [{ ...copy1Track, below_cutoff: false, current_tier: 'lossless' }]
+			};
+		};
+		api.use({
+			'GET /api/v3/library/albums/{id}': ({ params }) =>
+				params.id === copy1Id
+					? copy1
+					: params.id === copy2Id
+						? copy2
+						: apiError(404, 'NOT_FOUND', 'Unknown album'),
+			'GET /api/v3/library/albums/{id}/copies': ({ params }) => ({
+				items: params.id === copy1Id ? [copy2] : [copy1],
+				total: 1,
+				next: null
+			}),
+			'GET /api/v3/library/albums/match/{mbid}': ({ params }) => ({
+				items: params.mbid === copy2Id ? [copy2Track] : [copy1Track],
+				total: 1,
+				offset: 0,
+				limit: 500
+			}),
+			'GET /api/v3/library/albums/{album_id}/edition': ({ params }) => ({
+				album_id: params.album_id,
+				candidates: [],
+				edition_kind: 'release',
+				files_by_itself: true,
+				keeps_own_tags: false,
+				identifying: false,
+				identity_revision: params.album_id === copy2Id ? 2 : 1,
+				placing: null,
+				reason: { code: 'CHOSEN', message: '', action: '' },
+				release_mbid: params.album_id === copy2Id ? 'release-deluxe-6' : 'release-remaster',
+				release_group_mbid: albumId,
+				state: 'chosen',
+				undo_available: false,
+				writing: false,
+				disputed_tracks: [],
+				looks_wrong: false,
+				looks_wrong_count: 0
+			}),
+			'GET /api/v3/library/albums/{album_id}/edition/plan': ({ params }) =>
+				params.album_id === copy2Id ? plan2 : plan1
+		});
+		h.goto.mockImplementation((to: unknown) => {
+			if (typeof to === 'string') {
+				pageUrl = new URL(to, 'http://localhost');
+			} else if (to instanceof URL) {
+				pageUrl = new URL(to.toString());
+			}
+		});
+	}
+
+	it('switches tracks, edition plate, and Viewing badge in place when clicking copy #2', async () => {
+		setupTwoCopies();
+		pageUrl = new URL(`http://localhost/album/${albumId}`);
+		await renderPage(albumId);
+
+		const copiesSection = page.getByRole('region', { name: 'Copies in your library' });
+		await expect.element(copiesSection).toBeVisible();
+		await expect.element(copiesSection.getByText('1998 · US · CD')).toBeVisible();
+		await expect.element(copiesSection.getByText('2018 · US · CD · Deluxe')).toBeVisible();
+		await expect.element(copiesSection.getByText('Bonus Finale')).toBeVisible();
+		await expect.element(page.getByText('4 tracks', { exact: true })).toBeVisible();
+
+		const copy2Card = copiesSection.getByRole('link', { name: /2018 · US · CD · Deluxe/ });
+		await expect.element(copy2Card).toHaveAttribute('href', `/album/${albumId}?copy=${copy2Id}`);
+		await copy2Card.click();
+
+		await expect.element(copy2Card.getByText('Viewing')).toBeVisible();
+		await expect.element(page.getByText('6 tracks', { exact: true })).toBeVisible();
+		await expect.element(trackRow('Bonus Finale')).toBeVisible();
+		await expect.element(page.getByRole('button', { name: /^Edition: Deluxe\./ })).toBeVisible();
+	});
+
+	it('exposes Merge copies and grouping menu actions to admins and pre-lists siblings', async () => {
+		setupTwoCopies();
+		pageUrl = new URL(`http://localhost/album/${albumId}`);
+		await renderPage(albumId);
+
+		const copiesSection = page.getByRole('region', { name: 'Copies in your library' });
+		await expect
+			.element(copiesSection.getByRole('button', { name: 'Merge copies...' }))
+			.toBeVisible();
+
+		await page.getByLabelText('More album actions').click();
+		await expect
+			.element(page.getByRole('menuitem', { name: 'Merge with another album...' }))
+			.toBeVisible();
+		await expect.element(page.getByRole('menuitem', { name: 'Split album...' })).toBeVisible();
+		await expect.element(page.getByRole('menuitem', { name: 'Move tracks...' })).toBeVisible();
+		await expect
+			.element(page.getByRole('menuitem', { name: 'Reset manual grouping...' }))
+			.toBeVisible();
+		await page.getByRole('menuitem', { name: 'Merge with another album...' }).click();
+
+		const dialog = page.getByRole('dialog');
+		await expect.element(dialog).toBeVisible();
+		await expect.element(dialog.getByText('Other copies of this album')).toBeVisible();
+		await expect
+			.element(dialog.getByRole('radio', { name: /2018 · US · CD · Deluxe/ }))
+			.toBeChecked();
+	});
+
+	it('redirects a live matched local album id to its release group preserving ?copy=', async () => {
+		setupTwoCopies();
+		pageUrl = new URL(`http://localhost/album/${copy2Id}`);
+		await renderWithQuery(AlbumRoute, { data: { albumId: copy2Id } });
+
+		await vi.waitFor(() =>
+			expect(
+				h.goto.mock.calls.some(
+					([dest]) => typeof dest === 'string' && dest === `/album/${albumId}?copy=${copy2Id}`
+				)
+			).toBe(true)
+		);
+	});
+
+	it('shows Organize this album to admins on a live copy and hides it for keeps_own_tags or non-admins', async () => {
+		setupTwoCopies();
+		pageUrl = new URL(`http://localhost/album/${albumId}`);
+		const adminView = await renderPage(albumId);
+
+		await page.getByLabelText('More album actions').click();
+		await expect
+			.element(page.getByRole('menuitem', { name: 'Organize this album...' }))
+			.toBeVisible();
+		adminView.unmount();
+
+		api.use({
+			'GET /api/v3/library/albums/{album_id}/edition': ({ params }) => ({
+				album_id: params.album_id,
+				candidates: [],
+				edition_kind: 'none',
+				files_by_itself: false,
+				keeps_own_tags: true,
+				identifying: false,
+				identity_revision: 0,
+				placing: null,
+				reason: { code: 'FOLDER_KEEPS_TAGS', message: 'Folder keeps its own tags.', action: '' },
+				release_mbid: null,
+				release_group_mbid: albumId,
+				state: 'unidentified',
+				undo_available: false,
+				writing: false,
+				disputed_tracks: [],
+				looks_wrong: false,
+				looks_wrong_count: 0
+			})
+		});
+		const keptView = await renderPage(albumId);
+		await expect
+			.element(page.getByText('Folder keeps its own tags', { exact: true }))
+			.toBeVisible();
+		await page.getByLabelText('More album actions').click();
+		await expect
+			.element(page.getByRole('menuitem', { name: 'Organize this album...' }))
+			.not.toBeInTheDocument();
+		keptView.unmount();
+
+		authStore.setUser(
+			toAuthUser({
+				id: 'user-2',
+				display_name: 'Trusted',
+				role: 'trusted',
+				email: null,
+				avatar_url: null,
+				username: 'trusted',
+				username_display: 'Trusted'
+			})
+		);
+		api.use({
+			'GET /api/v3/library/albums/{album_id}/edition': ({ params }) => ({
+				album_id: params.album_id,
+				candidates: [],
+				edition_kind: 'none',
+				files_by_itself: false,
+				keeps_own_tags: false,
+				identifying: false,
+				identity_revision: 0,
+				placing: null,
+				reason: { code: 'UNIDENTIFIED', message: 'Not matched yet.', action: '' },
+				release_mbid: null,
+				release_group_mbid: albumId,
+				state: 'unidentified',
+				undo_available: false,
+				writing: false,
+				disputed_tracks: [],
+				looks_wrong: false,
+				looks_wrong_count: 0
+			})
+		});
+		await renderPage(albumId);
+		await page.getByLabelText('More album actions').click();
+		await expect
+			.element(page.getByRole('menuitem', { name: 'Organize this album...' }))
+			.not.toBeInTheDocument();
 	});
 });

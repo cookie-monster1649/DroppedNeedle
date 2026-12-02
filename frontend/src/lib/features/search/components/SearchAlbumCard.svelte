@@ -72,9 +72,9 @@
 			<span class="mr-1" aria-hidden="true">·</span>{album.artist}
 		{/if}
 		{#if sourceBadge(album.musicbrainz_id)}
-			<span class="badge badge-xs badge-ghost ml-1 align-middle"
-				>{sourceBadge(album.musicbrainz_id)}</span
-			>
+			<span class="badge badge-xs badge-ghost ml-1 align-middle">
+				{sourceBadge(album.musicbrainz_id)}
+			</span>
 		{/if}
 	{/snippet}
 	{#snippet footer()}

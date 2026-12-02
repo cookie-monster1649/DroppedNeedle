@@ -34,6 +34,7 @@
 	import SectionStateLine from '$lib/features/discover/components/SectionStateLine.svelte';
 	import WeekHeader from '$lib/features/discover/components/WeekHeader.svelte';
 	import DiscoverTabs from '$lib/features/discover/components/DiscoverTabs.svelte';
+	import ListenBrainzHistoryPrompt from '$lib/features/discover/components/ListenBrainzHistoryPrompt.svelte';
 	import Counter from '$lib/features/discover/components/Counter.svelte';
 	import PickCard from '$lib/features/discover/components/PickCard.svelte';
 	import PickCardSkeleton from '$lib/features/discover/components/PickCardSkeleton.svelte';
@@ -48,6 +49,8 @@
 	import GapsShelf from '$lib/features/discover/components/GapsShelf.svelte';
 	import FromYourShelves from '$lib/features/discover/components/FromYourShelves.svelte';
 	import SoundBench from '$lib/features/discover/components/SoundBench.svelte';
+	import SoundAnalysisHint from '$lib/features/discover/components/SoundAnalysisHint.svelte';
+	import { soundAnalysisHint } from '$lib/features/discover/state/soundAnalysisHint.svelte';
 	import StatedArtists from '$lib/features/discover/components/StatedArtists.svelte';
 	import { getStatedArtistsQuery } from '$lib/features/discover/queries/statedArtists.svelte';
 	import { getDiscoverHomeV3Query } from '$lib/features/discover/queries/DiscoverV3Queries.svelte';
@@ -90,6 +93,7 @@
 	import type { KitIcon } from '$lib/ui/Button.svelte';
 	import type { StateLook } from '$lib/ui/StatusChip.svelte';
 	import { getSectionPrefsQuery } from '$lib/features/settings/queries/section-prefs.svelte';
+	import { getConnectionsQuery } from '$lib/features/profile/queries/ConnectionsQuery.svelte';
 	import {
 		gapsOf,
 		mixesOf,
@@ -141,6 +145,10 @@
 	const done = $derived(deck.done && moreSettled);
 	const tastes = $derived(set?.tastes ?? []);
 	const linked = $derived(set?.counts.linked ?? true);
+	const connectionsQuery = getConnectionsQuery();
+	const lbConnected = $derived(
+		connectionsQuery.data?.connections.some((c) => c.service === 'listenbrainz') ?? false
+	);
 
 	const looks = $derived(
 		new Map<string, StateLook | undefined>(
@@ -607,6 +615,8 @@
 	const gaps = $derived(gapsOf(sections));
 	const genreList = $derived(shelfOf(sections, 'genre_list'));
 	const sectionStates = $derived(discoverData?.section_states ?? []);
+	// while sound analysis is off, an admin sees a note in By ear's place
+	const soundHint = soundAnalysisHint();
 
 	// A section that is not on the page but says how it stands takes its
 	// place in its zone, named and ordered as the section settings list it.
@@ -622,6 +632,8 @@
 			...(sections ?? []).map((section) => ({ key: section.key, zone: section.zone, section })),
 			...absent
 		];
+		if (soundHint.show && !list.some((entry) => entry.key === 'sound_bench'))
+			list.push({ key: 'sound_bench', zone: 'from_your_library', section: null });
 		const at = (key: SectionKey) => rank.get(key) ?? Number.MAX_SAFE_INTEGER;
 		return list.sort((a, b) => at(a.key) - at(b.key));
 	});
@@ -646,6 +658,7 @@
 		| { kind: 'gaps'; gaps: Gap[] }
 		| { kind: 'own-shelves'; shelves: OwnShelves }
 		| { kind: 'sound-bench'; bench: Bench }
+		| { kind: 'sound-hint' }
 		| { kind: 'state'; title: string; state: SectionState }
 	);
 
@@ -702,7 +715,9 @@
 			const state = stateOf(sectionStates, key) ?? undefined;
 
 			if (!section) {
-				if (state)
+				if (key === 'sound_bench' && !state && soundHint.show)
+					place({ id, kind: 'sound-hint', width: 'half', kicker });
+				else if (state)
 					place({ id, kind: 'state', width: 'half', kicker, title: titleOfSection(key), state });
 				continue;
 			}
@@ -804,6 +819,7 @@
 			depth={setEnabled}
 		/>
 		<DiscoverTabs current="week" class="dn-discover__tabs" />
+		<ListenBrainzHistoryPrompt class="dn-discover__history-prompt" />
 
 		{#if setEnabled}
 			{#if weekQuery.error && !week}
@@ -874,6 +890,7 @@
 
 	<footer class="dn-discover-col dn-discover__end">
 		<p class="dn-discover__end-line">That is everything this week.</p>
+		<SoundAnalysisHint look="footer" />
 		<Button
 			variant="caps-link"
 			size="sm"
@@ -978,7 +995,9 @@
 						fresh={landing?.key === current.key}
 						note={linked
 							? undefined
-							: 'Made from your shelves alone. Link ListenBrainz to add what you play elsewhere.'}
+							: lbConnected
+								? 'Made from your shelves alone. Import your ListenBrainz history to add what you play elsewhere.'
+								: 'Made from your shelves alone. Link ListenBrainz to add what you play elsewhere.'}
 						recordLabel={recordLabel(current)}
 						sampling={sampling && !paused}
 						hasPrevious={deck.index > 0}
@@ -1125,6 +1144,9 @@
 		<SoundBench bench={block.bench}>
 			{#snippet head()}{@render kickerRow(block.kicker)}{/snippet}
 		</SoundBench>
+	{:else if block.kind === 'sound-hint'}
+		{@render kickerRow(block.kicker)}
+		<SoundAnalysisHint look="note" />
 	{:else if block.kind === 'genres-browse' && genreList}
 		{@render kickerRow(block.kicker)}
 		<div class="dn-discover-genres" class:dn-discover-genres--paired={paired}>
@@ -1258,8 +1280,14 @@
 	.dn-discover-col :global(.dn-discover__tabs) {
 		margin-bottom: 1.25rem;
 	}
+	.dn-discover-col :global(.dn-discover__history-prompt) {
+		margin-bottom: 1.25rem;
+	}
 	@media (max-width: 639px) {
 		.dn-discover-col :global(.dn-discover__tabs) {
+			margin-bottom: 0.75rem;
+		}
+		.dn-discover-col :global(.dn-discover__history-prompt) {
 			margin-bottom: 0.75rem;
 		}
 	}

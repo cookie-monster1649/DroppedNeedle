@@ -38,6 +38,11 @@ impl Corrections {
         &self.db
     }
 
+    /// Fork: wall time in unix seconds, for `auto_merge`'s live-work guard.
+    pub(super) fn now_secs(&self) -> f64 {
+        self.clock.now_secs()
+    }
+
     pub fn new(
         db: Db,
         signer: LibrarySettings,

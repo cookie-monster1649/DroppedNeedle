@@ -183,8 +183,8 @@
 			<span class="text-muted">Asked for</span> “{asked}”{#if file.requested_duration_seconds}<span
 					class="tabular-nums text-muted"
 				>
-					({fmt(file.requested_duration_seconds)})</span
-				>{/if}
+					({fmt(file.requested_duration_seconds)})
+				</span>{/if}
 		</p>
 	{/if}
 	<p class="text-xs text-muted">

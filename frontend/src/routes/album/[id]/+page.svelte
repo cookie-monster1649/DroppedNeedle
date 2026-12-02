@@ -1,9 +1,12 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
+	import { SvelteURLSearchParams } from 'svelte/reactivity';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { editionSheet } from '$lib/features/library/components/edition/editionSheetState.svelte';
 	import {
 		cacheCanonicalLibraryAlbumDetail,
+		getLibraryAlbumCopiesQuery,
 		getLibraryAlbumDetailQuery,
 		getLibraryAlbumStatusQuery
 	} from '$lib/features/library/queries/LibraryQueries.svelte';
@@ -32,22 +35,46 @@
 		localAlbum && !localAlbum.guess_contradicted ? (localAlbum.release_group_mbid ?? null) : null
 	);
 	const matchedElsewhere = $derived(providerAlbumId !== null && providerAlbumId !== data.albumId);
+	// An empty duplicate stays open on its own page when another live copy of
+	// the same release group exists, instead of bouncing to the live copy.
+	const needsCopiesCheck = $derived(
+		Boolean(localAlbum && localAlbum.track_count === 0 && matchedElsewhere)
+	);
+	const copiesQuery = getLibraryAlbumCopiesQuery(() =>
+		needsCopiesCheck && localAlbum ? localAlbum.id : ''
+	);
+	const copiesSettled = $derived(
+		!needsCopiesCheck || copiesQuery.data !== undefined || copiesQuery.isError
+	);
+	const hasLiveSibling = $derived(
+		(copiesQuery.data?.items ?? []).some((copy) => copy.track_count > 0)
+	);
 	// An edition chosen in the sheet can match a local album to a release
 	// group; the page follows it there once the sheet is closed.
-	const shouldRedirect = $derived(matchedElsewhere && !editionSheet.open);
+	const shouldRedirect = $derived(
+		matchedElsewhere &&
+			!editionSheet.open &&
+			(!needsCopiesCheck || (copiesSettled && !hasLiveSibling))
+	);
 
 	$effect(() => {
 		if (localAlbum && shouldRedirect) {
 			void cacheCanonicalLibraryAlbumDetail(localAlbum);
-			// The query (`?edition=choose`) goes along to the album's page.
-			void goto(`${albumHref(providerAlbumId ?? data.albumId)}${page.url.search}`, {
+			// The query (`?edition=choose`) goes along to the album's page, and a
+			// live matched copy preserves its own id via `?copy=` so it opens itself.
+			const params = new SvelteURLSearchParams(untrack(() => page.url.search));
+			if (localAlbum.track_count > 0 && !params.has('copy')) {
+				params.set('copy', localAlbum.id);
+			}
+			const search = params.toString();
+			void goto(`${albumHref(providerAlbumId ?? data.albumId)}${search ? `?${search}` : ''}`, {
 				replaceState: true
 			});
 		}
 	});
 </script>
 
-{#if !statusSettled || localQuery.isLoading || shouldRedirect}
+{#if !statusSettled || localQuery.isLoading || (needsCopiesCheck && !copiesSettled) || shouldRedirect}
 	<AlbumHeroSkeleton tracks />
 {:else if localAlbum && (!providerAlbumId || matchedElsewhere)}
 	<LocalAlbumPage albumId={localAlbum.id} />

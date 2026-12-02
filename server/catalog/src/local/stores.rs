@@ -257,6 +257,9 @@ pub struct AlbumPageState {
     pub pending_review_id: Option<String>,
     /// Fork: the Spotify album most of its tracks came from, if any.
     pub spotify_album_id: Option<String>,
+    /// True when the album has no indexed files and nothing holds it back from
+    /// being forgotten.
+    pub can_forget: bool,
 }
 
 /// Why library management leaves an album's files alone.

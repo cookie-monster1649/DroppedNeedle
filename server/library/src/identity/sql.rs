@@ -698,14 +698,16 @@ droppedneedle_kernel::sql! {
     /// library shows and acquisition follows, the one album
     /// [`copy_of_group!`] opens, with its row on the group. An album owned
     /// through its files' tags holds no such row: its release and source
-    /// read NULL, and no other copy's release stands in.
+    /// read NULL, and no other copy's release stands in. A copy with no
+    /// indexed files is no copy here: [`copy_of_group!`] ranks those with
+    /// files first, and an album whose files were removed keeps no claim.
     pub(super) COPY_SHOWN = "SELECT b.id AS local_album_id, e.release_mbid, e.decision_source, \
              (SELECT COUNT(*) FROM local_tracks t WHERE t.local_album_id = b.id \
               AND t.availability = 'indexed') AS file_count \
              FROM local_albums b LEFT JOIN local_album_external_identities e \
              ON e.local_album_id = b.id AND e.provider = ?2 \
              AND lower(e.release_group_mbid) = ?1 AND NOT " + (named_group_guess!("b.id")) + " \
-             WHERE b.id = (" + (copy_of_group!("= ?1")) + ")";
+             WHERE b.id = (" + (copy_of_group!("= ?1")) + ") AND b.has_indexed_track = 1";
     /// Whether any album owns release group `?1` (lowered).
     pub(super) GROUP_OWNED = "SELECT EXISTS (" + (owns_group!("= ?1")) + ")";
     /// Whether an indexed track is recording `?1` (lowered) on proof: its
@@ -1423,6 +1425,16 @@ droppedneedle_kernel::sql! {
              WHERE e.provider = ?2 AND lower(trim(e.release_mbid)) = ?1 AND "
              + (owned_album!("b")) + " AND " + (accepted!("e")) + " \
              ORDER BY e.decision_source NOT IN " + PERSONS + ", b.created_at, b.id";
+    /// Live copies with an accepted match in release group `?1` (lowered,
+    /// provider `?2`) other than album `?3`, in the order `copy_of_group!`
+    /// reads them: a person's choice first, then the oldest.
+    pub(super) SIBLING_COPIES_FOR_GROUP = "SELECT b.id AS local_album_id, \
+             lower(trim(e.release_mbid)) AS release_mbid \
+             FROM local_album_external_identities e \
+             JOIN local_albums b ON b.id = e.local_album_id \
+             WHERE e.provider = ?2 AND lower(e.release_group_mbid) = ?1 AND b.id <> ?3 AND "
+             + (owned_album!("b")) + " AND " + (accepted!("e")) + " \
+             ORDER BY e.decision_source NOT IN " + PERSONS + ", b.created_at, b.id";
     /// Whether an indexed file of album `?1` and one of album `?2` share a
     /// release track or a recording (provider `?3`).
     pub(super) COPIES_SHARE = "SELECT EXISTS(SELECT 1 FROM local_tracks a \
@@ -1557,7 +1569,7 @@ droppedneedle_kernel::sql! {
         expected_post_album_revision: i64,
         expected_post_identity_revision: i64,
     }
-    pub(super) row ReleaseCopy for [COPIES_ON_RELEASE] {
+    pub(super) row ReleaseCopy for [COPIES_ON_RELEASE, SIBLING_COPIES_FOR_GROUP] {
         local_album_id: String,
         release_mbid: String,
     }
@@ -1664,4 +1676,32 @@ droppedneedle_kernel::sql! {
         expected_post_album_revision: i64,
         expected_post_identity_revision: i64,
     }
+    /// Highest match revision among the forgotten albums (`?1`, JSON array).
+    pub(super) FORGET_MAX_ALBUM_REVISION = "SELECT COALESCE(MAX(row_revision), 0) \
+             FROM local_album_external_identities \
+             WHERE local_album_id IN (SELECT value FROM json_each(?1))";
+    /// Clear active custom editions for the forgotten albums (`?1`, JSON array).
+    pub(super) FORGET_CUSTOM_EDITION_ACTIVE = "DELETE FROM library_custom_edition_active \
+             WHERE local_album_id IN (SELECT value FROM json_each(?1))";
+    /// Clear custom edition track snapshots owned by the forgotten albums (`?1`, JSON array).
+    pub(super) FORGET_CUSTOM_EDITION_TRACKS = "DELETE FROM library_custom_edition_tracks \
+             WHERE manifest_id IN (SELECT id FROM library_custom_edition_manifests \
+                 WHERE local_album_id IN (SELECT value FROM json_each(?1)))";
+    /// Clear custom edition manifests owned by the forgotten albums (`?1`, JSON array).
+    pub(super) FORGET_CUSTOM_EDITION_MANIFESTS = "DELETE FROM library_custom_edition_manifests \
+             WHERE local_album_id IN (SELECT value FROM json_each(?1))";
+    /// Clear external identities of the forgotten tracks (`?1`, JSON array).
+    pub(super) FORGET_TRACK_IDENTITIES = "DELETE FROM local_track_external_identities \
+             WHERE local_track_id IN (SELECT value FROM json_each(?1))";
+    /// Clear external identities of the forgotten albums (`?1`, JSON array).
+    pub(super) FORGET_ALBUM_IDENTITIES = "DELETE FROM local_album_external_identities \
+             WHERE local_album_id IN (SELECT value FROM json_each(?1))";
+    /// Detach any surviving album identities from forgotten identification attempts (`?1`, JSON array).
+    pub(super) FORGET_DETACH_ALBUM_ATTEMPTS = "UPDATE local_album_external_identities \
+             SET attempt_id = NULL \
+             WHERE attempt_id IN (SELECT value FROM json_each(?1))";
+    /// Detach any surviving track identities from forgotten identification attempts (`?1`, JSON array).
+    pub(super) FORGET_DETACH_TRACK_ATTEMPTS = "UPDATE local_track_external_identities \
+             SET attempt_id = NULL \
+             WHERE attempt_id IN (SELECT value FROM json_each(?1))";
 }

@@ -4537,6 +4537,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v3/library/albums/{id}/forget": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Forget an empty album from the catalog without touching files on disk or
+         *     play history. Refused while any indexed files, offered recycle-bin
+         *     removals, unsettled file writes, live work, or another album's custom
+         *     edition still reference it.
+         */
+        post: operations["forget_album"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v3/library/albums/{id}/status": {
         parameters: {
             query?: never;
@@ -6898,11 +6920,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Read your own theme and custom CSS, with the site's CSS. */
+        /** Read your own theme, desktop sidebar state and custom CSS, with the site's CSS. */
         get: operations["get_my_appearance"];
         /**
-         * Save your own theme or custom CSS. A field left out keeps its value,
-         *     and a change any part of which is refused saves nothing.
+         * Save your own theme, desktop sidebar state or custom CSS. A field left out
+         *     keeps its value, and a change any part of which is refused saves nothing.
          */
         put: operations["put_my_appearance"];
         post?: never;
@@ -7063,11 +7085,12 @@ export interface paths {
         get?: never;
         /**
          * Link the caller's ListenBrainz account. The credential verifies first;
-         *     only a verified pair stores. Once linked, the caller's history is
-         *     imported from ListenBrainz. A link of another account than the one a
-         *     kept history is from replaces that history, so it needs
-         *     `replace_history`: without it the answer is 409
-         *     `HISTORY_ACCOUNT_DIFFERS`, with the kept account in
+         *     only a verified pair stores. Listening history is imported only when
+         *     `import_history` is true; otherwise linking only enables scrobbling
+         *     while keeping any existing import or six-hourly sync running. A link of
+         *     another account than the one a kept history is from clears or replaces
+         *     that history, so it needs `replace_history`: without it the answer is
+         *     409 `HISTORY_ACCOUNT_DIFFERS`, with the kept account in
          *     `details.kept_account`, and nothing is stored or sent.
          */
         put: operations["connect_listenbrainz_route"];
@@ -7125,9 +7148,9 @@ export interface paths {
         };
         /**
          * Where the caller's listening history stands: their import, the listens
-         *     kept from ListenBrainz and their plays here. Reading it is the caller
-         *     looking: a linked caller with no import gets one started, and a history
-         *     not brought up to date for six hours gets its read.
+         *     kept from ListenBrainz and their plays here. Reading it keeps an
+         *     in-flight import moving and queues a six-hourly read when a current
+         *     history is due, without starting a first import on its own.
          */
         get: operations["get_listening_history"];
         put?: never;
@@ -7148,9 +7171,10 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Import the caller's history from ListenBrainz again, after they forgot
-         *     it or an import failed: an export is asked for with their own link, and
-         *     what is kept stays. The answer says where their history stands.
+         * Start importing the caller's history from ListenBrainz (either for the
+         *     first time, or again after they forgot it or an import failed): an
+         *     export is asked for with their own link, and what is kept stays. The
+         *     answer says where their history stands.
          */
         post: operations["import_listening_history"];
         delete?: never;
@@ -11707,7 +11731,7 @@ export interface components {
             display_name?: string | null;
             /** @description Optional email. */
             email?: string | null;
-            /** @description Initial password, at least 12 chars. */
+            /** @description Initial password (meets the configured minimum length). */
             password: string;
             /** @description Defaults to `user`. */
             role?: null | components["schemas"]["Role"];
@@ -11831,6 +11855,8 @@ export interface components {
         };
         /** @description One catalog album with what its own page shows. */
         AlbumDetailView: components["schemas"]["AlbumView"] & {
+            /** @description True when the album has no files and can be forgotten by an admin. */
+            can_forget: boolean;
             /**
              * Format: int64
              * @description Moves when the album is renamed or a track joins or leaves it. A
@@ -12252,6 +12278,12 @@ export interface components {
              */
             date_added?: number | null;
             /**
+             * @description Short edition summary (year, country, format, disambiguation) read from
+             *     locally cached release metadata when present; set on album detail and
+             *     copy listings only.
+             */
+            edition_label?: string | null;
+            /**
              * Format: int64
              * @description Tracks the album's edition has: the matched MusicBrainz release's
              *     tracklist while the catalog holds it, else the totals its files'
@@ -12279,6 +12311,11 @@ export interface components {
             release_group_mbid?: string | null;
             /** @description Linked MusicBrainz release, when an exact release is known. */
             release_mbid?: string | null;
+            /**
+             * @description First indexed track title (disc and track order), set on album detail
+             *     and copy listings so copies of the same album can be told apart.
+             */
+            sample_track_title?: string | null;
             /** @description Album title. */
             title: string;
             /**
@@ -12572,6 +12609,8 @@ export interface components {
         AppearanceUpdate: {
             /** @description The caller's own CSS. */
             custom_css?: components["schemas"]["CustomCssUpdate"];
+            /** @description Whether the desktop sidebar stays expanded. */
+            sidebar_expanded?: boolean;
             /** @description The theme to use. */
             theme?: components["schemas"]["ThemeChoice"];
         };
@@ -13380,6 +13419,11 @@ export interface components {
             jellyfin: boolean;
             /** @description Username and password; false when `ALLOW_PASSWORD_LOGIN` is off. */
             local: boolean;
+            /**
+             * Format: int32
+             * @description Minimum length (in characters) for new or changed local passwords.
+             */
+            min_password_length: number;
             /** @description OIDC sign-in is switched on with an issuer and client id. */
             oidc: boolean;
             /**
@@ -14840,6 +14884,12 @@ export interface components {
          * @enum {string}
          */
         Conversion: "on" | "off" | "unavailable";
+        /**
+         * @description Why another live accepted copy on the same release was kept apart by a
+         *     safety guard.
+         * @enum {string}
+         */
+        CopyJoinBlock: "overlapping_tracks" | "unplaced_files" | "grouped_by_hand" | "kept_apart" | "hands_off_mismatch" | "album_override" | "busy";
         /**
          * @description Which correction was applied.
          * @enum {string}
@@ -16422,9 +16472,22 @@ export interface components {
         };
         /** @description What choosing an edition did. */
         EditionChoiceView: {
+            /**
+             * @description The surviving album id (may differ from the requested album when
+             *     copies joined immediately).
+             */
             album_id: string;
+            /** @description Why another live accepted copy on the same release stayed apart. */
+            copy_join_blocked?: null | components["schemas"]["CopyJoinBlock"];
             /** @description Files the edition has no track for. They keep their recording. */
             extra_track_ids: string[];
+            /** @description Number of copies merged into the survivor immediately. */
+            joined_copy_count: number;
+            /**
+             * @description Surviving album id when the requested album retired into another
+             *     copy immediately; absent when the requested album itself survived.
+             */
+            joined_into_album_id?: string | null;
             /** @description Titles of the edition's tracks no file holds. */
             missing_titles: string[];
             release_group_mbid: string;
@@ -17474,6 +17537,26 @@ export interface components {
         FollowedArtistListResponse: {
             /** @description Followed artists. */
             artists: components["schemas"]["FollowedArtist"][];
+        };
+        /** @description Request body to forget an empty album: the revisions the page showed. */
+        ForgetAlbumBody: {
+            /**
+             * Format: int64
+             * @description The album's `listing_revision` as the person saw it.
+             */
+            expected_listing_revision: number;
+            /**
+             * Format: int64
+             * @description The album's `row_revision` as the person saw it.
+             */
+            expected_revision: number;
+        };
+        /** @description What forgetting an empty album removed from the catalog. */
+        ForgetAlbumResponse: {
+            /** @description Track ids deleted alongside the album and its retired predecessors. */
+            forgotten_track_ids: string[];
+            /** @description The forgotten canonical local album id. */
+            id: string;
         };
         /**
          * @description Whether a list keeps the items in its `formats` or the ones in none.
@@ -19850,6 +19933,11 @@ export interface components {
          */
         ListenBrainzConnectRequest: {
             /**
+             * @description Also ask ListenBrainz for a data export to import listening history.
+             *     Off by default so linking only scrobbles until the person opts in.
+             */
+            import_history?: boolean;
+            /**
              * @description Replace the listening history kept from another ListenBrainz
              *     account with this one's. Without it, a link that would replace one
              *     answers 409 `HISTORY_ACCOUNT_DIFFERS` and stores nothing.
@@ -19934,7 +20022,7 @@ export interface components {
         };
         /** @description Set the first local password on an account without one. */
         LocalPasswordSet: {
-            /** @description New password, at least 12 chars. */
+            /** @description New password (meets the configured minimum length). */
             new_password: string;
         };
         LocalReleaseSnapshot: {
@@ -20377,6 +20465,7 @@ export interface components {
             /** Format: int64 */
             estimated_temporary_bytes: number;
             local_album_id?: string | null;
+            local_artist_id?: string | null;
             local_track_id?: string | null;
             /** Format: int64 */
             ordinal: number;
@@ -21137,6 +21226,8 @@ export interface components {
         MyAppearance: {
             /** @description The caller's own CSS. */
             custom_css: components["schemas"]["MyCustomCss"];
+            /** @description Whether the caller keeps the desktop sidebar expanded. */
+            sidebar_expanded: boolean;
             /** @description The site's CSS and whether the caller's own applies. */
             site: components["schemas"]["SiteAppearance"];
             /** @description False while the caller has saved nothing to their account. */
@@ -21377,7 +21468,11 @@ export interface components {
             album_name?: string | null;
             /** @description Artist name (empty when redacted). */
             artist_name: string;
-            /** @description Cover art URL (empty when redacted). */
+            /**
+             * @description Cover art address (empty when redacted). Kept only when it is one of
+             *     DroppedNeedle's own cover routes or an https image on Spotify,
+             *     Deezer, Last.fm, TheAudioDB or YouTube.
+             */
             cover_url: string;
             /** @description Device label. */
             device_name: string;
@@ -21410,7 +21505,12 @@ export interface components {
             album_name?: string | null;
             /** @description Artist name. */
             artist_name: string;
-            /** @description Cover art URL. */
+            /**
+             * @description Cover art address to report. Kept only when it is one of
+             *     DroppedNeedle's own cover routes (a base path before `/api/v3/` is
+             *     cut off) or an https image on Spotify, Deezer, Last.fm, TheAudioDB or
+             *     YouTube; any other address is dropped.
+             */
             cover_url?: string;
             /** @description Reporting device slug. */
             device?: string;
@@ -22094,6 +22194,7 @@ export interface components {
                 /** Format: int64 */
                 estimated_temporary_bytes: number;
                 local_album_id?: string | null;
+                local_artist_id?: string | null;
                 local_track_id?: string | null;
                 /** Format: int64 */
                 ordinal: number;
@@ -22541,12 +22642,12 @@ export interface components {
         PasswordChange: {
             /** @description Current password, proving ownership. */
             current_password: string;
-            /** @description New password, at least 12 chars. */
+            /** @description New password (meets the configured minimum length). */
             new_password: string;
         };
         /** @description Public password reset with a recovery code. */
         PasswordReset: {
-            /** @description New password, at least 12 chars. */
+            /** @description New password (meets the configured minimum length). */
             new_password: string;
             /** @description Recovery code from the admin (dashes and case ignored). */
             recovery_code: string;
@@ -27132,6 +27233,12 @@ export interface components {
              * @default everyone
              */
             library_download_access: components["schemas"]["DownloadAccess"];
+            /**
+             * Format: int32
+             * @description Minimum length (in characters) for new or changed local passwords (4-64).
+             * @default 8
+             */
+            min_password_length: number;
         };
         /** @description Server-wide year-in-review. */
         ServerWrappedResponse: {
@@ -27382,7 +27489,7 @@ export interface components {
             display_name?: string | null;
             /** @description Optional email. */
             email?: string | null;
-            /** @description Initial password, at least 12 chars. */
+            /** @description Initial password (meets the configured minimum length). */
             password: string;
             /** @description Credential handoff; defaults to cookie. */
             transport?: components["schemas"]["TransportDto"];
@@ -27414,8 +27521,9 @@ export interface components {
         /** @description Setup-required probe for the SPA first-run gate. */
         SetupStatusBody: {
             /**
-             * @description True when setup also needs the code from the server log: the server
-             *     was started fresh from v2 and no account exists yet.
+             * @description True when setup also needs the code from the server log: a v2 backup
+             *     is kept and no account exists yet, whether this server started fresh
+             *     or was upgraded with settings and no users.
              */
             code_required: boolean;
             /** @description True when no users exist yet and setup must run. */
@@ -30453,7 +30561,11 @@ export interface components {
             album_name: string;
             /** @description Artist name. */
             artist_name: string;
-            /** @description Cover image URL, when known. */
+            /**
+             * @description Cover art address, when known: one of DroppedNeedle's own cover
+             *     routes, root-relative, or an https image on Spotify, Deezer, Last.fm,
+             *     TheAudioDB or YouTube. Any other stored address reads as null.
+             */
             cover_url?: string | null;
             /** @description When the link was saved (ISO-8601, UTC). */
             created_at: string;
@@ -30477,7 +30589,12 @@ export interface components {
             album_name: string;
             /** @description Artist name to search for. */
             artist_name: string;
-            /** @description Cover image URL to show with the link. */
+            /**
+             * @description Cover art address to show with the link; kept only when it is one of
+             *     DroppedNeedle's own cover routes (a base path before `/api/v3/` is
+             *     cut off) or an https image on Spotify, Deezer, Last.fm, TheAudioDB or
+             *     YouTube, else dropped.
+             */
             cover_url?: string | null;
         };
         /** @description Answer of `POST /youtube/generate`. */
@@ -30496,7 +30613,13 @@ export interface components {
             album_name?: string | null;
             /** @description New artist name. */
             artist_name?: string | null;
-            /** @description New cover URL; `null` clears it, leaving it out keeps it. */
+            /**
+             * @description New cover art address, kept only when it is one of DroppedNeedle's
+             *     own cover routes (a base path before `/api/v3/` is cut off) or an
+             *     https image on Spotify, Deezer, Last.fm, TheAudioDB or YouTube;
+             *     `null` clears it, and any other address is dropped. Leaving it out
+             *     keeps the saved one.
+             */
             cover_url?: string | null;
             /** @description New YouTube URL or video id. */
             youtube_url?: string | null;
@@ -30509,7 +30632,12 @@ export interface components {
             album_name: string;
             /** @description Artist name. */
             artist_name: string;
-            /** @description Cover image URL. */
+            /**
+             * @description Cover art address to show with the link; kept only when it is one of
+             *     DroppedNeedle's own cover routes (a base path before `/api/v3/` is
+             *     cut off) or an https image on Spotify, Deezer, Last.fm, TheAudioDB or
+             *     YouTube, else dropped.
+             */
             cover_url?: string | null;
             /** @description A YouTube URL or a bare 11-character video id. */
             youtube_url: string;
@@ -30603,7 +30731,12 @@ export interface components {
             album_name: string;
             /** @description Artist name to search for. */
             artist_name: string;
-            /** @description Cover image URL for the album entry. */
+            /**
+             * @description Cover art address for the album entry; kept only when it is one of
+             *     DroppedNeedle's own cover routes (a base path before `/api/v3/` is
+             *     cut off) or an https image on Spotify, Deezer, Last.fm, TheAudioDB or
+             *     YouTube, else dropped.
+             */
             cover_url?: string | null;
             /** @description Tracks to find videos for. */
             tracks: components["schemas"]["YouTubeTrackInput"][];
@@ -30642,7 +30775,12 @@ export interface components {
             album_name: string;
             /** @description Artist name to search for. */
             artist_name: string;
-            /** @description Cover image URL for the album entry. */
+            /**
+             * @description Cover art address for the album entry; kept only when it is one of
+             *     DroppedNeedle's own cover routes (a base path before `/api/v3/` is
+             *     cut off) or an https image on Spotify, Deezer, Last.fm, TheAudioDB or
+             *     YouTube, else dropped.
+             */
             cover_url?: string | null;
             /**
              * Format: int64
@@ -33720,6 +33858,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description First-admin setup must run first */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
             /** @description Too many attempts for this client or username */
             429: {
                 headers: {
@@ -33850,6 +33997,15 @@ export interface operations {
                     "application/json": components["schemas"]["OidcAuthorizeBody"];
                 };
             };
+            /** @description First-admin setup must run first */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
             /** @description OIDC not configured or unreachable */
             503: {
                 headers: {
@@ -33877,7 +34033,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Redirect to the SPA callback with the exchange code or, when sign-in fails, to the sign-in page at `/login?local&reason=<code>`, the code one of: cancelled, failed, unavailable */
+            /** @description Redirect to the SPA callback with the exchange code or, when sign-in fails, to the sign-in page at `/login?local&reason=<code>`, the code one of: cancelled, failed, unavailable, setup_required */
             302: {
                 headers: {
                     [name: string]: unknown;
@@ -34097,7 +34253,7 @@ export interface operations {
                     "application/json": components["schemas"]["PlexLoginPollResult"];
                 };
             };
-            /** @description Access denied */
+            /** @description Access denied, or first-admin setup must run first */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -34133,6 +34289,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PlexStartBody"];
+                };
+            };
+            /** @description First-admin setup must run first */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Plex login is off, or Plex is unreachable */
@@ -40991,6 +41156,87 @@ export interface operations {
             };
             /** @description Unknown album id */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    forget_album: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The album's canonical local id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ForgetAlbumBody"];
+            };
+        };
+        responses: {
+            /** @description Empty album forgotten */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ForgetAlbumResponse"];
+                };
+            };
+            /** @description Bad request body */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Admin role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Album not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The album changed, still has files, has recycled files to put back, or is referenced by active work or another album's custom edition */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The server is busy; try again */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

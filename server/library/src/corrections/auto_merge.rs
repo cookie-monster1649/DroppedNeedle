@@ -19,15 +19,25 @@ use std::collections::{BTreeMap, BTreeSet};
 impl Corrections {
     /// Merge every set of same-folder albums; answers the albums folded.
     pub fn merge_same_folder_albums(&self) -> Result<usize, CorrectionError> {
+        let now = self.now_secs();
         let (pairs, admin) = self.db().read_blocking(
             "corrections.same_folder_albums",
             |conn| -> Result<_, CorrectionError> {
                 let mut statement = conn.prepare_cached(sql::SAME_FOLDER_ALBUMS.text())?;
-                let pairs = statement
+                let found = statement
                     .query_map([], |row| {
                         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
+                // Leave alone what a person kept apart or took back out of a
+                // join, and albums an open retag pair is still asking about:
+                // the same guards upstream's copy join honours.
+                let mut pairs = Vec::with_capacity(found.len());
+                for (keep, fold) in found {
+                    if !held_apart(conn, &keep, &fold, now)? {
+                        pairs.push((keep, fold));
+                    }
+                }
                 let admin: Option<String> = conn
                     .query_row(sql::FIRST_ADMIN.text(), [], |row| row.get(0))
                     .optional()?;
@@ -118,4 +128,43 @@ impl Corrections {
                 Ok(ids)
             })
     }
+}
+
+/// Fork: whether a person's choice keeps `keep` and `fold` apart: the pair
+/// was dismissed as separate albums, a fold or copy join of either was
+/// undone, either has live work, awaits or sits in an open retag pair, or
+/// carries a person's album override (upstream's copy-join guards).
+fn held_apart(
+    conn: &rusqlite::Connection,
+    keep: &str,
+    fold: &str,
+    now: f64,
+) -> rusqlite::Result<bool> {
+    let kept_apart: bool = conn
+        .prepare_cached(sql::PAIR_KEPT_APART.text())?
+        .query_row([keep, fold], |row| row.get(0))?;
+    if kept_apart {
+        return Ok(true);
+    }
+    for album in [keep, fold] {
+        if crate::identity::fold_undone(conn, album)? {
+            return Ok(true);
+        }
+        let open: bool = conn
+            .prepare_cached(sql::IN_OPEN_RETAG_PAIR.text())?
+            .query_row([album], |row| row.get(0))?;
+        if open
+            || super::retag_merge::live_work(conn, album, now)?
+            || crate::scan::sqlite_store::awaits_retag(conn, album)?
+        {
+            return Ok(true);
+        }
+        let overridden: bool = conn
+            .prepare_cached(sql::ALBUM_HAS_OVERRIDE.text())?
+            .query_row([album], |row| row.get(0))?;
+        if overridden {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

@@ -25,6 +25,8 @@ Asking for an album a User's request already waits for joins that request. If it
 
 The first account is always admin. Later accounts are created by an admin or automatically on first Jellyfin, Plex, or OIDC sign-in (all start as User). Plex, Jellyfin and OIDC sign-in are switched on and off in the UI. Username and password sign-in is on unless the server is started with `ALLOW_PASSWORD_LOGIN=false` (see [Configuration](configuration.md)); then the sign-in page offers only the other methods, and passwords cannot be set, changed or recovered. First-admin setup and app passwords still work.
 
+Local passwords must be at least 8 characters by default. Admins can change the minimum length (4 to 64 characters) under Settings > Security; it applies when passwords are created, changed or reset, and existing shorter passwords keep working on sign-in.
+
 Deleting an account under Settings > Users also deletes its play history.
 
 Any signed-in user can see other users' display names, and nothing else about them, when sharing a playlist. Only names people chose are listed: someone shows up there once they save a display name under Profile, or when an admin typed one other than their username while making their account. A name that came from Jellyfin, Plex or single sign-on is never listed. Someone's private playlist shows to everyone else on the Playlists page under Shared with you as a locked row with its track count and its owner's display name if they chose one, never its name, cover or songs; **Only me** in Share says so. Shared and public playlists name their owner the same way in the web UI and in music apps.
@@ -88,7 +90,7 @@ Things worth knowing:
 - The issuer URL is the one your provider lists as `issuer` at `/.well-known/openid-configuration`. DroppedNeedle checks that the two match and refuses to log in if they don't.
 - DroppedNeedle checks the signature, audience, expiry and nonce of every login token against the keys your provider publishes, so the server needs to reach your provider directly, not only your browser.
 - A sign-in only joins an existing DroppedNeedle account when the provider says the email address is verified. Otherwise it creates a new account.
-- The first account on a fresh install becomes the admin, whichever way it signs in.
+- The first account on a fresh install becomes the admin, whichever way it signs in. While a v2 backup is kept and no account exists yet, first-admin setup must run on `/setup` with the code from the server log before OIDC, Jellyfin or Plex sign-in can be used.
 - Coming from v2? v3 does not answer v2's callback, `/api/v1/auth/oidc/callback`. Add the v3 address at your provider before you upgrade, or as you upgrade if it allows only one. The upgrade stops until you have, and changes the address under Settings > Security for you when it ends in v2's path; otherwise enter the new one there after the upgrade.
 
 ## Signing in with Plex or Jellyfin

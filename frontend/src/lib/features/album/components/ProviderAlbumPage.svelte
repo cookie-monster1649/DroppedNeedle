@@ -1,11 +1,18 @@
 <script lang="ts">
+	import { tick, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
+	import { page } from '$app/state';
+	import { GitMerge } from 'lucide-svelte';
 	import { useIntegrationStatus } from '$lib/features/home/queries/home.svelte';
 	import BackButton from '$lib/ui/BackButton.svelte';
 	import Button from '$lib/ui/Button.svelte';
 	import Card from '$lib/ui/Card.svelte';
+	import StatusChip from '$lib/ui/StatusChip.svelte';
+	import AlbumImage from '$lib/media/AlbumImage.svelte';
 	import LastFmAlbumEnrichmentComponent from '$lib/features/lastfm/components/LastFmAlbumEnrichment.svelte';
 	import DeleteAlbumModal from '$lib/features/album/components/DeleteAlbumModal.svelte';
+	import EmptyCopyNote from './EmptyCopyNote.svelte';
+	import ForgetAlbumModal from './ForgetAlbumModal.svelte';
 	import RemoveTrackFileDialog from './RemoveTrackFileDialog.svelte';
 	import AddToPlaylistModal from '$lib/features/playlists/components/AddToPlaylistModal.svelte';
 	import { ApiError } from '$lib/api/errors';
@@ -16,14 +23,19 @@
 	import LazySection from '$lib/ui/LazySection.svelte';
 	import UnmatchedFilesSection from './UnmatchedFilesSection.svelte';
 	import { authStore } from '$lib/stores/authStore.svelte';
+	import { toastStore } from '$lib/stores/toast';
 	import AlbumSourceBars from './AlbumSourceBars.svelte';
 	import AlbumTrackList from './AlbumTrackList.svelte';
 	import { editionNote as noteOver } from './albumEdition';
 	import AlbumDiscovery from './AlbumDiscovery.svelte';
 	import WhereToBuy from './WhereToBuy.svelte';
 	import AlbumPluginDetails from './AlbumPluginDetails.svelte';
-	import { albumHref } from '$lib/utils/entityRoutes';
-	import LibraryAlbumCard from '$lib/features/library/components/LibraryAlbumCard.svelte';
+	import { albumCopyHref, albumHref } from '$lib/utils/entityRoutes';
+	import { trackCountLabel } from '$lib/utils/trackCount';
+	import LibraryFormatBadge from '$lib/features/library/components/LibraryFormatBadge.svelte';
+	import { formatCopyLabel } from '$lib/features/library/components/edition/editionCopy';
+	import AlbumOrganizationDialog from '$lib/features/library-management/components/AlbumOrganizationDialog.svelte';
+	import SingleAlbumOrganizeModal from '$lib/features/library-management/components/SingleAlbumOrganizeModal.svelte';
 	import ManagementHoldSection from '$lib/features/library-management/components/ManagementHoldSection.svelte';
 	import RecycledRemovals from '$lib/features/library-management/components/RecycledRemovals.svelte';
 	import AlbumHistory from '$lib/features/library/components/AlbumHistory.svelte';
@@ -59,23 +71,139 @@
 
 	let { data, localAlbum }: Props = $props();
 
-	const state = createAlbumPageState(() => data.albumId);
+	const requestedCopyId = $derived(page.url.searchParams.get('copy')?.trim() || '');
+	const targetStatusId = $derived(requestedCopyId || data.albumId);
+	const albumState = createAlbumPageState(
+		() => data.albumId,
+		() => requestedCopyId
+	);
 	// The page is keyed by release group, but the library reads take local
-	// album ids: the album status names the local album holding the group,
-	// and its copies are the group's other local albums. A status that names
-	// no album found no local album.
-	const libraryStatusQuery = getLibraryAlbumStatusQuery(() => data.albumId);
+	// album ids: when `?copy=` names one copy, status targets that copy; else
+	// the group's status names the default local copy. A status that names no
+	// album found no local album.
+	const libraryStatusQuery = getLibraryAlbumStatusQuery(() => targetStatusId);
 	const localAlbumId = $derived.by(() => {
-		if (localAlbum) return localAlbum.id;
 		const statusAlbumId = libraryStatusQuery.data?.album_id;
+		if (requestedCopyId) {
+			if (statusAlbumId && statusAlbumId !== data.albumId) return statusAlbumId;
+			if (libraryStatusQuery.isSuccess) return '';
+			return requestedCopyId;
+		}
+		if (localAlbum) return localAlbum.id;
 		return statusAlbumId && statusAlbumId !== data.albumId ? statusAlbumId : '';
 	});
 	const localAlbumQuery = getLibraryAlbumDetailQuery(() => localAlbumId);
 	const localCopiesQuery = getLibraryAlbumCopiesQuery(() => localAlbumId);
 	const fallbackAlbum = $derived(localAlbum ?? localAlbumQuery.data ?? null);
+	// Active copy first so EditionPlate, EditionSheet and AlbumDownloadButton
+	// always act on the copy being viewed.
 	const localCopies = $derived(
-		localAlbumQuery.data ? [localAlbumQuery.data, ...(localCopiesQuery.data?.items ?? [])] : []
+		albumState.libraryInLibrary && localAlbumQuery.data
+			? [localAlbumQuery.data, ...(localCopiesQuery.data?.items ?? [])].filter(
+					(copy) => copy.track_count > 0
+				)
+			: []
 	);
+	// Stable order for the "Copies in your library" grid so switching copies
+	// does not reorder the cards.
+	const displayedCopies = $derived(
+		[...localCopies].sort(
+			(a, b) => (a.date_added ?? 0) - (b.date_added ?? 0) || a.id.localeCompare(b.id)
+		)
+	);
+	const liveSiblings = $derived(
+		(localCopiesQuery.data?.items ?? []).filter((copy) => copy.track_count > 0)
+	);
+	const activeCopyTracks = $derived(
+		(libraryStatusQuery.data?.tracks ?? []).filter((track) => track.album_id === localAlbumId)
+	);
+	const openCopyEmpty = $derived(
+		Boolean(localAlbumQuery.data && localAlbumQuery.data.track_count === 0)
+	);
+	const canForgetEmpty = $derived(
+		Boolean(authStore.isAdmin && openCopyEmpty && localAlbumQuery.data?.can_forget)
+	);
+	const keepsOwnTags = $derived(albumState.editionStatus?.keeps_own_tags === true);
+	const canManageFiles = $derived(
+		Boolean(authStore.isAdmin && localAlbumId && !openCopyEmpty && !keepsOwnTags)
+	);
+	let organizeFilesOpen = $state(false);
+	let organizeFilesAlbumId = $state('');
+	let organizeFilesAlbumTitle = $state('');
+	let forgetDialogOpen = $state(false);
+	type OrganizationAction = 'split' | 'merge' | 'move' | 'reset';
+	let organizationMounted = $state(false);
+	let organization = $state<{
+		start: (action: OrganizationAction, preselectTargetId?: string | null) => void;
+	} | null>(null);
+
+	function openCopy(event: MouseEvent, href: string): void {
+		if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) {
+			return;
+		}
+		event.preventDefault();
+		void goto(href, { replaceState: false, noScroll: true });
+	}
+
+	async function startOrganization(action: OrganizationAction): Promise<void> {
+		if (!authStore.isAdmin || !localAlbumQuery.data) return;
+		if (!organizationMounted) {
+			organizationMounted = true;
+			await tick();
+		}
+		organization?.start(action);
+	}
+
+	function openSingleAlbumOrganize(targetAlbumId: string, title?: string): void {
+		if (!authStore.isAdmin || !targetAlbumId) return;
+		organizeFilesAlbumId = targetAlbumId;
+		organizeFilesAlbumTitle = title ?? albumState.album?.title ?? localAlbumQuery.data?.title ?? '';
+		organizeFilesOpen = true;
+	}
+
+	function handleOrganizationApplied(result: {
+		action: OrganizationAction;
+		targetAlbumId: string | null;
+	}): void {
+		const groupMbid = albumState.album?.musicbrainz_id ?? data.albumId;
+		if (result.action === 'merge' && result.targetAlbumId) {
+			const nextHref =
+				liveSiblings.length <= 1
+					? albumHref(groupMbid)
+					: albumCopyHref(groupMbid, result.targetAlbumId);
+			void goto(nextHref, { replaceState: true, noScroll: true });
+		}
+	}
+
+	function handleCopyJoined(survivorId: string): void {
+		const groupMbid = albumState.album?.musicbrainz_id ?? data.albumId;
+		const nextHref =
+			localCopies.length <= 2 ? albumHref(groupMbid) : albumCopyHref(groupMbid, survivorId);
+		void goto(nextHref, { replaceState: true, noScroll: true });
+	}
+
+	function handleCopyDeleted(): void {
+		albumState.handleDeleted();
+		if (requestedCopyId) {
+			const groupMbid = albumState.album?.musicbrainz_id ?? data.albumId;
+			void goto(albumHref(groupMbid), { replaceState: true, noScroll: true });
+		}
+	}
+
+	// Links from Duplicates can open the album page straight into the Merge dialog
+	// (`?copy=<id>&merge=1`); strip the flag once opened so reloads stay clean.
+	let mergeParamHandled = '';
+	$effect(() => {
+		if (!authStore.isAdmin || !localAlbumQuery.data || !libraryStatusQuery.isSuccess) return;
+		if (page.url.searchParams.get('merge') !== '1') return;
+		const key = `${data.albumId}:${localAlbumQuery.data.id}`;
+		if (mergeParamHandled === key) return;
+		mergeParamHandled = key;
+		const nextUrl = new URL(untrack(() => page.url));
+		nextUrl.searchParams.delete('merge');
+		void goto(nextUrl, { replaceState: true, noScroll: true, keepFocus: true });
+		void startOrganization('merge');
+	});
 	// One ratings read for the local album and the files behind its rows,
 	// once the album status is in. Only a library album is rated.
 	const ratingsQuery = getRatingsQuery(() =>
@@ -90,9 +218,9 @@
 	const heart = createSetFavoriteMutation();
 	// Whether the album is on the Later pile, read only while the library
 	// does not hold it.
-	const owned = $derived(state.inLibrary || state.libraryInLibrary);
+	const owned = $derived(albumState.inLibrary || albumState.libraryInLibrary);
 	const laterAlbum = getLaterAlbumQuery(() =>
-		owned ? null : (state.album?.musicbrainz_id ?? null)
+		owned ? null : (albumState.album?.musicbrainz_id ?? null)
 	);
 	const markLater = createMarkLaterMutation();
 	const removeLater = createRemoveLaterMutation();
@@ -110,13 +238,13 @@
 		}
 	}
 	const editionNote = $derived.by(() => {
-		const rows = [...(state.editionRows?.values() ?? [])];
+		const rows = [...(albumState.editionRows?.values() ?? [])];
 		return noteOver(
 			rows.filter((row) => row.trackIdCorrected).length,
 			rows.filter((row) => row.isrcCorrected).length
 		);
 	});
-	const primaryError = $derived(state.primaryError);
+	const primaryError = $derived(albumState.primaryError);
 	const albumNotFound = $derived(primaryError instanceof ApiError && primaryError.status === 404);
 	const providerUnavailable = $derived.by(() => {
 		if (!(primaryError instanceof ApiError)) return false;
@@ -127,14 +255,14 @@
 	// then the media servers in the bars' order.
 	const heroPlay = $derived.by(() => {
 		const current = integrations.current;
-		const local = state.localMatchForPlayback;
+		const local = albumState.localMatchForPlayback;
 		if (current.localfiles && local?.found && local.tracks.length > 0) {
-			return state.localCallbacks.onPlayAll;
+			return albumState.localCallbacks.onPlayAll;
 		}
 		const servers = [
-			[current.jellyfin, state.jellyfinMatch, state.jellyfinCallbacks],
-			[current.navidrome, state.navidromeMatch, state.navidromeCallbacks],
-			[current.plex, state.plexMatch, state.plexCallbacks]
+			[current.jellyfin, albumState.jellyfinMatch, albumState.jellyfinCallbacks],
+			[current.navidrome, albumState.navidromeMatch, albumState.navidromeCallbacks],
+			[current.plex, albumState.plexMatch, albumState.plexCallbacks]
 		] as const;
 		for (const [enabled, match, callbacks] of servers) {
 			if (enabled && match?.found && match.tracks.length > 0) return callbacks.onPlayAll;
@@ -143,15 +271,16 @@
 	});
 
 	$effect(() => {
-		const canonicalId = state.album?.musicbrainz_id;
+		const canonicalId = albumState.album?.musicbrainz_id;
 		if (canonicalId && canonicalId !== data.albumId) {
-			void goto(albumHref(canonicalId), { replaceState: true });
+			const search = untrack(() => page.url.search);
+			void goto(`${albumHref(canonicalId)}${search}`, { replaceState: true });
 		}
 	});
 </script>
 
 <svelte:head>
-	<title>{state.album?.title ?? localAlbumQuery.data?.title ?? 'Album'} - DroppedNeedle</title>
+	<title>{albumState.album?.title ?? localAlbumQuery.data?.title ?? 'Album'} - DroppedNeedle</title>
 </svelte:head>
 
 {#snippet back()}
@@ -184,45 +313,57 @@
 			<div class="flex min-h-[50vh] items-center justify-center">
 				<div class="alert alert-error">
 					<span>MusicBrainz is temporarily unavailable.</span>
-					<Button variant="ghost" size="sm" onclick={() => void state.refreshAll()}>Retry</Button>
+					<Button variant="ghost" size="sm" onclick={() => void albumState.refreshAll()}>
+						Retry
+					</Button>
 				</div>
 			</div>
 		</div>
-	{:else if state.error || primaryError}
+	{:else if albumState.error || primaryError}
 		<div class="dn-album-page">
 			{@render back()}
 			<div class="flex min-h-[50vh] items-center justify-center">
 				<div class="alert alert-error">
-					<span>{state.error ?? 'Error loading album'}</span>
+					<span>{albumState.error ?? 'Error loading album'}</span>
 				</div>
 			</div>
 		</div>
-	{:else if state.loadingBasic || !state.album}
+	{:else if albumState.loadingBasic || !albumState.album}
 		<AlbumHeroSkeleton tracks />
-	{:else if state.album}
-		{@const album = state.album}
+	{:else if albumState.album}
+		{@const album = albumState.album}
 		<AlbumHeader
 			{album}
 			{back}
-			tracksInfo={state.tracksInfo}
-			loadingTracks={state.loadingTracks}
-			inLibrary={state.inLibrary}
-			isRequested={state.isRequested}
-			requesting={state.requesting}
-			refreshing={state.refreshing}
-			headerDownloadTask={state.headerDownloadTask}
-			heldFiles={state.headerHeldFiles}
+			tracksInfo={albumState.tracksInfo}
+			loadingTracks={albumState.loadingTracks}
+			inLibrary={albumState.inLibrary}
+			isRequested={albumState.isRequested}
+			requesting={albumState.requesting}
+			refreshing={albumState.refreshing}
+			headerDownloadTask={albumState.headerDownloadTask}
+			heldFiles={albumState.headerHeldFiles}
 			downloadClientConfigured={integrations.current.download_client}
-			libraryInLibrary={state.libraryInLibrary}
+			libraryInLibrary={albumState.libraryInLibrary}
 			libraryStatusKnown={libraryStatusQuery.isSuccess}
-			libraryTrackCount={state.libraryTrackCount}
-			libraryBelowCutoff={state.libraryBelowCutoff}
-			editionCounts={state.editionCounts}
-			mbTrackCount={state.tracksInfo?.total_tracks ?? 0}
+			libraryTrackCount={albumState.libraryTrackCount}
+			libraryBelowCutoff={albumState.libraryBelowCutoff}
+			editionCounts={albumState.editionCounts}
+			mbTrackCount={albumState.tracksInfo?.total_tracks ?? 0}
 			releaseGroupMbid={album.musicbrainz_id}
+			{localAlbumId}
 			{localCopies}
-			editionPick={state.editionPick}
-			downloadAllowed={state.downloadAllowed}
+			noLocalFiles={openCopyEmpty}
+			onforget={canForgetEmpty ? () => (forgetDialogOpen = true) : undefined}
+			onorganize={authStore.isAdmin && localAlbumQuery.data && !openCopyEmpty
+				? (action) => void startOrganization(action)
+				: undefined}
+			onmanagefiles={canManageFiles
+				? (targetId) => openSingleAlbumOrganize(targetId ?? localAlbumId, album.title)
+				: undefined}
+			oncopychange={handleCopyJoined}
+			editionPick={albumState.editionPick}
+			downloadAllowed={albumState.downloadAllowed}
 			rating={ratingOf(ratingsQuery.data, 'album', localAlbumId)}
 			onrate={localAlbumId
 				? (rating) => rate.mutate({ kind: 'album', itemId: localAlbumId, rating })
@@ -235,63 +376,144 @@
 			later={onLaterPile}
 			onlater={(later) => setLater(album, later)}
 			laterPending={markLater.isPending || removeLater.isPending || laterAlbum.isFetching}
-			formats={state.libraryInLibrary
-				? (state.localMatch?.primary_format?.toUpperCase() ?? null)
+			formats={albumState.libraryInLibrary
+				? (albumState.localMatch?.primary_format?.toUpperCase() ?? null)
 				: null}
-			onrequest={state.handleRequest}
-			ondelete={state.handleDeleteClick}
-			onrefresh={state.refreshAll}
-			onartistclick={state.goToArtist}
+			onrequest={albumState.handleRequest}
+			ondelete={albumState.handleDeleteClick}
+			onrefresh={albumState.refreshAll}
+			onartistclick={albumState.goToArtist}
 		/>
 
 		<div class="dn-album-page space-y-8 pt-0">
-			{#if localCopies.length > 1}
+			{#if openCopyEmpty && liveSiblings.length > 0 && localAlbumQuery.data}
+				<EmptyCopyNote
+					copies={liveSiblings}
+					canForget={localAlbumQuery.data.can_forget}
+					onforget={() => (forgetDialogOpen = true)}
+				/>
+			{/if}
+
+			{#if displayedCopies.length > 1}
 				<Card variant="bordered" padding="md" as="section" aria-label="Copies in your library">
 					<div class="flex flex-wrap items-start justify-between gap-3">
-						<div>
+						<div class="min-w-0">
 							<h2 class="text-lg font-bold">Copies in your library</h2>
 							<p class="mt-1 max-w-2xl text-sm text-muted">
 								This MusicBrainz release matches more than one local album. Choose the copy you want
 								to open.
 							</p>
 						</div>
-						{#if authStore.isAdmin}
-							<MergeCopiesButton
-								copies={localCopies}
-								onmerged={() => {
-									void localAlbumQuery.refetch();
-									void localCopiesQuery.refetch();
-								}}
-							/>
+						{#if authStore.isAdmin && localAlbumQuery.data}
+							<div class="flex flex-wrap gap-2">
+								<Button
+									variant="outline"
+									size="sm"
+									icon={GitMerge}
+									onclick={() => void startOrganization('merge')}
+								>
+									Merge copies...
+								</Button>
+								<!-- Fork: fold every copy into one, keeping the best file of each song. -->
+								<MergeCopiesButton
+									copies={localCopies}
+									onmerged={() => {
+										void localAlbumQuery.refetch();
+										void localCopiesQuery.refetch();
+										void goto(albumHref(album.musicbrainz_id), {
+											replaceState: true,
+											noScroll: true
+										});
+									}}
+								/>
+							</div>
 						{/if}
 					</div>
-					<div class="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
-						{#each localCopies as localCopy (localCopy.id)}
-							<LibraryAlbumCard album={localCopy} />
+					<div class="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+						{#each displayedCopies as localCopy (localCopy.id)}
+							{@const isActive = localCopy.id === localAlbumId}
+							{@const copyUrl = albumCopyHref(album.musicbrainz_id, localCopy.id)}
+							<Card
+								variant="flat"
+								padding="sm"
+								href={copyUrl}
+								data-sveltekit-noscroll
+								aria-current={isActive ? 'true' : undefined}
+								aria-label={formatCopyLabel(localCopy)}
+								class={isActive ? 'ring-2 ring-action' : ''}
+								onclick={(event) => openCopy(event, copyUrl)}
+							>
+								<div class="flex min-w-0 items-start gap-3">
+									<div class="size-16 shrink-0 overflow-hidden rounded-lg">
+										<AlbumImage
+											albumId={localCopy.id}
+											mbid={localCopy.release_group_mbid ?? album.musicbrainz_id}
+											available={localCopy.cover_available}
+											artMissing={localCopy.art_missing}
+											alt={localCopy.title}
+											size="full"
+											requestSize={250}
+											rounded="none"
+											className="h-full w-full"
+										/>
+									</div>
+									<div class="min-w-0 flex-1">
+										<div class="flex flex-wrap items-center gap-1.5">
+											<p class="truncate font-semibold">{localCopy.title}</p>
+											{#if isActive}
+												<StatusChip size="xs" tone="action">Viewing</StatusChip>
+											{/if}
+										</div>
+										<div
+											class="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-xs text-muted"
+										>
+											<span>
+												{trackCountLabel(localCopy.track_count, localCopy.expected_track_count)}
+											</span>
+											{#if localCopy.format}
+												<LibraryFormatBadge
+													format={localCopy.format}
+													bitrate={localCopy.bit_rate}
+												/>
+											{/if}
+										</div>
+										{#if localCopy.edition_label}
+											<p class="mt-1 truncate text-xs text-muted">{localCopy.edition_label}</p>
+										{/if}
+										{#if localCopy.sample_track_title}
+											<p class="mt-0.5 truncate text-xs text-muted">
+												{localCopy.sample_track_title}
+											</p>
+										{/if}
+									</div>
+								</div>
+							</Card>
 						{/each}
 					</div>
 				</Card>
 			{/if}
 
 			<LazySection minHeight="5rem">
-				<WhereToBuy releaseGroupMbid={album.musicbrainz_id} enabled={!state.loadingTracks} />
+				<WhereToBuy releaseGroupMbid={album.musicbrainz_id} enabled={!albumState.loadingTracks} />
 			</LazySection>
 
 			<section class="space-y-3" aria-labelledby="album-tracks-title">
 				<div class="flex flex-wrap items-center justify-between gap-2">
 					<h2 id="album-tracks-title" class="text-2xl text-base-content sm:text-3xl">Tracks</h2>
-					{#if state.quota}
+					{#if albumState.quota}
 						<div class="flex items-center gap-2">
 							<progress
 								class="progress progress-accent h-1.5 w-20"
-								value={state.quota.used}
-								max={state.quota.limit}
+								value={albumState.quota.used}
+								max={albumState.quota.limit}
 							></progress>
-							<span class="text-xs text-muted">{state.quota.remaining}/{state.quota.limit}</span>
+							<span class="text-xs text-muted">
+								{albumState.quota.remaining}/{albumState.quota.limit}
+							</span>
 						</div>
 					{/if}
 				</div>
-				{#if state.loadingTracks}
+				{#if albumState.loadingTracks}
 					<PaperPanel>
 						<ul class="divide-y divide-paper-border" aria-busy="true">
 							{#each Array(8) as _, i (`track-skeleton-${i}`)}
@@ -303,8 +525,8 @@
 							{/each}
 						</ul>
 					</PaperPanel>
-				{:else if state.tracksInfo && state.tracksInfo.tracks.length > 0}
-					{@const tracksInfo = state.tracksInfo}
+				{:else if albumState.tracksInfo && albumState.tracksInfo.tracks.length > 0}
+					{@const tracksInfo = albumState.tracksInfo}
 					{#if editionNote}
 						<p class="text-sm text-info">{editionNote}</p>
 					{/if}
@@ -313,62 +535,62 @@
 							<AlbumSourceBars
 								{album}
 								{tracksInfo}
-								trackLinks={state.trackLinks}
-								albumLink={state.albumLink}
-								jellyfinMatch={state.jellyfinMatch}
-								localMatch={state.localMatchForPlayback}
-								keptCount={state.editionCounts?.kept}
-								navidromeMatch={state.navidromeMatch}
-								plexMatch={state.plexMatch}
-								loadingJellyfin={state.loadingJellyfin}
-								loadingLocal={state.loadingLocal}
-								loadingNavidrome={state.loadingNavidrome}
-								loadingPlex={state.loadingPlex}
+								trackLinks={albumState.trackLinks}
+								albumLink={albumState.albumLink}
+								jellyfinMatch={albumState.jellyfinMatch}
+								localMatch={albumState.localMatchForPlayback}
+								keptCount={albumState.editionCounts?.kept}
+								navidromeMatch={albumState.navidromeMatch}
+								plexMatch={albumState.plexMatch}
+								loadingJellyfin={albumState.loadingJellyfin}
+								loadingLocal={albumState.loadingLocal}
+								loadingNavidrome={albumState.loadingNavidrome}
+								loadingPlex={albumState.loadingPlex}
 								youtubeEnabled={integrations.current.youtube}
 								youtubeApiConfigured={integrations.current.youtube_api}
 								jellyfinEnabled={integrations.current.jellyfin}
 								localfilesEnabled={integrations.current.localfiles}
 								navidromeEnabled={integrations.current.navidrome}
 								plexEnabled={integrations.current.plex}
-								jellyfinCallbacks={state.jellyfinCallbacks}
-								localCallbacks={state.localCallbacks}
-								localDownloadCallback={state.localDownloadCallback}
-								navidromeCallbacks={state.navidromeCallbacks}
-								plexCallbacks={state.plexCallbacks}
-								onTrackLinksUpdate={state.handleTrackLinksUpdate}
-								onAlbumLinkUpdate={state.handleAlbumLinkUpdate}
-								onQuotaUpdate={state.handleQuotaUpdate}
+								jellyfinCallbacks={albumState.jellyfinCallbacks}
+								localCallbacks={albumState.localCallbacks}
+								localDownloadCallback={albumState.localDownloadCallback}
+								navidromeCallbacks={albumState.navidromeCallbacks}
+								plexCallbacks={albumState.plexCallbacks}
+								onTrackLinksUpdate={albumState.handleTrackLinksUpdate}
+								onAlbumLinkUpdate={albumState.handleAlbumLinkUpdate}
+								onQuotaUpdate={albumState.handleQuotaUpdate}
 							/>
 						{/snippet}
 						<AlbumTrackList
 							{album}
-							renderedTrackSections={state.renderedTrackSections}
-							trackLinkMap={state.trackLinkMap}
-							jellyfinMatch={state.jellyfinMatch}
-							localMatch={state.localMatch}
-							navidromeMatch={state.navidromeMatch}
-							plexMatch={state.plexMatch}
-							jellyfinTrackMap={state.jellyfinTrackMap}
-							localTrackMap={state.localTrackMap}
-							navidromeTrackMap={state.navidromeTrackMap}
-							plexTrackMap={state.plexTrackMap}
-							jellyfinTracks={state.jellyfinTracks}
-							localTracks={state.localTracks}
-							navidromeTracks={state.navidromeTracks}
-							plexTracks={state.plexTracks}
-							trackLinks={state.trackLinks}
+							renderedTrackSections={albumState.renderedTrackSections}
+							trackLinkMap={albumState.trackLinkMap}
+							jellyfinMatch={albumState.jellyfinMatch}
+							localMatch={albumState.localMatch}
+							navidromeMatch={albumState.navidromeMatch}
+							plexMatch={albumState.plexMatch}
+							jellyfinTrackMap={albumState.jellyfinTrackMap}
+							localTrackMap={albumState.localTrackMap}
+							navidromeTrackMap={albumState.navidromeTrackMap}
+							plexTrackMap={albumState.plexTrackMap}
+							jellyfinTracks={albumState.jellyfinTracks}
+							localTracks={albumState.localTracks}
+							navidromeTracks={albumState.navidromeTracks}
+							plexTracks={albumState.plexTracks}
+							trackLinks={albumState.trackLinks}
 							youtubeEnabled={integrations.current.youtube}
 							youtubeApiConfigured={integrations.current.youtube_api}
 							jellyfinEnabled={integrations.current.jellyfin}
 							localfilesEnabled={integrations.current.localfiles}
 							navidromeEnabled={integrations.current.navidrome}
 							plexEnabled={integrations.current.plex}
-							libraryTracksByRecording={state.libraryTracksByRecording}
-							libraryTracksByPosition={state.libraryTracksByPosition}
-							heldByRecording={state.heldByRecording}
-							heldByPosition={state.heldByPosition}
-							trackDownloadTasks={state.trackDownloadTasks}
-							editionRows={state.editionRows}
+							libraryTracksByRecording={albumState.libraryTracksByRecording}
+							libraryTracksByPosition={albumState.libraryTracksByPosition}
+							heldByRecording={albumState.heldByRecording}
+							heldByPosition={albumState.heldByPosition}
+							trackDownloadTasks={albumState.trackDownloadTasks}
+							editionRows={albumState.editionRows}
 							releaseGroupMbid={album.musicbrainz_id}
 							releaseMbid={tracksInfo.selected_release_mbid}
 							trackRatings={ratingsQuery.data?.tracks}
@@ -376,22 +598,22 @@
 								rate.mutate({ kind: 'track', itemId: trackId, rating })}
 							onFavoriteTrack={(trackId, favorited) =>
 								heart.mutate({ kind: 'track', itemId: trackId, favorited })}
-							onPlaySourceTrack={state.playSourceTrack}
-							onTrackGenerated={state.handleTrackGenerated}
-							onQuotaUpdate={state.handleQuotaUpdate}
-							getTrackContextMenuItems={state.getTrackContextMenuItems}
+							onPlaySourceTrack={albumState.playSourceTrack}
+							onTrackGenerated={albumState.handleTrackGenerated}
+							onQuotaUpdate={albumState.handleQuotaUpdate}
+							getTrackContextMenuItems={albumState.getTrackContextMenuItems}
 						/>
 					</PaperPanel>
-					<AddToPlaylistModal bind:this={state.playlistModalRef} />
-				{:else if state.tracksError}
+					<AddToPlaylistModal bind:this={albumState.playlistModalRef} />
+				{:else if albumState.tracksError}
 					<div class="alert alert-warning">
 						<span>Couldn't load the track list.</span>
-						<Button variant="ghost" size="sm" onclick={state.retryTracks}>Retry</Button>
+						<Button variant="ghost" size="sm" onclick={albumState.retryTracks}>Retry</Button>
 					</div>
 				{:else}
 					<div class="alert alert-warning">
 						<span>No tracks available.</span>
-						<Button variant="ghost" size="sm" onclick={state.retryTracks}>Retry</Button>
+						<Button variant="ghost" size="sm" onclick={albumState.retryTracks}>Retry</Button>
 					</div>
 				{/if}
 				{#if album.release_date}
@@ -402,9 +624,9 @@
 				{/if}
 			</section>
 
-			{#if state.tracksInfo && state.tracksInfo.tracks.length > 0}
+			{#if albumState.tracksInfo && albumState.tracksInfo.tracks.length > 0}
 				<UnmatchedFilesSection
-					files={state.libraryUnmatchedFiles}
+					files={albumState.libraryUnmatchedFiles}
 					albumMbid={album.musicbrainz_id}
 					albumId={localAlbumId}
 					canRemove={authStore.isTrusted}
@@ -420,7 +642,7 @@
 					<RecycledRemovals
 						albumId={localAlbumId}
 						releaseGroupMbid={album.musicbrainz_id}
-						onputback={() => void state.refreshAll()}
+						onputback={() => void albumState.refreshAll()}
 					/>
 				</LazySection>
 			{/if}
@@ -431,17 +653,17 @@
 				</LazySection>
 			{/if}
 
-			{#if localAlbumId && state.tracksInfo && state.tracksInfo.tracks.length > 0}
+			{#if localAlbumId && albumState.tracksInfo && albumState.tracksInfo.tracks.length > 0}
 				<LazySection>
 					<AlbumHistory albumId={localAlbumId} />
 				</LazySection>
 			{/if}
 
-			{#if state.loadingLastfm || state.lastfmEnrichment}
-				<LazySection key={data.albumId} onshow={state.showLastfm}>
+			{#if albumState.loadingLastfm || albumState.lastfmEnrichment}
+				<LazySection key={data.albumId} onshow={albumState.showLastfm}>
 					<LastFmAlbumEnrichmentComponent
-						enrichment={state.lastfmEnrichment}
-						loading={state.loadingLastfm}
+						enrichment={albumState.lastfmEnrichment}
+						loading={albumState.loadingLastfm}
 					/>
 				</LazySection>
 			{/if}
@@ -449,16 +671,16 @@
 			<LazySection>
 				<AlbumPluginDetails
 					releaseGroupMbid={album.musicbrainz_id}
-					hasNotes={!!state.lastfmEnrichment?.summary}
-					knownTags={(state.lastfmEnrichment?.tags ?? []).map((tag) => tag.name)}
+					hasNotes={!!albumState.lastfmEnrichment?.summary}
+					knownTags={(albumState.lastfmEnrichment?.tags ?? []).map((tag) => tag.name)}
 				/>
 			</LazySection>
 
-			<LazySection minHeight="24rem" key={data.albumId} onshow={state.showDiscovery}>
+			<LazySection minHeight="24rem" key={data.albumId} onshow={albumState.showDiscovery}>
 				<AlbumDiscovery
-					moreByArtist={state.moreByArtist}
-					similarAlbums={state.similarAlbums}
-					loadingDiscovery={state.loadingDiscovery}
+					moreByArtist={albumState.moreByArtist}
+					similarAlbums={albumState.similarAlbums}
+					loadingDiscovery={albumState.loadingDiscovery}
 					artistName={album.artist_name}
 				/>
 			</LazySection>
@@ -470,24 +692,62 @@
 	{/if}
 </div>
 
-{#if state.removeFileTarget}
+{#if albumState.removeFileTarget}
 	<RemoveTrackFileDialog
-		trackTitle={state.removeFileTarget.title}
-		removing={state.removeFilePending}
-		error={state.removeFileError}
-		onconfirm={state.confirmRemoveFile}
-		onclose={state.closeRemoveFileDialog}
+		trackTitle={albumState.removeFileTarget.title}
+		removing={albumState.removeFilePending}
+		error={albumState.removeFileError}
+		onconfirm={albumState.confirmRemoveFile}
+		onclose={albumState.closeRemoveFileDialog}
 	/>
 {/if}
 
-{#if state.showDeleteModal && state.album}
+{#if albumState.showDeleteModal && albumState.album}
 	<DeleteAlbumModal
-		albumTitle={state.album.title}
-		artistName={state.album.artist_name}
-		musicbrainzId={state.album.musicbrainz_id}
-		ondeleted={state.handleDeleted}
+		albumTitle={albumState.album.title}
+		artistName={albumState.album.artist_name}
+		musicbrainzId={albumState.album.musicbrainz_id}
+		albumId={localAlbumId || undefined}
+		copyCount={localCopies.length || undefined}
+		ondeleted={handleCopyDeleted}
 		onclose={() => {
-			state.showDeleteModal = false;
+			albumState.showDeleteModal = false;
+		}}
+	/>
+{/if}
+
+{#if organizationMounted && authStore.isAdmin && localAlbumQuery.data}
+	<AlbumOrganizationDialog
+		bind:this={organization}
+		album={localAlbumQuery.data}
+		tracks={activeCopyTracks}
+		siblingCopies={displayedCopies}
+		onapplied={handleOrganizationApplied}
+	/>
+{/if}
+
+{#if authStore.isAdmin && organizeFilesAlbumId}
+	<SingleAlbumOrganizeModal
+		bind:open={organizeFilesOpen}
+		albumId={organizeFilesAlbumId}
+		albumTitle={organizeFilesAlbumTitle}
+	/>
+{/if}
+
+{#if forgetDialogOpen && localAlbumQuery.data}
+	<ForgetAlbumModal
+		albumId={localAlbumQuery.data.id}
+		albumTitle={localAlbumQuery.data.title}
+		artistName={localAlbumQuery.data.artist_name}
+		expectedRevision={localAlbumQuery.data.row_revision}
+		expectedListingRevision={localAlbumQuery.data.listing_revision}
+		hasLiveCopy={liveSiblings.length > 0}
+		onforgotten={() => {
+			forgetDialogOpen = false;
+			toastStore.show({ message: 'Album forgotten', type: 'success' });
+		}}
+		onclose={() => {
+			forgetDialogOpen = false;
 		}}
 	/>
 {/if}

@@ -53,9 +53,9 @@
 	{#snippet meta()}
 		{#if artistLine}{artistLine}{:else if !sourceBadge(artist.musicbrainz_id)}&nbsp;{/if}
 		{#if sourceBadge(artist.musicbrainz_id)}
-			<span class="badge badge-xs badge-ghost ml-1 align-middle"
-				>{sourceBadge(artist.musicbrainz_id)}</span
-			>
+			<span class="badge badge-xs badge-ghost ml-1 align-middle">
+				{sourceBadge(artist.musicbrainz_id)}
+			</span>
 		{/if}
 	{/snippet}
 	<!-- Both lines are kept while empty, so enrichment fills them in place. -->

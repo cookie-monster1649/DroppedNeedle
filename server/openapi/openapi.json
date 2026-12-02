@@ -4528,6 +4528,16 @@
               }
             }
           },
+          "403": {
+            "description": "First-admin setup must run first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
           "429": {
             "description": "Too many attempts for this client or username",
             "content": {
@@ -4691,6 +4701,16 @@
               }
             }
           },
+          "403": {
+            "description": "First-admin setup must run first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
           "503": {
             "description": "OIDC not configured or unreachable",
             "content": {
@@ -4745,7 +4765,7 @@
         ],
         "responses": {
           "302": {
-            "description": "Redirect to the SPA callback with the exchange code or, when sign-in fails, to the sign-in page at `/login?local&reason=<code>`, the code one of: cancelled, failed, unavailable"
+            "description": "Redirect to the SPA callback with the exchange code or, when sign-in fails, to the sign-in page at `/login?local&reason=<code>`, the code one of: cancelled, failed, unavailable, setup_required"
           },
           "503": {
             "description": "Server busy",
@@ -5036,7 +5056,7 @@
             }
           },
           "403": {
-            "description": "Access denied",
+            "description": "Access denied, or first-admin setup must run first",
             "content": {
               "application/json": {
                 "schema": {
@@ -5075,6 +5095,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/PlexStartBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "First-admin setup must run first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }
@@ -15029,6 +15059,115 @@
           {
             "session": [
               "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/library/albums/{id}/forget": {
+      "post": {
+        "tags": [
+          "library management"
+        ],
+        "summary": "Forget an empty album from the catalog without touching files on disk or\nplay history. Refused while any indexed files, offered recycle-bin\nremovals, unsettled file writes, live work, or another album's custom\nedition still reference it.",
+        "operationId": "forget_album",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The album's canonical local id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ForgetAlbumBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Empty album forgotten",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForgetAlbumResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Album not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The album changed, still has files, has recycled files to put back, or is referenced by active work or another album's custom edition",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The server is busy; try again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "admin"
             ]
           }
         ]
@@ -26038,7 +26177,7 @@
         "tags": [
           "users"
         ],
-        "summary": "Read your own theme and custom CSS, with the site's CSS.",
+        "summary": "Read your own theme, desktop sidebar state and custom CSS, with the site's CSS.",
         "operationId": "get_my_appearance",
         "responses": {
           "200": {
@@ -26064,7 +26203,7 @@
         "tags": [
           "users"
         ],
-        "summary": "Save your own theme or custom CSS. A field left out keeps its value,\nand a change any part of which is refused saves nothing.",
+        "summary": "Save your own theme, desktop sidebar state or custom CSS. A field left out\nkeeps its value, and a change any part of which is refused saves nothing.",
         "operationId": "put_my_appearance",
         "requestBody": {
           "content": {
@@ -26494,7 +26633,7 @@
         "tags": [
           "listening"
         ],
-        "summary": "Link the caller's ListenBrainz account. The credential verifies first;\nonly a verified pair stores. Once linked, the caller's history is\nimported from ListenBrainz. A link of another account than the one a\nkept history is from replaces that history, so it needs\n`replace_history`: without it the answer is 409\n`HISTORY_ACCOUNT_DIFFERS`, with the kept account in\n`details.kept_account`, and nothing is stored or sent.",
+        "summary": "Link the caller's ListenBrainz account. The credential verifies first;\nonly a verified pair stores. Listening history is imported only when\n`import_history` is true; otherwise linking only enables scrobbling\nwhile keeping any existing import or six-hourly sync running. A link of\nanother account than the one a kept history is from clears or replaces\nthat history, so it needs `replace_history`: without it the answer is\n409 `HISTORY_ACCOUNT_DIFFERS`, with the kept account in\n`details.kept_account`, and nothing is stored or sent.",
         "operationId": "connect_listenbrainz_route",
         "requestBody": {
           "content": {
@@ -26707,7 +26846,7 @@
         "tags": [
           "listening"
         ],
-        "summary": "Where the caller's listening history stands: their import, the listens\nkept from ListenBrainz and their plays here. Reading it is the caller\nlooking: a linked caller with no import gets one started, and a history\nnot brought up to date for six hours gets its read.",
+        "summary": "Where the caller's listening history stands: their import, the listens\nkept from ListenBrainz and their plays here. Reading it keeps an\nin-flight import moving and queues a six-hourly read when a current\nhistory is due, without starting a first import on its own.",
         "operationId": "get_listening_history",
         "responses": {
           "200": {
@@ -26755,7 +26894,7 @@
         "tags": [
           "listening"
         ],
-        "summary": "Import the caller's history from ListenBrainz again, after they forgot\nit or an import failed: an export is asked for with their own link, and\nwhat is kept stays. The answer says where their history stands.",
+        "summary": "Start importing the caller's history from ListenBrainz (either for the\nfirst time, or again after they forgot it or an import failed): an\nexport is asked for with their own link, and what is kept stays. The\nanswer says where their history stands.",
         "operationId": "import_listening_history",
         "responses": {
           "202": {
@@ -41632,7 +41771,7 @@
           },
           "password": {
             "type": "string",
-            "description": "Initial password, at least 12 chars."
+            "description": "Initial password (meets the configured minimum length)."
           },
           "role": {
             "oneOf": [
@@ -41847,9 +41986,14 @@
             "type": "object",
             "required": [
               "row_revision",
-              "listing_revision"
+              "listing_revision",
+              "can_forget"
             ],
             "properties": {
+              "can_forget": {
+                "type": "boolean",
+                "description": "True when the album has no files and can be forgotten by an admin."
+              },
               "listing_revision": {
                 "type": "integer",
                 "format": "int64",
@@ -42834,6 +42978,13 @@
             "format": "double",
             "description": "Import time, unix seconds."
           },
+          "edition_label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Short edition summary (year, country, format, disambiguation) read from\nlocally cached release metadata when present; set on album detail and\ncopy listings only."
+          },
           "expected_track_count": {
             "type": [
               "integer",
@@ -42883,6 +43034,13 @@
               "null"
             ],
             "description": "Linked MusicBrainz release, when an exact release is known."
+          },
+          "sample_track_title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "First indexed track title (disc and track order), set on album detail\nand copy listings so copies of the same album can be told apart."
           },
           "title": {
             "type": "string",
@@ -43431,6 +43589,10 @@
           "custom_css": {
             "$ref": "#/components/schemas/CustomCssUpdate",
             "description": "The caller's own CSS."
+          },
+          "sidebar_expanded": {
+            "type": "boolean",
+            "description": "Whether the desktop sidebar stays expanded."
           },
           "theme": {
             "$ref": "#/components/schemas/ThemeChoice",
@@ -45314,7 +45476,8 @@
           "plex",
           "jellyfin",
           "oidc",
-          "oidc_auto_redirect"
+          "oidc_auto_redirect",
+          "min_password_length"
         ],
         "properties": {
           "jellyfin": {
@@ -45324,6 +45487,12 @@
           "local": {
             "type": "boolean",
             "description": "Username and password; false when `ALLOW_PASSWORD_LOGIN` is off."
+          },
+          "min_password_length": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Minimum length (in characters) for new or changed local passwords.",
+            "minimum": 0
           },
           "oidc": {
             "type": "boolean",
@@ -48394,6 +48563,19 @@
           "on",
           "off",
           "unavailable"
+        ]
+      },
+      "CopyJoinBlock": {
+        "type": "string",
+        "description": "Why another live accepted copy on the same release was kept apart by a\nsafety guard.",
+        "enum": [
+          "overlapping_tracks",
+          "unplaced_files",
+          "grouped_by_hand",
+          "kept_apart",
+          "hands_off_mismatch",
+          "album_override",
+          "busy"
         ]
       },
       "CorrectionKind": {
@@ -51882,11 +52064,24 @@
           "retag_files",
           "extra_track_ids",
           "missing_titles",
-          "status"
+          "status",
+          "joined_copy_count"
         ],
         "properties": {
           "album_id": {
-            "type": "string"
+            "type": "string",
+            "description": "The surviving album id (may differ from the requested album when\ncopies joined immediately)."
+          },
+          "copy_join_blocked": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CopyJoinBlock"
+              }
+            ],
+            "description": "Why another live accepted copy on the same release stayed apart."
           },
           "extra_track_ids": {
             "type": "array",
@@ -51894,6 +52089,18 @@
               "type": "string"
             },
             "description": "Files the edition has no track for. They keep their recording."
+          },
+          "joined_copy_count": {
+            "type": "integer",
+            "description": "Number of copies merged into the survivor immediately.",
+            "minimum": 0
+          },
+          "joined_into_album_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Surviving album id when the requested album retired into another\ncopy immediately; absent when the requested album itself survived."
           },
           "missing_titles": {
             "type": "array",
@@ -54113,6 +54320,47 @@
               "$ref": "#/components/schemas/FollowedArtist"
             },
             "description": "Followed artists."
+          }
+        }
+      },
+      "ForgetAlbumBody": {
+        "type": "object",
+        "description": "Request body to forget an empty album: the revisions the page showed.",
+        "required": [
+          "expected_revision",
+          "expected_listing_revision"
+        ],
+        "properties": {
+          "expected_listing_revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The album's `listing_revision` as the person saw it."
+          },
+          "expected_revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The album's `row_revision` as the person saw it."
+          }
+        }
+      },
+      "ForgetAlbumResponse": {
+        "type": "object",
+        "description": "What forgetting an empty album removed from the catalog.",
+        "required": [
+          "id",
+          "forgotten_track_ids"
+        ],
+        "properties": {
+          "forgotten_track_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Track ids deleted alongside the album and its retired predecessors."
+          },
+          "id": {
+            "type": "string",
+            "description": "The forgotten canonical local album id."
           }
         }
       },
@@ -58971,6 +59219,10 @@
           "user_token"
         ],
         "properties": {
+          "import_history": {
+            "type": "boolean",
+            "description": "Also ask ListenBrainz for a data export to import listening history.\nOff by default so linking only scrobbles until the person opts in."
+          },
           "replace_history": {
             "type": "boolean",
             "description": "Replace the listening history kept from another ListenBrainz\naccount with this one's. Without it, a link that would replace one\nanswers 409 `HISTORY_ACCOUNT_DIFFERS` and stores nothing."
@@ -59121,7 +59373,7 @@
         "properties": {
           "new_password": {
             "type": "string",
-            "description": "New password, at least 12 chars."
+            "description": "New password (meets the configured minimum length)."
           }
         }
       },
@@ -60260,6 +60512,12 @@
             "format": "int64"
           },
           "local_album_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "local_artist_id": {
             "type": [
               "string",
               "null"
@@ -62095,6 +62353,7 @@
         "description": "Everything the browser needs to paint the caller's pages.",
         "required": [
           "custom_css",
+          "sidebar_expanded",
           "site",
           "stored"
         ],
@@ -62102,6 +62361,10 @@
           "custom_css": {
             "$ref": "#/components/schemas/MyCustomCss",
             "description": "The caller's own CSS."
+          },
+          "sidebar_expanded": {
+            "type": "boolean",
+            "description": "Whether the caller keeps the desktop sidebar expanded."
           },
           "site": {
             "$ref": "#/components/schemas/SiteAppearance",
@@ -62514,7 +62777,7 @@
           },
           "cover_url": {
             "type": "string",
-            "description": "Cover art URL (empty when redacted)."
+            "description": "Cover art address (empty when redacted). Kept only when it is one of\nDroppedNeedle's own cover routes or an https image on Spotify,\nDeezer, Last.fm, TheAudioDB or YouTube."
           },
           "device_name": {
             "type": "string",
@@ -62583,7 +62846,7 @@
           },
           "cover_url": {
             "type": "string",
-            "description": "Cover art URL."
+            "description": "Cover art address to report. Kept only when it is one of\nDroppedNeedle's own cover routes (a base path before `/api/v3/` is\ncut off) or an https image on Spotify, Deezer, Last.fm, TheAudioDB or\nYouTube; any other address is dropped."
           },
           "device": {
             "type": "string",
@@ -64147,6 +64410,12 @@
                     "null"
                   ]
                 },
+                "local_artist_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "local_track_id": {
                   "type": [
                     "string",
@@ -65413,7 +65682,7 @@
           },
           "new_password": {
             "type": "string",
-            "description": "New password, at least 12 chars."
+            "description": "New password (meets the configured minimum length)."
           }
         }
       },
@@ -65428,7 +65697,7 @@
         "properties": {
           "new_password": {
             "type": "string",
-            "description": "New password, at least 12 chars."
+            "description": "New password (meets the configured minimum length)."
           },
           "recovery_code": {
             "type": "string",
@@ -75560,6 +75829,13 @@
             ],
             "description": "Who may download library files.",
             "default": "everyone"
+          },
+          "min_password_length": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Minimum length (in characters) for new or changed local passwords (4-64).",
+            "default": 8,
+            "minimum": 0
           }
         }
       },
@@ -76065,7 +76341,7 @@
           },
           "password": {
             "type": "string",
-            "description": "Initial password, at least 12 chars."
+            "description": "Initial password (meets the configured minimum length)."
           },
           "transport": {
             "$ref": "#/components/schemas/TransportDto",
@@ -76140,7 +76416,7 @@
         "properties": {
           "code_required": {
             "type": "boolean",
-            "description": "True when setup also needs the code from the server log: the server\nwas started fresh from v2 and no account exists yet."
+            "description": "True when setup also needs the code from the server log: a v2 backup\nis kept and no account exists yet, whether this server started fresh\nor was upgraded with settings and no users."
           },
           "setup_required": {
             "type": "boolean",
@@ -83063,7 +83339,7 @@
               "string",
               "null"
             ],
-            "description": "Cover image URL, when known."
+            "description": "Cover art address, when known: one of DroppedNeedle's own cover\nroutes, root-relative, or an https image on Spotify, Deezer, Last.fm,\nTheAudioDB or YouTube. Any other stored address reads as null."
           },
           "created_at": {
             "type": "string",
@@ -83120,7 +83396,7 @@
               "string",
               "null"
             ],
-            "description": "Cover image URL to show with the link."
+            "description": "Cover art address to show with the link; kept only when it is one of\nDroppedNeedle's own cover routes (a base path before `/api/v3/` is\ncut off) or an https image on Spotify, Deezer, Last.fm, TheAudioDB or\nYouTube, else dropped."
           }
         }
       },
@@ -83165,7 +83441,7 @@
               "string",
               "null"
             ],
-            "description": "New cover URL; `null` clears it, leaving it out keeps it."
+            "description": "New cover art address, kept only when it is one of DroppedNeedle's\nown cover routes (a base path before `/api/v3/` is cut off) or an\nhttps image on Spotify, Deezer, Last.fm, TheAudioDB or YouTube;\n`null` clears it, and any other address is dropped. Leaving it out\nkeeps the saved one."
           },
           "youtube_url": {
             "type": [
@@ -83205,7 +83481,7 @@
               "string",
               "null"
             ],
-            "description": "Cover image URL."
+            "description": "Cover art address to show with the link; kept only when it is one of\nDroppedNeedle's own cover routes (a base path before `/api/v3/` is\ncut off) or an https image on Spotify, Deezer, Last.fm, TheAudioDB or\nYouTube, else dropped."
           },
           "youtube_url": {
             "type": "string",
@@ -83388,7 +83664,7 @@
               "string",
               "null"
             ],
-            "description": "Cover image URL for the album entry."
+            "description": "Cover art address for the album entry; kept only when it is one of\nDroppedNeedle's own cover routes (a base path before `/api/v3/` is\ncut off) or an https image on Spotify, Deezer, Last.fm, TheAudioDB or\nYouTube, else dropped."
           },
           "tracks": {
             "type": "array",
@@ -83486,7 +83762,7 @@
               "string",
               "null"
             ],
-            "description": "Cover image URL for the album entry."
+            "description": "Cover art address for the album entry; kept only when it is one of\nDroppedNeedle's own cover routes (a base path before `/api/v3/` is\ncut off) or an https image on Spotify, Deezer, Last.fm, TheAudioDB or\nYouTube, else dropped."
           },
           "disc_number": {
             "type": "integer",

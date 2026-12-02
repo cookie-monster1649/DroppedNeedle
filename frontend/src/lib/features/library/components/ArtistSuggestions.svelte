@@ -122,29 +122,35 @@
 						variant="ghost"
 						size="sm"
 						disabled={working !== null}
-						onclick={() => void checkBulk()}>Accept all exact-name best guesses</Button
+						onclick={() => void checkBulk()}
 					>
+						Accept all exact-name best guesses
+					</Button>
 				{:else if bulkCount === 0}
 					<span class="text-sm text-muted">No exact-name best guesses to accept.</span>
 					<Button variant="ghost" size="sm" onclick={() => (bulkCount = null)}>OK</Button>
 				{:else}
-					<span class="text-sm"
-						>Link {count(bulkCount, 'artist', 'artists')}? Names shared by several MusicBrainz
-						artists are skipped.</span
-					>
+					<span class="text-sm">
+						Link {count(bulkCount, 'artist', 'artists')}? Names shared by several MusicBrainz
+						artists are skipped.
+					</span>
 					<Button
 						variant="primary"
 						size="sm"
 						loading={working === 'bulk'}
 						disabled={working !== null}
-						onclick={() => void runBulk()}>Link them</Button
+						onclick={() => void runBulk()}
 					>
+						Link them
+					</Button>
 					<Button
 						variant="ghost"
 						size="sm"
 						disabled={working !== null}
-						onclick={() => (bulkCount = null)}>Cancel</Button
+						onclick={() => (bulkCount = null)}
 					>
+						Cancel
+					</Button>
 				{/if}
 			{/if}
 		</div>
@@ -165,8 +171,9 @@
 						<a
 							class="block truncate font-medium hover:underline"
 							href={withBasePath(`/library/artists/${encodeURIComponent(item.artist_id)}`)}
-							>{item.name}</a
 						>
+							{item.name}
+						</a>
 						<p class="text-xs text-muted">
 							{count(item.album_count, 'album', 'albums')} · {count(
 								item.track_count,
@@ -182,8 +189,10 @@
 									class="font-medium hover:underline"
 									href={withBasePath(
 										`/library/artists/${encodeURIComponent(item.merge.artist_id)}`
-									)}>{item.merge.name}</a
-								>{item.merge.musicbrainz_artist_id ? ' · Matched on MusicBrainz' : ''}
+									)}
+								>
+									{item.merge.name}
+								</a>{item.merge.musicbrainz_artist_id ? ' · Matched on MusicBrainz' : ''}
 							</p>
 						{:else if item.musicbrainz}
 							<p class="flex items-center gap-1.5 text-sm">
@@ -194,9 +203,12 @@
 										class="font-medium hover:underline"
 										href={`https://musicbrainz.org/artist/${item.musicbrainz.musicbrainz_artist_id}`}
 										target="_blank"
-										rel="noopener noreferrer">{item.musicbrainz.name}</a
-									>{item.musicbrainz.disambiguation ? ` (${item.musicbrainz.disambiguation})` : ''} on
-									MusicBrainz
+										rel="noopener noreferrer"
+									>
+										{item.musicbrainz.name}
+									</a>{item.musicbrainz.disambiguation
+										? ` (${item.musicbrainz.disambiguation})`
+										: ''} on MusicBrainz
 								</span>
 							</p>
 						{/if}
@@ -212,16 +224,20 @@
 								loading={working === item.artist_id}
 								disabled={working !== null}
 								aria-label={`Use this for ${item.name}`}
-								onclick={() => void act(item, true)}>Use this</Button
+								onclick={() => void act(item, true)}
 							>
+								Use this
+							</Button>
 						{/if}
 						<Button
 							variant="ghost"
 							size="sm"
 							disabled={working !== null}
 							aria-label={`Not ${item.name}`}
-							onclick={() => void act(item, false)}>Not it</Button
+							onclick={() => void act(item, false)}
 						>
+							Not it
+						</Button>
 					</div>
 				</li>
 			{/each}

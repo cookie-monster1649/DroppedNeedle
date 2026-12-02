@@ -154,6 +154,9 @@ pub struct LandingReport {
     pub result: LandingResult,
     pub files_imported: usize,
     pub files_held: usize,
+    /// Files the landing tried to copy into the held area that failed to
+    /// copy or record, so their source files must stay preserved.
+    pub files_unheld: usize,
     /// The landing fell short only for reasons on our side (a destination
     /// already taken, an upgrade waiting): another source would not help,
     /// so the task settles without blocklisting this one.
@@ -190,6 +193,7 @@ struct Acted {
     decision: Decision,
     imported: usize,
     held: usize,
+    unheld: usize,
     missing: Vec<(u32, u32)>,
     /// Short only for local reasons (see [`LandingReport::local_only`]).
     local_only: bool,
@@ -209,6 +213,7 @@ impl Acted {
             decision,
             imported: 0,
             held,
+            unheld: 0,
             missing: Vec::new(),
             local_only: false,
             imported_sources: Vec::new(),
@@ -219,8 +224,9 @@ impl Acted {
     }
 
     /// Decided by a hold of [`LandingService::hold_decided`].
-    fn holding(decision: Decision, (held, format_set_held): (usize, bool)) -> Self {
+    fn holding(decision: Decision, (held, unheld, format_set_held): (usize, usize, bool)) -> Self {
         Self {
+            unheld,
             format_set_held,
             ..Self::decided(decision, held)
         }
@@ -712,8 +718,9 @@ impl LandingService {
     /// of the closest release matching paired it with, when that pair is
     /// within the track gate. A file paired further off stays unpaired, so
     /// it offers no Import and claims no track in the held list.
-    /// Answers how many were held, and whether none were because the album
-    /// already holds its one set of files the recipe does not list.
+    /// Answers `(held, unheld, format_set_held)`: how many were held, how
+    /// many failed to copy or record, and whether none were copied because
+    /// the album already holds its one set of files the recipe does not list.
     async fn hold_decided(
         &self,
         task: &TaskRow,
@@ -721,12 +728,12 @@ impl LandingService {
         landing: &Landing,
         decision: &Decision,
         matched: Option<&MatchSummary>,
-    ) -> (usize, bool) {
+    ) -> (usize, usize, bool) {
         let Outcome::Hold { code, detail } = &decision.outcome else {
-            return (0, false);
+            return (0, 0, false);
         };
         if *code == Reason::FormatNotListed && self.format_set_held(task, target).await {
-            return (0, true);
+            return (0, 0, true);
         }
         let found = matched.and_then(MatchSummary::best);
         // Fork: a want's files that agree with the ask are held paired to
@@ -779,11 +786,11 @@ impl LandingService {
                 }
             })
             .collect();
-        (
-            self.hold(task, target, landing, ask.as_ref().or(found), release, held)
-                .await,
-            false,
-        )
+        let attempted = held.len();
+        let held_count = self
+            .hold(task, target, landing, ask.as_ref().or(found), release, held)
+            .await;
+        (held_count, attempted.saturating_sub(held_count), false)
     }
 
     /// Whether this album's open entry already holds copies the recipe does
@@ -838,6 +845,7 @@ impl LandingService {
             result: LandingResult::Imported { complete },
             files_imported: usize::try_from(last.files_imported).unwrap_or(0),
             files_held: usize::try_from(last.files_held).unwrap_or(0),
+            files_unheld: 0,
             // Short with nothing left to ask a source for: local holds.
             local_only: !complete && last.missing_positions.trim() == "[]",
             format_set_held: false,
@@ -1018,6 +1026,7 @@ impl LandingService {
         let any_local = held.iter().any(|item| !item.code.against_source());
         self.record_wrong_product(task, target, &held, imported_tracks.len())
             .await;
+        let attempted_hold = held.len();
         let held_count = self
             .hold(
                 task,
@@ -1028,6 +1037,7 @@ impl LandingService {
                 held,
             )
             .await;
+        let unheld = attempted_hold.saturating_sub(held_count);
 
         // What the release still lacks after this landing: the next
         // candidate is asked for these positions only. A track the person
@@ -1116,6 +1126,7 @@ impl LandingService {
             decision,
             imported: imported_tracks.len(),
             held: held_count,
+            unheld,
             missing,
             local_only,
             imported_sources,
@@ -1227,6 +1238,7 @@ impl LandingService {
             decision,
             imported,
             held,
+            unheld,
             missing,
             local_only,
             imported_sources,
@@ -1332,6 +1344,7 @@ impl LandingService {
             result,
             files_imported: imported,
             files_held: held,
+            files_unheld: unheld,
             local_only,
             format_set_held,
             whole_copy,

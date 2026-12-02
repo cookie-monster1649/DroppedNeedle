@@ -41,8 +41,9 @@
 		<span
 			class="badge badge-sm badge-ghost"
 			title="Its file was removed, so syncs won't fetch it again. Request it to fetch it anew."
-			>Removed</span
 		>
+			Removed
+		</span>
 	{:else if status === 'held'}
 		<Button
 			variant="ghost"

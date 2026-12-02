@@ -654,7 +654,7 @@ checksum = "117240f60069e65410b3ae1bb213295bd828f707b5bec6596a1afc8793ce0cbc"
 
 [[package]]
 name = "droppedneedle"
-version = "3.2.0"
+version = "3.3.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "droppedneedle-acquire"
-version = "3.2.0"
+version = "3.3.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -737,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "droppedneedle-auth"
-version = "3.2.0"
+version = "3.3.0"
 dependencies = [
  "argon2",
  "axum",
@@ -771,7 +771,7 @@ dependencies = [
 
 [[package]]
 name = "droppedneedle-catalog"
-version = "3.2.0"
+version = "3.3.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "droppedneedle-compat"
-version = "3.2.0"
+version = "3.3.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -829,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "droppedneedle-gates"
-version = "3.2.0"
+version = "3.3.0"
 dependencies = [
  "regex",
  "toml",
@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "droppedneedle-kernel"
-version = "3.2.0"
+version = "3.3.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -868,7 +868,7 @@ dependencies = [
 
 [[package]]
 name = "droppedneedle-library"
-version = "3.2.0"
+version = "3.3.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -907,7 +907,7 @@ dependencies = [
 
 [[package]]
 name = "droppedneedle-media"
-version = "3.2.0"
+version = "3.3.0"
 dependencies = [
  "axum",
  "caseless",
@@ -936,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "droppedneedle-plugins"
-version = "3.2.0"
+version = "3.3.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -962,7 +962,7 @@ dependencies = [
 
 [[package]]
 name = "droppedneedle-providers"
-version = "3.2.0"
+version = "3.3.0"
 dependencies = [
  "base64 0.22.1",
  "caseless",
@@ -997,7 +997,7 @@ dependencies = [
 
 [[package]]
 name = "droppedneedle-tool"
-version = "3.2.0"
+version = "3.3.0"
 dependencies = [
  "aes",
  "argon2",

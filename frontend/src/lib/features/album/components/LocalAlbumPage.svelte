@@ -1,6 +1,15 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
-	import { Check, Disc3, ExternalLink, FileUp, FolderTree, Play, Trash2 } from 'lucide-svelte';
+	import {
+		Check,
+		Disc3,
+		ExternalLink,
+		FileUp,
+		FolderCog,
+		FolderTree,
+		Play,
+		Trash2
+	} from 'lucide-svelte';
 	import AlbumImage from '$lib/media/AlbumImage.svelte';
 	import NoFilesBadge from '$lib/features/library/components/NoFilesBadge.svelte';
 	import LocalIdentityBadge from '$lib/features/library/components/LocalIdentityBadge.svelte';
@@ -9,8 +18,10 @@
 	import AlbumHistory from '$lib/features/library/components/AlbumHistory.svelte';
 	import AlbumRetagPairs from '$lib/features/library-management/components/AlbumRetagPairs.svelte';
 	import EditionPlate from '$lib/features/library/components/edition/EditionPlate.svelte';
+	import { editionSheet } from '$lib/features/library/components/edition/editionSheetState.svelte';
 	import FoundOnDiscover from '$lib/features/discover/components/FoundOnDiscover.svelte';
 	import AlbumOrganizationDialog from '$lib/features/library-management/components/AlbumOrganizationDialog.svelte';
+	import SingleAlbumOrganizeModal from '$lib/features/library-management/components/SingleAlbumOrganizeModal.svelte';
 	import LocalAlbumTrackList from '$lib/features/library/components/LocalAlbumTrackList.svelte';
 	import LocalFilesIcon from '$lib/media/icons/LocalFilesIcon.svelte';
 	import AlbumDownloadButton from './AlbumDownloadButton.svelte';
@@ -22,6 +33,8 @@
 	import { createWantTrackMutation } from '$lib/features/album/queries/AlbumMutations.svelte';
 	import type { TrackSlot } from '$lib/features/library/components/LocalAlbumTrackList.svelte';
 	import DeleteAlbumModal from './DeleteAlbumModal.svelte';
+	import EmptyCopyNote from './EmptyCopyNote.svelte';
+	import ForgetAlbumModal from './ForgetAlbumModal.svelte';
 	import BackButton from '$lib/ui/BackButton.svelte';
 	import Button from '$lib/ui/Button.svelte';
 	import Card from '$lib/ui/Card.svelte';
@@ -63,6 +76,7 @@
 		withPlayedFrom
 	} from '$lib/features/player/playback/queueHelpers';
 	import {
+		getLibraryAlbumCopiesQuery,
 		getLibraryAlbumDetailQuery,
 		getLibraryAlbumTracksQuery
 	} from '$lib/features/library/queries/LibraryQueries.svelte';
@@ -70,7 +84,7 @@
 	import type { TrackView } from '$lib/features/library/queries/types';
 	import { createLibraryContributionMutation } from '$lib/features/library/queries/LibraryContributionMutations.svelte';
 	import { withBasePath } from '$lib/utils/basePath';
-	import { artistHref } from '$lib/utils/entityRoutes';
+	import { artistHref, libraryAlbumHref } from '$lib/utils/entityRoutes';
 
 	interface Props {
 		albumId: string;
@@ -83,6 +97,13 @@
 	const tracks = $derived(tracksQuery.data?.items ?? []);
 	// The track count is over files in the library: none means nothing to play.
 	const hasFiles = $derived((album?.track_count ?? 0) > 0);
+	const copiesQuery = getLibraryAlbumCopiesQuery(() =>
+		album && !hasFiles && album.release_group_mbid && !album.guess_contradicted ? album.id : ''
+	);
+	const liveCopies = $derived(
+		(copiesQuery.data?.items ?? []).filter((copy) => copy.track_count > 0)
+	);
+	const canForget = $derived(Boolean(album && !hasFiles && album.can_forget && authStore.isAdmin));
 	// The download buttons follow the admin's "Library downloads" setting.
 	const downloadAccessQuery = getDownloadAccessQuery(() => authStore.user?.id);
 	const downloadAllowed = $derived(downloadAccessQuery.data?.allowed === true);
@@ -98,18 +119,21 @@
 	const heart = createSetFavoriteMutation();
 
 	// The edition plan's word on single files, read under the plate's keys.
+	// A copy with no files has no edition to read: only its Put back and
+	// history stay on its page.
 	const userId = () => authStore.user?.id;
-	const editionStatusQuery = getAlbumEditionStatusQuery(userId, () => albumId);
+	const editionAlbumId = $derived(hasFiles ? albumId : '');
+	const editionStatusQuery = getAlbumEditionStatusQuery(userId, () => editionAlbumId);
 	const editionPlanQuery = getEditionPlanQuery(
 		userId,
-		() => albumId,
+		() => editionAlbumId,
 		() => null,
 		() =>
-			editionStatusQuery.data?.album_id === albumId &&
+			editionStatusQuery.data?.album_id === editionAlbumId &&
 			editionStatusQuery.data.edition_kind === 'release'
 	);
 	const editionPlan = $derived(
-		editionPlanQuery.data?.album_id === albumId ? editionPlanQuery.data : undefined
+		editionPlanQuery.data?.album_id === editionAlbumId ? editionPlanQuery.data : undefined
 	);
 	const fileNotes = $derived(editionPlan ? notesByFile(editionPlan) : undefined);
 	const editionNote = $derived(
@@ -346,7 +370,24 @@
 	let organization = $state<{
 		start: (action: 'split' | 'merge' | 'move' | 'reset') => void;
 	} | null>(null);
+	let organizeFilesOpen = $state(false);
+	let organizeFilesAlbumId = $state('');
+	let organizeFilesAlbumTitle = $state('');
 	let removeDialogOpen = $state(false);
+	let forgetDialogOpen = $state(false);
+
+	const keepsOwnTags = $derived(
+		editionStatusQuery.data?.album_id === editionAlbumId &&
+			editionStatusQuery.data.keeps_own_tags === true
+	);
+	const canManageFiles = $derived(Boolean(authStore.isAdmin && hasFiles && !keepsOwnTags));
+
+	function openSingleAlbumOrganize(targetAlbumId: string, title?: string): void {
+		if (!authStore.isAdmin || !targetAlbumId) return;
+		organizeFilesAlbumId = targetAlbumId;
+		organizeFilesAlbumTitle = title ?? album?.title ?? '';
+		organizeFilesOpen = true;
+	}
 
 	// The hero's menu: Album organization's four actions and Remove for an
 	// album with files, for admins, and the MusicBrainz contribution for a
@@ -354,6 +395,13 @@
 	const menuItems = $derived.by(() => {
 		const items: MenuItem[] = [];
 		if (authStore.isAdmin) {
+			if (canManageFiles && album) {
+				items.push({
+					label: 'Organize this album...',
+					icon: FolderCog,
+					onclick: () => openSingleAlbumOrganize(album.id, album.title)
+				});
+			}
 			items.push(
 				{ label: 'Split album...', icon: FolderTree, onclick: () => organization?.start('split') },
 				{
@@ -374,6 +422,13 @@
 					icon: Trash2,
 					className: 'text-error',
 					onclick: () => (removeDialogOpen = true)
+				});
+			} else if (canForget) {
+				items.push({
+					label: 'Forget album...',
+					icon: Trash2,
+					className: 'text-error',
+					onclick: () => (forgetDialogOpen = true)
 				});
 			}
 		}
@@ -449,6 +504,12 @@
 		removeDialogOpen = false;
 		toastStore.show({ message: 'Removed from Library', type: 'success' });
 		await goto(withBasePath('/library'));
+	}
+
+	async function handleForgotten(): Promise<void> {
+		forgetDialogOpen = false;
+		toastStore.show({ message: 'Album forgotten', type: 'success' });
+		await goto(liveCopies[0] ? libraryAlbumHref(liveCopies[0]) : withBasePath('/library'));
 	}
 </script>
 
@@ -547,7 +608,14 @@
 						showDescription
 					/>
 				</div>
-				<EditionPlate copies={[album]} />
+				{#if hasFiles || editionSheet.open}
+					<EditionPlate
+						copies={hasFiles ? [album] : []}
+						onorganizefiles={canManageFiles
+							? (targetId) => openSingleAlbumOrganize(targetId, album.title)
+							: undefined}
+					/>
+				{/if}
 				{#if deezer?.genres.length}
 					<ul class="flex flex-wrap gap-1.5" aria-label="Album genres">
 						{#each deezer.genres as genre (genre)}
@@ -592,6 +660,10 @@
 						trackCount={tracks.length}
 						{downloadAllowed}
 					/>
+				{:else if canForget}
+					<Button variant="danger-outline" icon={Trash2} onclick={() => (forgetDialogOpen = true)}>
+						Forget album
+					</Button>
 				{/if}
 				{#if menuItems.length > 0}
 					<ContextMenu items={menuItems} trigger="button" label="More album actions" />
@@ -600,6 +672,14 @@
 		</AlbumHero>
 
 		<div class="dn-album-page space-y-8 pt-0">
+			{#if !hasFiles && liveCopies.length > 0}
+				<EmptyCopyNote
+					copies={liveCopies}
+					canForget={album.can_forget}
+					onforget={() => (forgetDialogOpen = true)}
+				/>
+			{/if}
+
 			<section class="space-y-3" aria-labelledby="local-tracks-title">
 				<h2 id="local-tracks-title" class="text-2xl text-base-content sm:text-3xl">Tracks</h2>
 				{#if deezer && retagging && authStore.isAdmin}
@@ -697,6 +777,13 @@
 
 		{#if authStore.isAdmin}
 			<AlbumOrganizationDialog bind:this={organization} {album} {tracks} />
+			{#if organizeFilesAlbumId}
+				<SingleAlbumOrganizeModal
+					bind:open={organizeFilesOpen}
+					albumId={organizeFilesAlbumId}
+					albumTitle={organizeFilesAlbumTitle}
+				/>
+			{/if}
 		{/if}
 		{#if removeDialogOpen && album}
 			<DeleteAlbumModal
@@ -705,6 +792,18 @@
 				musicbrainzId={album.id}
 				ondeleted={handleRemoved}
 				onclose={() => (removeDialogOpen = false)}
+			/>
+		{/if}
+		{#if forgetDialogOpen && album}
+			<ForgetAlbumModal
+				albumId={album.id}
+				albumTitle={album.title}
+				artistName={album.artist_name}
+				expectedRevision={album.row_revision}
+				expectedListingRevision={album.listing_revision}
+				hasLiveCopy={liveCopies.length > 0}
+				onforgotten={handleForgotten}
+				onclose={() => (forgetDialogOpen = false)}
 			/>
 		{/if}
 		<AddToPlaylistModal bind:this={playlistModal} />
@@ -722,7 +821,6 @@
 		}}
 	/>
 {/if}
-
 
 <style>
 	.dn-album-page {

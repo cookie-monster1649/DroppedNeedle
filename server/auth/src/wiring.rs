@@ -128,6 +128,7 @@ impl AuthSetup {
             platform.http.same_host_redirects().clone(),
             config_store.clone(),
         );
+        let security: Live<SecuritySettings> = config_store.live();
         let users = UsersDeps {
             users: auth.users.clone(),
             sessions: auth.sessions.clone(),
@@ -138,8 +139,9 @@ impl AuthSetup {
             passwords: auth.passwords.clone(),
             screen: HibpScreen::new(
                 Arc::new(PwnedPasswordsHttp(providers.hibp.clone())),
-                config_store.live(),
+                security.clone(),
             ),
+            security: security.clone(),
             clock: clock.clone(),
             ids: ids.clone(),
             crypto: crypto.clone(),
@@ -161,6 +163,10 @@ impl AuthSetup {
             trusted_proxies: trusted,
             stated: StatedAddresses::new(config_store.live()),
         };
+        let federated = auth
+            .federated
+            .clone()
+            .with_first_admin_setup_required(setup_code.is_some());
         let native = NativeAuthState::new(
             auth.sessions.clone(),
             auth.passwords.clone(),
@@ -171,7 +177,7 @@ impl AuthSetup {
         );
         let oidc = OidcRouteState::new(
             OidcLogin::new(
-                auth.federated.clone(),
+                federated.clone(),
                 OidcHttp::new(providers.oidc.clone()),
                 auth.oidc_states.clone(),
                 auth.sessions.clone(),
@@ -183,7 +189,7 @@ impl AuthSetup {
             &checks,
         );
         let jellyfin = JellyfinRouteState::new(
-            auth.federated.clone(),
+            federated.clone(),
             jellyfin_http,
             links.clone(),
             auth.sessions.clone(),
@@ -192,7 +198,7 @@ impl AuthSetup {
             &checks,
         );
         let plex = PlexRouteState::new(
-            auth.federated.clone(),
+            federated,
             plex_tv,
             links,
             auth.sessions.clone(),
@@ -210,7 +216,7 @@ impl AuthSetup {
             plex,
             app_connect,
             sign_in,
-            security: config_store.live(),
+            security,
         }
     }
 }

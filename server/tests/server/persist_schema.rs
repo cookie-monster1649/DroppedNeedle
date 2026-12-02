@@ -80,7 +80,7 @@ fn fresh_migrate_marks_version_and_seeds() {
             &connection,
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'"
         ),
-        78
+        76
     );
 
     let catalog: (i64, i64) = connection
@@ -520,6 +520,18 @@ const SHIPPED: &[(&str, &str)] = &[
         "0186_efficiency_indexes.sql",
         "e533d65d291d90201300d201f3b2f36beacfa61af633c52dd167db1821fd7054",
     ),
+    (
+        "0187_forget_empty_album_custom_editions.sql",
+        "3c16a93b9cebb4c2af6130c1bdd65d2f1fc74a715967cc95377170fa0a4b8d04",
+    ),
+    (
+        "0188_sidebar_expanded.sql",
+        "43ea5ee54d6c654600eed93d64bee7320f53f2c16698c59df5eaecc69b4acb7f",
+    ),
+    (
+        "0189_metadata_snapshots_expiry_index.sql",
+        "850ba64e471bb415cbfbbb233bfc1851b406bb851ed6f4d206ec0da6739b24d3",
+    ),
 ];
 
 /// Upgrading an instance keeps existing sessions valid and outside the
@@ -552,6 +564,72 @@ fn app_connect_upgrade_preserves_existing_sessions() {
         ),
         ["browser-hash", "phone-hash"]
     );
+}
+
+/// Upgrading through migration 187 drops the DELETE immutability triggers on
+/// custom edition manifests and tracks so empty albums can be forgotten, while
+/// keeping UPDATE immutability intact.
+#[test]
+fn forget_empty_album_custom_editions_allows_delete_keeps_update_immutable() {
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 187)
+        .unwrap();
+    let conn = migrate(
+        Connection::open_in_memory().unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO auth_users (id, display_name, created_at) VALUES ('u1', 'Admin', 1);
+         INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at)
+             VALUES ('ar1', 'Artist', 'artist', 'person', 1, 1);
+         INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded,
+             album_artist_id, grouping_source, created_at, updated_at)
+             VALUES ('al1', 'r1', 'g1', 'Album', 'album', 'ar1', 'automatic', 1, 1);
+         INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path,
+             path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded,
+             album_title, album_title_folded, file_format, ingest_source, imported_at,
+             membership_source, availability)
+             VALUES ('t1', 'al1', 'r1', '/music/a.flac', 'a.flac', 'h1', 1, 0, 's',
+                 'Track', 'track', 'Album', 'album', 'flac', 'scan', 1, 'automatic', 'missing');
+         INSERT INTO library_custom_edition_manifests (id, local_album_id, version,
+             release_group_mbid, album_title, album_artist_name, source_album_revision,
+             input_revision, content_hash, sealed_by_user_id, sealed_at)
+             VALUES ('m1', 'al1', 1, 'rg1', 'Album', 'Artist', 1, 'i', 'h', 'u1', 1);
+         INSERT INTO library_custom_edition_tracks (manifest_id, ordinal, local_track_id,
+             source_track_revision, stat_revision, tag_revision, title, artist_name,
+             album_title, album_artist_name, disc_number, track_number)
+             VALUES ('m1', 0, 't1', 1, 's', 't', 'Track', 'Artist', 'Album', 'Artist', 1, 1);",
+    )
+    .unwrap();
+    let conn = migrate(conn, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    for (statement, message) in [
+        (
+            "UPDATE library_custom_edition_manifests SET album_title = 'X'",
+            "custom edition manifests are immutable",
+        ),
+        (
+            "UPDATE library_custom_edition_tracks SET title = 'X'",
+            "custom edition tracks are immutable",
+        ),
+    ] {
+        let refused = conn.execute(statement, []).unwrap_err();
+        assert!(
+            refused.to_string().contains(message),
+            "{statement}: {refused}"
+        );
+    }
+    conn.execute(
+        "DELETE FROM library_custom_edition_tracks WHERE manifest_id = 'm1'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "DELETE FROM library_custom_edition_manifests WHERE id = 'm1'",
+        [],
+    )
+    .unwrap();
 }
 
 /// The files in `server/migrations/`, by name.
@@ -5983,15 +6061,7 @@ fn immutable_records_refuse_change() {
             "custom edition manifests are immutable",
         ),
         (
-            "DELETE FROM library_custom_edition_manifests",
-            "custom edition manifests are immutable",
-        ),
-        (
             "UPDATE library_custom_edition_tracks SET title = 'X'",
-            "custom edition tracks are immutable",
-        ),
-        (
-            "DELETE FROM library_custom_edition_tracks",
             "custom edition tracks are immutable",
         ),
         (
@@ -8117,4 +8187,230 @@ fn efficiency_indexes_upgrade_adds_targeted_and_drops_redundant() {
             "expected redundant index {dropped} to be dropped by 0186"
         );
     }
+}
+
+/// 0188 adds `sidebar_expanded` to `app_user_appearances`, defaulting existing
+/// rows to 0 (collapsed), allowing 0 and 1, and refusing values outside 0/1.
+#[test]
+fn sidebar_expanded_upgrade_defaults_existing_rows_and_checks_bounds() {
+    let dir = ScratchDir::new("sidebar-expanded-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 188)
+        .expect("migration 0188 must be registered");
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 187);
+    connection
+        .execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at) VALUES ('u1', 'Ada', 1);
+             INSERT INTO app_user_appearances
+                 (user_id, theme, custom_css, custom_css_enabled, updated_at)
+             VALUES ('u1', 'dark', 'a {}', 1, 10);",
+        )
+        .unwrap();
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 188);
+
+    let row: (Option<String>, String, i64, i64) = connection
+        .query_row(
+            "SELECT theme, custom_css, custom_css_enabled, sidebar_expanded \
+             FROM app_user_appearances WHERE user_id = 'u1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(row, (Some("dark".to_owned()), "a {}".to_owned(), 1, 0));
+
+    connection
+        .execute(
+            "UPDATE app_user_appearances SET sidebar_expanded = 1 WHERE user_id = 'u1'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        scalar(
+            &connection,
+            "SELECT sidebar_expanded FROM app_user_appearances WHERE user_id = 'u1'"
+        ),
+        1
+    );
+    connection
+        .execute(
+            "UPDATE app_user_appearances SET sidebar_expanded = 0 WHERE user_id = 'u1'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        scalar(
+            &connection,
+            "SELECT sidebar_expanded FROM app_user_appearances WHERE user_id = 'u1'"
+        ),
+        0
+    );
+
+    for bad in [-1_i64, 2] {
+        let err = connection
+            .execute(
+                "UPDATE app_user_appearances SET sidebar_expanded = ?1 WHERE user_id = 'u1'",
+                [bad],
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("CHECK constraint failed"),
+            "sidebar_expanded = {bad}: {err}"
+        );
+    }
+}
+
+/// 0189 adds the covering `(provider, entity_kind, expires_at, payload_sha256)`
+/// index on `library_management_metadata_snapshots`, drops the unused
+/// `idx_management_metadata_expiry` index, and keeps the chunked expired-snapshot
+/// prune query on the covering index even after `PRAGMA analysis_limit=1000; ANALYZE;`.
+#[test]
+fn metadata_snapshots_expiry_index_upgrade_covers_prune_query() {
+    let dir = ScratchDir::new("metadata-snapshots-expiry-index-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 189)
+        .expect("migration 0189 must be registered");
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 188);
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let mut connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 189);
+
+    let indexes = texts(
+        &connection,
+        "SELECT name FROM sqlite_master WHERE type = 'index'",
+        [],
+    );
+    assert!(
+        indexes
+            .iter()
+            .any(|name| name == "idx_management_metadata_provider_kind_expiry"),
+        "expected idx_management_metadata_provider_kind_expiry to exist after 0189"
+    );
+    assert!(
+        !indexes
+            .iter()
+            .any(|name| name == "idx_management_metadata_expiry"),
+        "expected unused idx_management_metadata_expiry to be dropped by 0189"
+    );
+
+    // Seed enough rows that `PRAGMA analysis_limit=1000; ANALYZE;` produces
+    // real sqlite_stat1 entries for both snapshots and album identities.
+    {
+        let tx = connection.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at)
+             VALUES ('ar-1', 'Artist', 'artist', 'person', 1, 1)",
+            [],
+        )
+        .unwrap();
+        let input_hash = "a".repeat(64);
+        let mut snap_stmt = tx
+            .prepare(
+                "INSERT INTO library_management_metadata_snapshots
+                 (id, provider, entity_kind, entity_id, input_hash,
+                  canonical_payload_json, payload_sha256, fetched_at, expires_at)
+                 VALUES (?1, 'musicbrainz', 'release', ?2, ?3, '{}', ?4, ?5, ?6)",
+            )
+            .unwrap();
+        for i in 0..2000usize {
+            let expires_at = if i < 100 { 100_i64 } else { 10_000_000_i64 };
+            snap_stmt
+                .execute(rusqlite::params![
+                    format!("snap-{i}"),
+                    format!("rel-{i}"),
+                    input_hash,
+                    format!("{i:064x}"),
+                    10_i64,
+                    expires_at,
+                ])
+                .unwrap();
+        }
+        drop(snap_stmt);
+        let mut album_stmt = tx
+            .prepare(
+                "INSERT INTO local_albums
+                 (id, root_id, grouping_key, title, title_folded, album_artist_id,
+                  grouping_source, created_at, updated_at)
+                 VALUES (?1, 'r-1', ?2, 'T', 't', 'ar-1', 'automatic', 1, 1)",
+            )
+            .unwrap();
+        let mut ident_stmt = tx
+            .prepare(
+                "INSERT INTO local_album_external_identities
+                 (local_album_id, provider, release_group_mbid, release_mbid,
+                  decision_source, selected_at)
+                 VALUES (?1, 'musicbrainz', ?2, ?3, 'automatic', 1)",
+            )
+            .unwrap();
+        for i in 0..500usize {
+            let album_id = format!("al-{i}");
+            album_stmt
+                .execute(rusqlite::params![album_id, format!("gk-{i}")])
+                .unwrap();
+            ident_stmt
+                .execute(rusqlite::params![
+                    album_id,
+                    format!("rg-{i}"),
+                    format!("rel-{i}"),
+                ])
+                .unwrap();
+        }
+        drop(album_stmt);
+        drop(ident_stmt);
+        tx.commit().unwrap();
+    }
+    connection
+        .execute_batch("PRAGMA analysis_limit = 1000; ANALYZE;")
+        .unwrap();
+
+    let prune_sql = droppedneedle_library::test_support::statement_files()
+        .into_iter()
+        .flat_map(|file| file.declared)
+        .find_map(|declared| match declared {
+            Declared::Statement(one)
+                if one.name()
+                    == "droppedneedle_library::sql::PRUNE_EXPIRED_METADATA_SNAPSHOTS_CHUNK" =>
+            {
+                Some(one.text().to_owned())
+            }
+            _ => None,
+        })
+        .expect("PRUNE_EXPIRED_METADATA_SNAPSHOTS_CHUNK must be registered");
+
+    let mut plan_stmt = connection
+        .prepare(&format!("EXPLAIN QUERY PLAN {prune_sql}"))
+        .unwrap();
+    let mut rows = plan_stmt.raw_query();
+    let mut lines = Vec::new();
+    while let Some(row) = rows.next().unwrap() {
+        lines.push(row.get::<_, String>(3).unwrap());
+    }
+    let plan = lines.join("\n");
+    assert!(
+        plan.contains("COVERING INDEX idx_management_metadata_provider_kind_expiry"),
+        "expected covering expiry index in query plan:\n{plan}"
+    );
+    assert!(
+        plan.contains("idx_local_album_identity_release_lower"),
+        "expected idx_local_album_identity_release_lower in query plan:\n{plan}"
+    );
 }

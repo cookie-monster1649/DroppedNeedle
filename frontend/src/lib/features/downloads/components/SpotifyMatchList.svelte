@@ -64,9 +64,9 @@
 						</p>
 					</div>
 					{#if song.duration_seconds}
-						<span class="shrink-0 text-xs text-muted tabular-nums"
-							>{formatDurationSec(song.duration_seconds)}</span
-						>
+						<span class="shrink-0 text-xs text-muted tabular-nums">
+							{formatDurationSec(song.duration_seconds)}
+						</span>
 					{/if}
 				</button>
 			{/each}

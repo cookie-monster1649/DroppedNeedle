@@ -228,7 +228,8 @@ Run from the repo root. `make help` lists every target.
   `droppedneedle-tool recovery-code <user>`, start it again. No route is the
   only way back in.
 - While a v2 backup is kept and no account exists, first-admin setup needs
-  the code from the server log.
+  the code from the server log, and federated sign-ins refuse to create the
+  first admin until setup runs.
 
 **Database**
 - One SQLite file, WAL mode, local filesystem, opened only in
@@ -344,11 +345,11 @@ Run from the repo root. `make help` lists every target.
   scrobble or statistic reads it.
 - A person's ListenBrainz history lives in `media_imported_listens`, written
   only by `media/src/history/`: from an export ZIP they upload or, with a
-  ListenBrainz link, one asked for through ListenBrainz's export API
-  (`export.rs`), then kept current by `listens.sync`, each listen once by
-  its time and names. An imported listen is never a play: nothing writes
-  `library_play_history` from it, no play count, scrobble or statistic reads
-  it, and a listen in the same second as one of their plays here is not
+  ListenBrainz link and their opt-in, one asked for through ListenBrainz's
+  export API (`export.rs`), then kept current by `listens.sync`, each listen
+  once by its time and names. An imported listen is never a play: nothing
+  writes `library_play_history` from it, no play count, scrobble or statistic
+  reads it, and a listen in the same second as one of their plays here is not
   kept. Every import write checks the person's `media_history_imports` row
   still reads the same file, so a forget stops an import already under way.
 - "Forget my history" (`catalog/src/discover/forget.rs`) deletes a person's
@@ -446,9 +447,13 @@ Run from the repo root. `make help` lists every target.
   Deemix through their client in acquire, sharing `acquire/src/http.rs` for URL
   joining, retries, capped reads, status mapping and JSON decode. The caller always states its priority
   (a person waiting is user priority, background work is background);
-  there is no default. slskd and Prowlarr calls follow a redirect only on
-  the same host and never to http (the factory's `same_host_redirects`),
-  so their keys go nowhere else; an NZB link follows the grab hop rules.
+  there is no default. slskd, Prowlarr and Newznab API calls follow a
+  redirect only on the same host and port and never from https to http
+  (the factory's `same_host_redirects` and `same_host_redirect`), so their
+  keys go nowhere else; an NZB link and its redirects follow the grab hop
+  rules (`check_web_url`, `web_hop`, no credentials, no https-to-http
+  downgrade, no public-to-private hop, and never handed to `addurl` when
+  refused).
   Deemix has no sign-in of its own and some of its routes crash it: its
   client (`acquire/src/deemix/client.rs`) calls only the routes listed
   there, follows no redirect, and never stores a Deezer sign-in, only
@@ -564,13 +569,14 @@ Run from the repo root. `make help` lists every target.
   and `Cache-Control: no-store` on any `/api/v3` JSON answer that sets no
   cache rule of its own. A route sets its own policy only to be stricter.
   Compat responses are left alone.
-- A playlist entry's cover address is loaded by everyone who reads the
-  playlist, so it is kept only through `entry_cover`
-  (`catalog/src/collections/entry_cover.rs`): one of DroppedNeedle's own
-  image routes, cut to start at `/api/v3/`, or https on its short list of
-  art hosts. The playlist store applies it where an entry is written and
-  where its cover is read; anything else reads as no cover. A host goes on
-  that list only as an exact name or a suffix only that service owns.
+- Any user-supplied cover address that other users' browsers load (playlist
+  entries, now-playing presence and shared YouTube links) is kept only
+  through `entry_cover` (`kernel/src/entry_cover.rs`): one of
+  DroppedNeedle's own image routes, cut to start at `/api/v3/`, or https on
+  its short list of art hosts. The playlist and YouTube stores apply it on
+  every write and read of stored rows, and `PresenceRegistry` applies it on
+  every presence write; anything else becomes no cover. A host goes on that
+  list only as an exact name or a suffix only that service owns.
 
 **Config and dependencies**
 - Deployment values come from the environment only through `AppConfig::load`,
@@ -643,6 +649,18 @@ Run from the repo root. `make help` lists every target.
   list, count, Check albums and Copies read. A removed album leaves the
   lists at once and comes back through Put back; every album still opens
   by its id.
+- An admin may forget a live album with no indexed files once nothing of
+  it can still be put back from the recycle bin and no scan, unsettled
+  publish write, live work or surviving album's custom edition references
+  it, through `library/src/removal/forget.rs`: album hearts and ratings
+  move when both are accepted on the same release group as a live copy,
+  plays stay unlinked from the forgotten rows, playlist entries are
+  unlinked and keep their song details so they can link to a live copy,
+  disk is never touched, and the album and track rows are deleted. The
+  repairs loop prunes empty duplicate copies the same way when both are
+  accepted on the same release group, none of its tracks are excluded and
+  no retag is open, after a day missing or once its library folder was
+  removed.
 - Automatic work needs an enabled root, the matching trigger, an accepted
   exact MusicBrainz release or a custom edition a curator chose for the
   album where the folder's settings allow it, and a track mapping for every
@@ -879,14 +897,23 @@ Run from the repo root. `make help` lists every target.
   joins the album's copy on the album's edition.
 - Two live copies whose accepted match names the same release, sharing no
   release track or recording, every file of both placed on a release
-  track, neither grouped by hand, kept apart by a person or by an undo, or
-  hands-off unless both are, join at a scan's end, the joined files locked
-  to the album that keeps them. Catalog only, listed in the album's
-  history with an Undo that brings the copy, its files and its match back
-  and keeps it apart; hearts, ratings, plays and playlist entries stay.
-  A locked file whose tags now give the key its album's other files were
-  retagged to counts as retagged with them: it stays on its album, and
-  the album follows the retag.
+  track, neither grouped by hand (a manual merge locks its moved files
+  without marking the receiving album grouped by hand, unlike a split or
+  track move), kept apart by a person or by an undo, or hands-off unless
+  both are, join immediately when an accepted edition is chosen, confirmed,
+  placed or automatically sealed (with a scan's end as the backstop), the
+  joined files locked to the album that keeps them.
+  Catalog only, listed in the album's history with an Undo that brings the
+  copy, its files and its match back and keeps it apart; hearts, ratings,
+  plays and playlist entries stay. A locked file whose tags now give the
+  key its album's other files were retagged to counts as retagged with
+  them: it stays on its album, and the album follows the retag.
+- Edition tie-breaking within the cohort prefers a complementary live
+  accepted sibling copy in the same release group (loaded strictly from
+  local SQLite, 0 extra MusicBrainz calls) when the files fit cleanly with
+  no overlapping tracks or recordings, no contradicting tags and every
+  known track length within 2 s, and applies a 2 s mean track-length grace
+  band (max 3 s per track) before saved edition preferences.
 - A file whose release id names a release, but whose recording and track
   ids are on none of its tracks, is matched by its ISRC when a track of
   that release carries it, the title fits, and the length is within 10 s
@@ -1046,10 +1073,11 @@ Run from the repo root. `make help` lists every target.
   than the taste build or ordered at another depth than the person's is
   never dealt from; for someone unseen in seven days it is rebuilt only by
   their visit, and an incomplete one counts as final (`not_checked`). A
-  linked person's first set waits for their history import, at most six
-  hours from their first Discover visit. A kept set is a record: nothing
-  rebuilds or changes it, a pick's state is read from requests, the
-  library, Later and feedback, and a new set day counts from the next week.
+  linked person's first set waits while their history import is in flight,
+  at most six hours from their first Discover visit while it runs. A kept set
+  is a record: nothing rebuilds or changes it, a pick's state is read from
+  requests, the library, Later and feedback, and a new set day counts from
+  the next week.
   A set that cannot be built leaves last week's, and the week answer says
   why.
 - A Discover build never drops a section that was good: a section whose own

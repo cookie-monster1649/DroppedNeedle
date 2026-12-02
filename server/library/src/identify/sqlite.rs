@@ -7,8 +7,8 @@
 //! tables. Album facts come straight from the catalog the scan writes, so
 //! a restart never strands an album without facts. Release documents go
 //! in `library_management_metadata_snapshots` (immutable rows, one per
-//! distinct payload); expired ones no identity names are pruned on each
-//! save.
+//! distinct payload); expired ones no identity or pending review names are
+//! pruned in chunks by `retention::prune_operational_history`.
 //!
 //! Every call is one short synchronous read or write on the shared
 //! database, run on the calling (blocking) thread. Every call answers a
@@ -284,7 +284,10 @@ impl SqliteIdentifyStore {
                         input_revision: &revision,
                         now: self.clock.now_secs(),
                     };
-                    Ok(identity::seal_automatic(tx, seal, inputs)? == AutomaticOutcome::Done)
+                    Ok(matches!(
+                        identity::seal_automatic(tx, seal, inputs)?,
+                        AutomaticOutcome::Done { .. }
+                    ))
                 })
             })
             .map(|sealed| self.landed(sealed))
@@ -446,6 +449,27 @@ impl SqliteIdentifyStore {
                     |row| row.get(0),
                 )?)
             })
+    }
+
+    /// Live accepted sibling copies in `groups` (excluding `local_album_id`)
+    /// with each copy's held release tracks and recordings. Both queries
+    /// share one read closure so the copy list and what each copy holds
+    /// agree on a single snapshot.
+    pub fn sibling_copies(
+        &self,
+        local_album_id: &str,
+        groups: &[String],
+    ) -> Result<Vec<crate::identity::SiblingCopy>, StoreError> {
+        if groups.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.db.read_blocking("identify.sibling_copies", |conn| {
+            Ok(crate::identity::sibling_copies_for_groups(
+                conn,
+                local_album_id,
+                groups,
+            )?)
+        })
     }
 
     /// True when the album carries the flag a person's decline left: they
@@ -1276,7 +1300,8 @@ pub(crate) fn keep_release_in(
 }
 
 /// Write `release`'s document under its own id and every merged id that
-/// redirects to it, then drop expired documents nothing names. `stored`
+/// redirects to it. Expired documents nothing names are pruned in chunks by
+/// `retention::prune_operational_history` rather than on each save. `stored`
 /// is the document on file for its id, whose merged ids are kept: a
 /// refetch by the canonical id carries no redirect, so it would forget
 /// the merged ids an earlier lookup learned.
@@ -1339,18 +1364,6 @@ fn store_release(
         // An album matched to it may have been waiting for it.
         artist_links::mark_release_stale(tx, entity)?;
     }
-    // Expired documents stay while an identity names them or a pending
-    // review offers them to a curator. Merged-id rows share their
-    // document's payload hash, so they go and stay with it.
-    tx.execute(
-        crate::identify::sql::PRUNE_EXPIRED_DOCUMENTS.text(),
-        params![
-            PROVIDER,
-            RELEASE_KIND,
-            crate::clock::ms(now),
-            ReviewState::Pending
-        ],
-    )?;
     Ok(())
 }
 

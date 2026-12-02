@@ -1,9 +1,9 @@
 > [!WARNING]
-> **This is an AI vibe-coded fork** of [DroppedNeedle](https://github.com/DroppedNeedle/DroppedNeedle). It was built with AI coding tools rather than written by hand, and it is not affiliated with or supported by the upstream project. Report problems with this fork here, not upstream. Every change is in the [commit history](https://github.com/cookie-monster1649/DroppedNeedle/commits/nuc/v3.0.0-beta.5/).
+> **This is an AI vibe-coded fork** of [DroppedNeedle](https://github.com/DroppedNeedle/DroppedNeedle). It was built with AI coding tools rather than written by hand, and it is not affiliated with or supported by the upstream project. Report problems with this fork here, not upstream. Every change up to v3.2.0 is in the [commit history](https://github.com/cookie-monster1649/DroppedNeedle/commits/nuc/upgrade-quality-cap/); on `nuc/v3.3.0` the fork is one commit on top of upstream.
 
 ## About this fork
 
-This fork is based on upstream `v3.0.0-beta.5` and lives on the branch `nuc/v3.0.0-beta.5` (the beta.4-based branch `nuc/v3.0.0-beta.4` is kept as it was). It runs on a single home-server deployment. Its main aim: music MusicBrainz doesn't know (Deezer and Spotify releases) should be handled as well as music it does.
+This fork is based on upstream `v3.3.0` and lives on the branch `nuc/v3.3.0`, one fork commit on top of the upstream tag. Earlier bases keep their own branches (`nuc/v3.2.0`, `nuc/upgrade-quality-cap`, `nuc/v3.1.0`, `nuc/v3.0.0-beta.5`). It runs on a single home-server deployment. Its main aim: music MusicBrainz doesn't know (Deezer and Spotify releases) should be handled as well as music it does.
 
 ### Dropped in favour of upstream beta.5
 - **A playlist row's play button starts the queue at that row:** upstream fixes the same bug ("Play on a playlist row starts the track you clicked").
