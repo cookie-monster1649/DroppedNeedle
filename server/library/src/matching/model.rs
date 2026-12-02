@@ -28,9 +28,10 @@ pub struct LocalTrack {
     /// release carries (see [`super::score::heard_on_candidates`]); empty
     /// when not printed or when no candidate carries any of them.
     pub fingerprint_recordings: Vec<String>,
-    /// The file's ISRCs as its tags give them. Only a file whose ids are
-    /// on none of the release it names is matched by one (see
-    /// [`super::score::match_release_by_isrc`]).
+    /// The file's ISRCs: as its tags give them, and (fork) those linked
+    /// from the provider a song was asked for on, upper case. Only a file
+    /// whose ids are on none of the release it names is matched by one
+    /// (see [`super::score::match_release_by_isrc`]).
     pub isrcs: Vec<String>,
 }
 
@@ -162,6 +163,18 @@ pub struct CreditedArtist {
     pub disambiguation: Option<String>,
 }
 
+/// Fork: a sort name as written: "Eilish, Billie" is "Billie Eilish",
+/// "Beatles, The" is "The Beatles". A name with no single ", " is kept.
+fn unsorted(sort: &str) -> String {
+    let sort = sort.trim();
+    match sort.split_once(", ") {
+        Some((last, first)) if !first.contains(", ") && !first.is_empty() => {
+            format!("{first} {last}")
+        }
+        _ => sort.to_owned(),
+    }
+}
+
 /// Credit display text: credited names with their join phrases.
 pub fn credit_text(artists: &[CreditedArtist]) -> String {
     artists
@@ -224,6 +237,22 @@ pub struct ReleaseTrack {
     /// The recording's MusicBrainz genres with their votes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub genres: Vec<Genre>,
+    /// The track's identities outside MusicBrainz (an ISRC, a Spotify
+    /// track). An import adopts them as the placed track's source links.
+    /// Empty on a MusicBrainz release, so its stored document is unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<SourceLink>,
+}
+
+/// A track's identity with a provider other than MusicBrainz, in
+/// `local_entity_source_links`' shape: who issued it, what kind of thing it
+/// names, the id, and a page for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceLink {
+    pub provider: String,
+    pub entity_type: String,
+    pub external_id: String,
+    pub canonical_url: String,
 }
 
 /// A MusicBrainz genre and its vote count (`None` when not given).
@@ -377,6 +406,30 @@ pub struct WorkCredit {
 impl Release {
     pub fn artist_text(&self) -> String {
         credit_text(&self.artists)
+    }
+
+    /// Fork: the credit spelled with each artist's own name, rebuilt from
+    /// MusicBrainz's sort name ("Eilish, Billie" is "Billie Eilish"), or
+    /// `None` when that spells it as [`Release::artist_text`] does. A
+    /// release credited in another script (a Japanese edition crediting
+    /// "ビリー・アイリッシュ") still answers to the name the files carry.
+    pub fn artist_own_text(&self) -> Option<String> {
+        let own = self
+            .artists
+            .iter()
+            .map(|artist| {
+                let name = artist
+                    .sort_name
+                    .as_deref()
+                    .map(unsorted)
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| artist.name.clone());
+                format!("{name}{}", artist.join)
+            })
+            .collect::<String>()
+            .trim()
+            .to_owned();
+        (!own.is_empty() && own != self.artist_text()).then_some(own)
     }
 
     /// True when `mbid` names this release, directly or as a merged id.

@@ -1,23 +1,20 @@
 <!--
 	One playlist in the Playlists page's lists: a small cover, the name, the
-	song count, where it came from when it was imported, the owner on a
-	shared one, and a warning only while its Spotify sync needs a look. The
+	song count, where it came from when it was imported and the owner on a
+	shared one. The
 	whole row opens the playlist. Play and Shuffle show on hover and on
 	keyboard focus; a touch screen leaves them to the playlist's page.
 -->
 <script lang="ts">
 	import type { PlaylistSummary } from '$lib/api/playlists';
-	import { getPlaylistSyncQuery } from '$lib/features/playlists/queries/PlaylistV3Queries.svelte';
 	import { getSourceColor, getSourceLabel, playlistSourceType } from '$lib/utils/sources';
 	import { withBasePath } from '$lib/utils/basePath';
-	import { TriangleAlert } from 'lucide-svelte';
 	import JellyfinIcon from '$lib/media/icons/JellyfinIcon.svelte';
 	import NavidromeIcon from '$lib/media/icons/NavidromeIcon.svelte';
 	import PlexIcon from '$lib/media/icons/PlexIcon.svelte';
 	import SpotifyIcon from '$lib/media/icons/SpotifyIcon.svelte';
 	import PlaylistMosaic from '$lib/media/PlaylistMosaic.svelte';
 	import PlaylistPlayButtons from './PlaylistPlayButtons.svelte';
-	import { syncLine } from './syncStates';
 
 	interface Props {
 		playlist: PlaylistSummary;
@@ -28,22 +25,6 @@
 	let sourceType = $derived(playlistSourceType(playlist));
 	let sourceLabel = $derived(sourceType ? getSourceLabel(sourceType) : null);
 	let sourceColor = $derived(sourceType ? getSourceColor(sourceType) : null);
-
-	// Only the owner's Spotify lists have a sync to look at.
-	const syncQuery = getPlaylistSyncQuery(
-		() => playlist.id,
-		() => playlist.is_owner && sourceType === 'spotify'
-	);
-	let syncWarning = $derived.by(() => {
-		const sync = syncQuery.data;
-		if (!sync?.enabled) return null;
-		const line = syncLine(sync);
-		if (line?.tone !== 'warn') return null;
-		return {
-			text: line.text,
-			short: sync.failure || sync.spotify_off ? 'Sync stopped' : 'Sync held'
-		};
-	});
 
 	let songs = $derived(`${playlist.track_count} song${playlist.track_count === 1 ? '' : 's'}`);
 	let owner = $derived(
@@ -81,13 +62,6 @@
 			{/if}
 			{#if owner}
 				<span>{owner}</span>
-			{/if}
-			{#if syncWarning}
-				<span class="pl-row__warn" title={syncWarning.text}>
-					<TriangleAlert class="size-3" aria-hidden="true" />
-					<span>{syncWarning.short}</span>
-					<span class="sr-only">: {syncWarning.text}</span>
-				</span>
 			{/if}
 		</p>
 	</a>
@@ -169,8 +143,7 @@
 		white-space: nowrap;
 		color: var(--dn-muted);
 	}
-	.pl-row__source,
-	.pl-row__warn {
+	.pl-row__source {
 		display: inline-flex;
 		flex: none;
 		align-items: center;
@@ -178,9 +151,6 @@
 	}
 	.pl-row__source {
 		color: var(--pl-source);
-	}
-	.pl-row__warn {
-		color: var(--color-warning);
 	}
 
 	.pl-row__actions {

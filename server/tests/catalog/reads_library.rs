@@ -2187,6 +2187,470 @@ async fn the_album_status_names_the_copy_playback_opens() {
     assert_eq!(body["album_id"], "al3", "{body}");
 }
 
+/// Fork: an entry no id links falls back to the library's copy of the same
+/// song by name: the same title and a shared credited artist, whatever the
+/// edition. Another artist's song of that title stays unlinked, and so does
+/// a song a person turned away for that playlist.
+#[tokio::test]
+async fn playlist_entries_link_by_name_to_any_edition_of_the_song() {
+    use droppedneedle_catalog::collections::store::playlists::{NewEntry, PlaylistStore};
+
+    let fixture = sqlite_fixture().await;
+    let store = PlaylistStore::new(droppedneedle_catalog::collections::db::CollectionsDb::new(
+        fixture.runtime.db().clone(),
+        Arc::new(droppedneedle_kernel::clock::SystemClock),
+    ));
+    let entry = |name: &str, artist: &str| NewEntry {
+        track_name: name.to_owned(),
+        artist_name: artist.to_owned(),
+        album_name: "Some Other Edition".to_owned(),
+        ..NewEntry::default()
+    };
+    let owner = store.owned_by("u1");
+    let (id, _) = owner
+        .create_with(
+            "Spotify",
+            vec![
+                entry("PEAK", "Boreal feat. Someone"),
+                entry("Closer", "Somebody Else"),
+                entry("Single", "Aurora"),
+            ],
+        )
+        .await
+        .unwrap();
+    let key = droppedneedle_library::matching::strings::want_key("Aurora", "Single");
+    seed(
+        &fixture,
+        String::leak(format!(
+            "INSERT INTO catalog_playlist_declines (playlist_id, name_key, declined_at) \
+             VALUES ('{id}', '{key}', 1)"
+        )),
+    )
+    .await;
+
+    assert_eq!(store.link_library().await.unwrap(), 1);
+    let linked: Vec<(String, Option<String>)> = owner
+        .tracks(&id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|track| (track.track_name, track.library_file_id))
+        .collect();
+    assert_eq!(
+        linked,
+        vec![
+            ("PEAK".to_owned(), Some("t6".to_owned())),
+            ("Closer".to_owned(), None),
+            ("Single".to_owned(), None),
+        ]
+    );
+}
+
+/// Fork: a song is one song whatever apostrophe spells it. A Spotify
+/// entry "D'Angelo - Can't Wait" links to the file tagged "D’Angelo -
+/// Can’t Wait", a curly entry links to a straight file, and the
+/// already-held check a download import asks answers the same.
+#[tokio::test]
+async fn an_apostrophe_spelling_never_hides_a_held_song() {
+    use droppedneedle_catalog::collections::store::playlists::{NewEntry, PlaylistStore};
+
+    let fixture = sqlite_fixture().await;
+    seed(
+        &fixture,
+        "UPDATE local_tracks SET title = 'Can’t Wait', title_folded = 'can’t wait', \
+         artist_name_folded = 'd’angelo', album_artist_name_folded = 'd’angelo' \
+         WHERE id = 't1'; \
+         UPDATE local_tracks SET title = 'Don''t Go', title_folded = 'don''t go', \
+         artist_name_folded = 'd''angelo', album_artist_name_folded = 'd''angelo' \
+         WHERE id = 't2';",
+    )
+    .await;
+    let store = PlaylistStore::new(droppedneedle_catalog::collections::db::CollectionsDb::new(
+        fixture.runtime.db().clone(),
+        Arc::new(droppedneedle_kernel::clock::SystemClock),
+    ));
+    let entry = |name: &str, artist: &str| NewEntry {
+        track_name: name.to_owned(),
+        artist_name: artist.to_owned(),
+        album_name: "Some Edition".to_owned(),
+        ..NewEntry::default()
+    };
+    let owner = store.owned_by("u1");
+    let (id, _) = owner
+        .create_with(
+            "Spotify",
+            vec![
+                entry("Can't Wait", "D'Angelo"),
+                entry("Don’t Go", "D’Angelo"),
+            ],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(store.link_library().await.unwrap(), 2);
+    let linked: Vec<Option<String>> = owner
+        .tracks(&id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|track| track.library_file_id)
+        .collect();
+    assert_eq!(linked, vec![Some("t1".to_owned()), Some("t2".to_owned())]);
+
+    let held = fixture
+        .runtime
+        .db()
+        .read("apostrophe held", |conn| {
+            Ok::<_, droppedneedle_kernel::db::DbError>((
+                droppedneedle_library::identity::reads::held_copy(conn, "D'Angelo", "Can't Wait")
+                    .map_err(droppedneedle_kernel::db::DbError::from)?,
+                droppedneedle_library::identity::reads::song_held(conn, "Jill Scott", "Can’t Wait")
+                    .map_err(droppedneedle_kernel::db::DbError::from)?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(held, (Some("t1".to_owned()), false));
+}
+
+/// Fork: a mark names the copy a person removed, not the song. An entry
+/// whose file was removed links to another copy of the song the library
+/// still holds, never to the removed one, and the mark lifts.
+#[tokio::test]
+async fn a_removed_copy_gives_way_to_another_copy_of_the_song() {
+    use droppedneedle_catalog::collections::store::playlists::{NewEntry, PlaylistStore};
+
+    let fixture = sqlite_fixture().await;
+    let store = PlaylistStore::new(droppedneedle_catalog::collections::db::CollectionsDb::new(
+        fixture.runtime.db().clone(),
+        Arc::new(droppedneedle_kernel::clock::SystemClock),
+    ));
+    let owner = store.owned_by("u1");
+    let (id, _) = owner
+        .create_with(
+            "Spotify",
+            vec![NewEntry {
+                track_name: "Opener".to_owned(),
+                artist_name: "Aurora".to_owned(),
+                album_name: "First Light".to_owned(),
+                ..NewEntry::default()
+            }],
+        )
+        .await
+        .unwrap();
+    let opener = || async {
+        owner
+            .tracks(&id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|track| track.track_name == "Opener")
+            .and_then(|track| track.library_file_id)
+    };
+    store.link_library().await.unwrap();
+    assert_eq!(opener().await.as_deref(), Some("t1"));
+
+    // A second copy, in MP3, then a person removes the FLAC the entry plays.
+    seed(
+        &fixture,
+        "INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, \
+         path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, \
+         artist_name, artist_name_folded, album_title, album_title_folded, album_artist_name, \
+         album_artist_name_folded, disc_number, track_number, year, duration_seconds, \
+         file_format, availability, ingest_source, imported_at, membership_source) VALUES \
+         ('t1b', 'al4', 'r1', '/m/t1b.mp3', 't1b.mp3', 'h1b', 3000000, 1, 's1b', 'Opener', \
+          'opener', 'Aurora', 'aurora', 'First Light (Deluxe)', 'first light (deluxe)', \
+          'Aurora', 'aurora', 1, 1, 1994, 200.0, 'mp3', 'indexed', 'scan', 1300.0, 'automatic'); \
+         UPDATE local_tracks SET availability = 'missing' WHERE id = 't1'; \
+         INSERT INTO library_catalog_actions (id, action_kind, local_track_id, before_json, \
+         after_json, created_at) VALUES ('act-1', 'remove_track', 't1', '{}', '{}', 1)",
+    )
+    .await;
+    store.link_library().await.unwrap();
+    assert_eq!(opener().await.as_deref(), Some("t1b"));
+    let marks = {
+        let db = fixture.runtime.db().clone();
+        db.read("marks", |conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM catalog_playlist_declines",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(droppedneedle_kernel::db::DbError::from)
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(marks, 0, "the entry plays another copy, so its mark lifts");
+}
+
+/// Fork: a file the playlist-folder import put in by its tags sits on a
+/// tag-grouped album with no MusicBrainz identity; a synced playlist's
+/// entry still links to it by title and artist, and the already-held
+/// check the download queue asks finds it, so it is never fetched again.
+#[tokio::test]
+async fn a_tag_only_track_with_no_identity_links_and_counts_as_held() {
+    use droppedneedle_catalog::collections::store::playlists::{NewEntry, PlaylistStore};
+
+    let fixture = sqlite_fixture().await;
+    seed(
+        &fixture,
+        "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at) \
+         VALUES ('at', 'Obscure Act', 'obscure act', 'group', 3000, 3000); \
+         INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, \
+         album_artist_name, album_artist_name_folded, album_artist_id, grouping_source, \
+         created_at, updated_at) \
+         VALUES ('alt', 'r1', 'tag:obscure act\u{1f}home rip', 'Home Rip', 'home rip', \
+         'Obscure Act', 'obscure act', 'at', 'automatic', 3000, 3000); \
+         INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, path_hash, \
+         file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, artist_name, artist_name_folded, \
+         album_title, album_title_folded, album_artist_name, album_artist_name_folded, \
+         disc_number, track_number, duration_seconds, file_format, availability, \
+         ingest_source, imported_at, membership_source) VALUES \
+         ('tt', 'alt', 'r1', '/m/Obscure Act/Home Rip/01.mp3', 'Obscure Act/Home Rip/01.mp3', 'htt', \
+          3000000, 1, 'stt', 'Bedroom Song', 'bedroom song', 'Obscure Act', 'obscure act', \
+          'Home Rip', 'home rip', 'Obscure Act', 'obscure act', 1, 1, 190.0, 'mp3', 'indexed', \
+          'scan', 3000.0, 'automatic');",
+    )
+    .await;
+    let store = PlaylistStore::new(droppedneedle_catalog::collections::db::CollectionsDb::new(
+        fixture.runtime.db().clone(),
+        Arc::new(droppedneedle_kernel::clock::SystemClock),
+    ));
+    let owner = store.owned_by("u1");
+    let (id, _) = owner
+        .create_with(
+            "Spotify",
+            vec![NewEntry {
+                track_name: "Bedroom Song".to_owned(),
+                artist_name: "Obscure Act".to_owned(),
+                album_name: "Bedroom Song (Single)".to_owned(),
+                ..NewEntry::default()
+            }],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(store.link_library().await.unwrap(), 1);
+    let linked: Vec<Option<String>> = owner
+        .tracks(&id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|track| track.library_file_id)
+        .collect();
+    assert_eq!(linked, vec![Some("tt".to_owned())]);
+    let held = fixture
+        .runtime
+        .db()
+        .read("tag-only held", |conn| {
+            droppedneedle_library::identity::reads::song_held(conn, "Obscure Act", "Bedroom Song")
+                .map_err(droppedneedle_kernel::db::DbError::from)
+        })
+        .await
+        .unwrap();
+    assert!(held);
+}
+
+/// Fork: the playlist linker points an entry at the indexed track whose
+/// MusicBrainz recording is the entry's, whatever its case; a recording
+/// held only by a missing file, or none at all, stays unlinked; an entry
+/// already linked keeps its file; and a second pass changes nothing.
+#[tokio::test]
+async fn playlist_entries_link_to_the_library_tracks_they_name() {
+    use droppedneedle_catalog::collections::store::playlists::{NewEntry, PlaylistStore};
+
+    let fixture = sqlite_fixture().await;
+    seed(
+        &fixture,
+        "INSERT INTO local_track_external_identities (local_track_id, provider, recording_mbid, \
+         decision_source, selected_at) VALUES \
+         ('t1', 'musicbrainz', 'aa000000-0000-4000-8000-000000000001', 'manual', 1), \
+         ('t3', 'musicbrainz', 'aa000000-0000-4000-8000-000000000003', 'manual', 1), \
+         ('t4', 'musicbrainz', 'aa000000-0000-4000-8000-000000000004', 'manual', 1)",
+    )
+    .await;
+    let store = PlaylistStore::new(droppedneedle_catalog::collections::db::CollectionsDb::new(
+        fixture.runtime.db().clone(),
+        Arc::new(droppedneedle_kernel::clock::SystemClock),
+    ));
+    let entry = |name: &str, recording: Option<&str>| NewEntry {
+        track_name: name.to_owned(),
+        artist_name: "Aurora".to_owned(),
+        album_name: "First Light".to_owned(),
+        recording_mbid: recording.map(str::to_owned),
+        ..NewEntry::default()
+    };
+    let owner = store.owned_by("u1");
+    let (id, _) = owner
+        .create_with(
+            "Spotify",
+            vec![
+                entry("Opener", Some("AA000000-0000-4000-8000-000000000001")),
+                entry("Gone", Some("aa000000-0000-4000-8000-000000000003")),
+                entry("Unknown", None),
+                entry("Single", Some("aa000000-0000-4000-8000-000000000004")),
+            ],
+        )
+        .await
+        .unwrap();
+    fixture
+        .runtime
+        .db()
+        .write(
+            droppedneedle_kernel::db::Lane::Foreground,
+            "hand link",
+            move |tx| {
+                tx.execute_batch(
+                    "UPDATE catalog_playlist_tracks SET library_file_id = 't6' \
+                     WHERE track_name = 'Single'",
+                )
+                .map_err(droppedneedle_kernel::db::DbError::from)
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(store.link_library().await.unwrap(), 1);
+    let linked: Vec<(String, Option<String>)> = owner
+        .tracks(&id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|track| (track.track_name, track.library_file_id))
+        .collect();
+    assert_eq!(
+        linked,
+        vec![
+            ("Opener".to_owned(), Some("t1".to_owned())),
+            ("Gone".to_owned(), None),
+            ("Unknown".to_owned(), None),
+            ("Single".to_owned(), Some("t6".to_owned())),
+        ]
+    );
+    assert_eq!(
+        store.link_library().await.unwrap(),
+        0,
+        "nothing left to link"
+    );
+    // Linked entries list the library as a source (what the player reads),
+    // once each; unlinked ones are untouched.
+    let sources: Vec<(String, Option<Vec<String>>)> = owner
+        .tracks(&id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|track| (track.track_name, track.available_sources))
+        .collect();
+    let local = || Some(vec!["local".to_owned()]);
+    assert_eq!(
+        sources,
+        vec![
+            ("Opener".to_owned(), local()),
+            ("Gone".to_owned(), None),
+            ("Unknown".to_owned(), None),
+            ("Single".to_owned(), local()),
+        ]
+    );
+    // Linked entries take the shape of one added from the library: the
+    // file is their local source.
+    for track in owner.tracks(&id).await.unwrap() {
+        if track.library_file_id.is_some() {
+            assert_eq!(track.source_type, "local", "{}", track.track_name);
+            assert_eq!(
+                track.track_source_id, track.library_file_id,
+                "{}",
+                track.track_name
+            );
+        }
+    }
+
+    // An entry asked for by name links to the track its want's download
+    // landed as, though that file's tags name it otherwise.
+    let key = droppedneedle_library::matching::strings::want_key("aurora", "UNKNOWN");
+    seed(
+        &fixture,
+        String::leak(format!(
+            "INSERT INTO download_tasks (id, user_id, download_type, release_group_mbid, \
+             recording_mbid, artist_name, album_title, status, created_at, updated_at) \
+             VALUES ('dl-1', 'u1', 'track', '', '{key}', 'Aurora', '', 'completed', 1, 1); \
+             UPDATE local_tracks SET download_task_id = 'dl-1' WHERE id = 't2'"
+        )),
+    )
+    .await;
+    assert_eq!(store.link_library().await.unwrap(), 1);
+    let unknown = owner
+        .tracks(&id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|track| track.track_name == "Unknown")
+        .and_then(|track| track.library_file_id);
+    assert_eq!(unknown.as_deref(), Some("t2"));
+
+    // A file a person removes unlinks its entry and marks the song not to be
+    // fetched again; putting the file back lifts the mark and links it.
+    seed(
+        &fixture,
+        "UPDATE local_tracks SET availability = 'missing' WHERE id = 't1'; \
+         INSERT INTO library_catalog_actions (id, action_kind, local_track_id, before_json, \
+         after_json, created_at) VALUES ('act-1', 'remove_track', 't1', '{}', '{}', 1)",
+    )
+    .await;
+    store.link_library().await.unwrap();
+    let opener = owner
+        .tracks(&id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|track| track.track_name == "Opener")
+        .unwrap();
+    assert_eq!(opener.library_file_id, None);
+    assert_eq!(opener.available_sources, Some(vec![]));
+    let declines = || {
+        let db = fixture.runtime.db().clone();
+        async move {
+            db.read("declines", |conn| {
+                conn.query_row(
+                    "SELECT name_key, library_file_id FROM catalog_playlist_declines",
+                    [],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .map(Some)
+                .or_else(|error| match error {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    other => Err(other),
+                })
+                .map_err(droppedneedle_kernel::db::DbError::from)
+            })
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(
+        declines().await,
+        Some((
+            droppedneedle_library::matching::strings::want_key("Aurora", "Opener"),
+            Some("t1".to_owned())
+        ))
+    );
+    seed(
+        &fixture,
+        "UPDATE local_tracks SET availability = 'indexed' WHERE id = 't1'",
+    )
+    .await;
+    store.link_library().await.unwrap();
+    assert_eq!(declines().await, None);
+    let opener = owner
+        .tracks(&id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|track| track.track_name == "Opener")
+        .and_then(|track| track.library_file_id);
+    assert_eq!(opener.as_deref(), Some("t1"));
+}
+
 /// Names that fold the same, sort before `a` or after `z`: digits,
 /// punctuation, an accent folding away, curly quotes, braces, Hangul and a
 /// letter folding keeps. Each is an artist, an album of theirs and a track

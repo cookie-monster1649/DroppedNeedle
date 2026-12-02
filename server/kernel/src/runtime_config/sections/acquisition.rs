@@ -716,6 +716,42 @@ pub fn recipe_for_range(
     order.iter().filter_map(|tier| tier_entry(tier)).collect()
 }
 
+// Fork: background upgrades can be held below the request ceiling.
+/// The recipe entries at or below `max_tier`, each counted by the best tier
+/// it touches. `None` when `max_tier` is unknown or nothing is left.
+#[must_use]
+pub fn recipe_within(
+    recipe: &[QualityRecipeEntry],
+    max_tier: &str,
+) -> Option<Vec<QualityRecipeEntry>> {
+    let cap = tier_rank(max_tier)?;
+    let capped: Vec<QualityRecipeEntry> = recipe
+        .iter()
+        .filter(|entry| {
+            entry_tiers(entry)
+                .into_iter()
+                .filter_map(tier_rank)
+                .max()
+                .is_none_or(|best| best <= cap)
+        })
+        .cloned()
+        .collect();
+    (!capped.is_empty()).then_some(capped)
+}
+
+/// Fork: [`recipe_within`], falling back to the full recipe (with a
+/// warning) when the cap would leave nothing.
+#[must_use]
+pub fn recipe_capped(recipe: &[QualityRecipeEntry], max_tier: &str) -> Vec<QualityRecipeEntry> {
+    recipe_within(recipe, max_tier).unwrap_or_else(|| {
+        tracing::warn!(
+            max_tier,
+            "upgrade_quality_max leaves no recipe entry; using the full recipe"
+        );
+        recipe.to_vec()
+    })
+}
+
 /// Download policy: quality tiers, recipe v2, timeouts, retry, retention,
 /// quotas, and the upgrade scan.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -771,6 +807,10 @@ pub struct DownloadPolicy {
     pub background_upgrade_scan_interval_hours: i64,
     /// Sweep upgrades per run.
     pub background_upgrade_max_per_run: i64,
+    // Fork: quality ceiling for upgrade-origin downloads only.
+    /// Best tier an upgrade download may take; recipe entries above it are
+    /// skipped for upgrades. Requests keep the full recipe.
+    pub upgrade_quality_max: String,
     // A row or request without the key decodes as empty, never as the default
     // policy's recipe: a stored row is then converted from its own range, and
     // a save is refused.
@@ -813,6 +853,7 @@ impl Default for DownloadPolicy {
             background_upgrade_scan_enabled: false,
             background_upgrade_scan_interval_hours: 12,
             background_upgrade_max_per_run: 3,
+            upgrade_quality_max: "lossless".to_owned(),
             quality_recipe: recipe_for_range("mp3_320", "lossless", &[]),
             search_review: "when_unsure".to_owned(),
         }
@@ -820,6 +861,17 @@ impl Default for DownloadPolicy {
 }
 
 impl DownloadPolicy {
+    /// Fork: the recipe a task of this origin works to. Upgrades are capped
+    /// at `upgrade_quality_max`; everything else takes the full recipe.
+    #[must_use]
+    pub fn recipe_for_origin(&self, upgrade: bool) -> Vec<QualityRecipeEntry> {
+        if upgrade {
+            recipe_capped(&self.quality_recipe, &self.upgrade_quality_max)
+        } else {
+            self.quality_recipe.clone()
+        }
+    }
+
     /// Replace the recipe with the conversion of the healed tier range.
     pub fn convert_range(&mut self, preference: &[String]) {
         self.heal_tiers();
@@ -981,6 +1033,13 @@ impl Section for DownloadPolicy {
             ));
         }
         validate_quality_recipe(&self.quality_recipe)?;
+        if tier_rank(&self.upgrade_quality_max).is_none() {
+            return Err(validation(
+                key,
+                "upgrade_quality_max",
+                format!("unknown tier {:?}", self.upgrade_quality_max),
+            ));
+        }
         if !matches!(
             self.search_review.as_str(),
             "when_unsure" | "always" | "off"
@@ -1024,6 +1083,34 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// Fork: an upgrade's recipe drops entries above upgrade_quality_max; a
+    /// request keeps them; a cap that would empty the recipe keeps it whole;
+    /// an old row without the key reads as lossless; an unknown tier is refused.
+    #[test]
+    fn upgrade_quality_max_caps_only_upgrades() {
+        let policy = DownloadPolicy {
+            upgrade_quality_max: "mp3_320".to_owned(),
+            ..DownloadPolicy::default()
+        };
+        let full = policy.quality_recipe.clone();
+        assert_eq!(full[0].format, RecipeFormat::Flac);
+        assert_eq!(policy.recipe_for_origin(false), full);
+        let capped = policy.recipe_for_origin(true);
+        assert!(!capped.is_empty());
+        assert!(capped.iter().all(|entry| entry.format == RecipeFormat::Mp3));
+        assert_eq!(recipe_capped(&full, "low"), full, "never empty");
+        assert!(recipe_within(&full, "low").is_none());
+
+        let old: DownloadPolicy = serde_json::from_value(json!({})).expect("decodes");
+        assert_eq!(old.upgrade_quality_max, "lossless");
+        assert!(policy.validate().is_ok());
+        let bad = DownloadPolicy {
+            upgrade_quality_max: "flac24".to_owned(),
+            ..DownloadPolicy::default()
+        };
+        assert!(bad.validate().is_err());
+    }
 
     /// Worst tier first, what each one converts to.
     const CONVERTED: [(RecipeFormat, RecipeQuality); 5] = [

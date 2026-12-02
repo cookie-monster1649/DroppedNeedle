@@ -30,25 +30,10 @@ pub struct TokenAnswer {
     /// Lifetime in seconds.
     #[serde(default)]
     pub expires_in: Option<i64>,
-    /// The scopes granted, space separated. Spotify's authorization code
-    /// and refreshing tokens guides show it on both answers (read
-    /// 2026-11-23; to be checked live). A grant without it keeps the
-    /// scopes stored before.
+    /// Fork: the scopes granted, space-separated; a refresh grant may
+    /// leave it out.
     #[serde(default)]
     pub scope: Option<String>,
-}
-
-/// A refused token grant, `POST /api/token` answered 400: the OAuth error
-/// code of RFC 6749 section 5.2 (`invalid_grant`, `invalid_client` and the
-/// rest). Its `error_description` is free text and is not read.
-///
-/// The shape is the RFC's, which Spotify's authorization guides follow
-/// (read 2026-11-23); no live refusal is on record, as one needs a real
-/// app and grant.
-#[derive(Debug, Deserialize)]
-pub struct TokenRefusal {
-    /// The error code.
-    pub error: String,
 }
 
 /// The current user, `GET /me`.
@@ -90,18 +75,17 @@ pub struct SimplifiedPlaylist {
     pub images: Option<Vec<Image>>,
     /// Who owns it.
     pub owner: Owner,
-    /// `true` when the owner lets other users modify it. Read from Spotify's
-    /// Web API reference (SimplifiedPlaylistObject) on 2026-11-23. Absent
-    /// reads as `false`, so a followed playlist stays hidden unless Spotify
-    /// says it is collaborative.
-    #[serde(default)]
-    pub collaborative: bool,
     /// Track count on the current shape (`{"href", "total"}`).
     #[serde(default)]
     pub items: Option<TrackCount>,
     /// Track count on the older shape, null on the current one.
     #[serde(default)]
     pub tracks: Option<TrackCount>,
+    /// Fork: the playlist's version, which changes with every edit. The
+    /// sync compares it with the one it imported, so an unchanged playlist
+    /// costs no call of its own.
+    #[serde(default)]
+    pub snapshot_id: Option<String>,
 }
 
 /// A playlist's owner.
@@ -130,7 +114,7 @@ pub enum TrackCount {
 }
 
 /// One cover image.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Image {
     /// Image address.
     pub url: String,
@@ -139,10 +123,24 @@ pub struct Image {
     pub width: Option<i64>,
 }
 
-/// One playlist's metadata, `GET /playlists/{id}?fields=id,name,images,tracks.total`.
+/// Fork: a playlist's id, name and version,
+/// `GET /playlists/{id}?fields=id,name,snapshot_id`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlaylistHead {
+    /// Spotify playlist id.
+    pub id: String,
+    /// Playlist name.
+    #[serde(default)]
+    pub name: String,
+    /// The playlist's version.
+    #[serde(default)]
+    pub snapshot_id: Option<String>,
+}
+
+/// One playlist's metadata, `GET /playlists/{id}?fields=id,name,images,tracks.total,snapshot_id`.
 ///
 /// Checked against the Spotify mock's `spotify_playlist`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct PlaylistInfo {
     /// Spotify playlist id. The import does not read it; decoding still
     /// requires it.
@@ -150,50 +148,10 @@ pub struct PlaylistInfo {
     /// Cover images, null when none.
     #[serde(default)]
     pub images: Option<Vec<Image>>,
-}
-
-/// A playlist's version, `GET /playlists/{id}?fields=snapshot_id`. The
-/// filter answers only the fields named, so no id comes with it. Read from
-/// Spotify's Get Playlist reference on 2026-11-23 ("the version identifier
-/// for the current playlist"); to be checked live. A missing version reads
-/// as a change, so the songs are read.
-///
-/// Checked against the Spotify mock's `spotify_playlist`.
-#[derive(Debug, Deserialize)]
-pub struct PlaylistVersion {
-    /// Spotify's version of the playlist.
+    /// Fork: the playlist's version; it changes with every edit, so an
+    /// unchanged one means there is nothing to sync.
     #[serde(default)]
     pub snapshot_id: Option<String>,
-}
-
-/// One page of the caller's Liked Songs, `GET /me/tracks`. Read from
-/// Spotify's Get User's Saved Tracks reference on 2026-11-23 (`items` of
-/// `{added_at, track}`, `next`, `total`; the order is not stated there,
-/// newest first as the app shows it); to be checked live. A page without
-/// its `items` fails, as a playlist page does.
-///
-/// Checked against the Spotify mock's `spotify_saved_tracks`.
-#[derive(Debug, Deserialize)]
-pub struct SavedTrackPage {
-    /// The songs on this page.
-    pub items: Vec<SavedTrack>,
-    /// Address of the next page; null on the last.
-    #[serde(default)]
-    pub next: Option<String>,
-    /// Liked Songs across every page.
-    #[serde(default)]
-    pub total: Option<i64>,
-}
-
-/// One liked song.
-#[derive(Debug, Deserialize)]
-pub struct SavedTrack {
-    /// When it was liked, ISO 8601.
-    #[serde(default)]
-    pub added_at: Option<String>,
-    /// The track. Its `id` key is required, as on a playlist entry.
-    #[serde(default)]
-    pub track: Option<EntryTrack>,
 }
 
 /// One page of a playlist's entries, `GET /playlists/{id}/items`.
@@ -223,11 +181,8 @@ pub struct PlaylistEntry {
     pub item: Option<EntryTrack>,
 }
 
-/// The track (or episode) of one entry, and one track by id
-/// (`GET /tracks/{id}`). The single-track read was checked live with an app
-/// token on 2026-11-19: name, artists, `duration_ms` and
-/// `external_ids.isrc` came back.
-#[derive(Debug, Deserialize)]
+/// The track (or episode) of one entry.
+#[derive(Debug, Clone, Deserialize)]
 pub struct EntryTrack {
     /// Spotify track id. The key is required; a local file sends null.
     #[serde(deserialize_with = "nullable")]
@@ -259,7 +214,7 @@ pub struct EntryTrack {
 }
 
 /// One credited artist.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ArtistRef {
     /// Artist name.
     #[serde(default)]
@@ -267,7 +222,7 @@ pub struct ArtistRef {
 }
 
 /// The album a track is on.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct AlbumRef {
     /// Spotify album id, null for a local file.
     #[serde(default)]
@@ -278,26 +233,156 @@ pub struct AlbumRef {
     /// Cover images.
     #[serde(default)]
     pub images: Option<Vec<Image>>,
-    /// The album's own artists: "Various Artists" for a compilation.
-    /// It, `album_type` and `total_tracks` come with each track's album
-    /// (verified with a development-mode app's token on `/v1/search`
-    /// tracks, 2026-11-19).
-    #[serde(default)]
-    pub artists: Vec<ArtistRef>,
-    /// `album`, `single` or `compilation`.
-    #[serde(default)]
-    pub album_type: Option<String>,
-    /// Tracks on the album.
-    #[serde(default)]
-    pub total_tracks: Option<u32>,
 }
 
 /// A track's outside ids.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ExternalIds {
     /// International Standard Recording Code.
     #[serde(default)]
     pub isrc: Option<String>,
+}
+
+/// Fork: one album as `GET /albums/{id}` (and `/me/albums`) gives it, the
+/// parts the import and the resolver prove it with.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AlbumDetail {
+    /// Spotify album id.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// The album's outside ids.
+    #[serde(default)]
+    pub external_ids: Option<AlbumExternalIds>,
+    /// Album title.
+    #[serde(default)]
+    pub name: String,
+    /// Credited artists.
+    #[serde(default)]
+    pub artists: Vec<SpotifyArtist>,
+    /// Tracks on the album.
+    #[serde(default)]
+    pub total_tracks: Option<i64>,
+    /// Release date, as precise as Spotify knows it (`2011`, `2011-05-03`).
+    #[serde(default)]
+    pub release_date: Option<String>,
+    /// `album`, `single` or `compilation`.
+    #[serde(default)]
+    pub album_type: Option<String>,
+    /// Cover images.
+    #[serde(default)]
+    pub images: Option<Vec<Image>>,
+}
+
+/// Fork: an artist as Spotify lists it (album credits, `/artists/{id}`,
+/// `/me/following`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct SpotifyArtist {
+    /// Spotify artist id; credits on some local files carry none.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Artist name.
+    #[serde(default)]
+    pub name: String,
+    /// Pictures, on the full artist object only.
+    #[serde(default)]
+    pub images: Option<Vec<Image>>,
+}
+
+/// Fork: one page of the caller's Liked Songs, `GET /me/tracks`. Each
+/// item carries its track under `track`, as a playlist entry does.
+#[derive(Debug, Deserialize)]
+pub struct SavedTrackPage {
+    /// The saved tracks on this page, newest first.
+    pub items: Vec<PlaylistEntry>,
+    /// Address of the next page; null on the last.
+    #[serde(default)]
+    pub next: Option<String>,
+    /// Saved tracks across every page.
+    #[serde(default)]
+    pub total: i64,
+}
+
+/// Fork: one saved album, `GET /me/albums`.
+#[derive(Debug, Deserialize)]
+pub struct SavedAlbum {
+    /// When it was saved (ISO 8601).
+    #[serde(default)]
+    pub added_at: Option<String>,
+    /// The album.
+    pub album: AlbumDetail,
+}
+
+/// Fork: one page of the caller's saved albums, `GET /me/albums`.
+#[derive(Debug, Deserialize)]
+pub struct SavedAlbumPage {
+    /// The saved albums on this page, newest first.
+    pub items: Vec<SavedAlbum>,
+    /// Address of the next page; null on the last.
+    #[serde(default)]
+    pub next: Option<String>,
+    /// Saved albums across every page.
+    #[serde(default)]
+    pub total: i64,
+}
+
+/// Fork: `GET /me/following?type=artist`, a cursor page under `artists`.
+#[derive(Debug, Deserialize)]
+pub struct FollowedArtists {
+    /// The page.
+    pub artists: ArtistCursorPage,
+}
+
+/// Fork: one cursor page of followed artists.
+#[derive(Debug, Deserialize)]
+pub struct ArtistCursorPage {
+    /// The artists on this page.
+    pub items: Vec<SpotifyArtist>,
+    /// Address of the next page; null on the last.
+    #[serde(default)]
+    pub next: Option<String>,
+    /// The cursor the next page starts after.
+    #[serde(default)]
+    pub cursors: Option<Cursors>,
+    /// Followed artists across every page.
+    #[serde(default)]
+    pub total: i64,
+}
+
+/// Fork: a cursor page's cursors.
+#[derive(Debug, Deserialize)]
+pub struct Cursors {
+    /// The last id on this page.
+    #[serde(default)]
+    pub after: Option<String>,
+}
+
+/// Fork: one page of an artist's albums, `GET /artists/{id}/albums`.
+#[derive(Debug, Deserialize)]
+pub struct ArtistAlbumPage {
+    /// The albums on this page.
+    pub items: Vec<AlbumDetail>,
+    /// Address of the next page; null on the last.
+    #[serde(default)]
+    pub next: Option<String>,
+}
+
+/// Fork: Spotify's oEmbed answer for a public link, the name only.
+#[derive(Debug, Deserialize)]
+pub struct OEmbed {
+    /// The item's title (a song, album, artist or playlist name).
+    #[serde(default)]
+    pub title: String,
+}
+
+/// Fork: an album's outside ids.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AlbumExternalIds {
+    /// Universal Product Code (the barcode).
+    #[serde(default)]
+    pub upc: Option<String>,
+    /// European Article Number, when Spotify gives that instead.
+    #[serde(default)]
+    pub ean: Option<String>,
 }
 
 /// A value that may be null but whose key must be present.

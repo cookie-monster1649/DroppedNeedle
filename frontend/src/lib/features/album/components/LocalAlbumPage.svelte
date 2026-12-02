@@ -1,6 +1,16 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
-	import { Check, Disc3, FileUp, FolderCog, FolderTree, Link, Play, Trash2 } from 'lucide-svelte';
+	import {
+		Check,
+		Disc3,
+		ExternalLink,
+		FileUp,
+		FolderCog,
+		FolderTree,
+		Link,
+		Play,
+		Trash2
+	} from 'lucide-svelte';
 	import { createShareLink } from '$lib/features/profile/queries/shares.svelte';
 	import ShareLinkModal from '$lib/features/profile/components/ShareLinkModal.svelte';
 	import AlbumImage from '$lib/media/AlbumImage.svelte';
@@ -21,6 +31,10 @@
 	import AlbumHero from './AlbumHero.svelte';
 	import AlbumHeroSkeleton from './AlbumHeroSkeleton.svelte';
 	import AlbumSourceBar from './AlbumSourceBar.svelte';
+	import RequestRestButton from './RequestRestButton.svelte';
+	import TagWritePreview from '$lib/features/library/components/edition/TagWritePreview.svelte';
+	import { createWantTrackMutation } from '$lib/features/album/queries/AlbumMutations.svelte';
+	import type { TrackSlot } from '$lib/features/library/components/LocalAlbumTrackList.svelte';
 	import DeleteAlbumModal from './DeleteAlbumModal.svelte';
 	import EmptyCopyNote from './EmptyCopyNote.svelte';
 	import ForgetAlbumModal from './ForgetAlbumModal.svelte';
@@ -54,10 +68,13 @@
 		notesByFile
 	} from './albumEdition';
 	import AddToPlaylistModal from '$lib/features/playlists/components/AddToPlaylistModal.svelte';
+	import RemoveTrackFileDialog from './RemoveTrackFileDialog.svelte';
+	import { createRemoveLibraryTrackMutation } from '$lib/features/library/queries/LibraryMutations.svelte';
+	import { isStaleRevision } from '$lib/api/errors';
+	import { toastStore } from '$lib/stores/toast';
 	import { getTrackContextMenuItems } from './albumPlaybackHandlers';
 	import type { QueueItem } from '$lib/features/player/playback/types';
 	import { authStore } from '$lib/stores/authStore.svelte';
-	import { toastStore } from '$lib/stores/toast';
 	import { playerStore } from '$lib/features/player/state/player.svelte';
 	import {
 		buildDiscoveryQueueFromLocal,
@@ -132,8 +149,140 @@
 		)
 	);
 
+	// Fork: an album MusicBrainz lacks, matched to a Deezer album, reads
+	// like a MusicBrainz one: Deezer's whole track list with the files in
+	// it and the tracks the library lacks inline as Missing (Request asks
+	// for one by name), Deezer's facts in the hero, and its type above the
+	// title. Files Deezer's list doesn't name follow at the end.
+	const deezer = $derived(
+		album?.provider_match && !album.release_group_mbid ? album.provider_match : null
+	);
+	const DEEZER_TYPES: Record<string, string> = {
+		album: 'Album',
+		ep: 'EP',
+		single: 'Single',
+		compile: 'Compilation'
+	};
+	const wantTrack = createWantTrackMutation();
+	let asking = $state<string | null>(null);
+	let wanted = $state<Set<string>>(new Set());
+	let retagging = $state(false);
+	const RETAG_SENTENCE =
+		"Writes Deezer's album, album artist, artist, title, track number, date, ISRC and label into this album's files, and no MusicBrainz ids. The album takes the new names once its folder is scanned, which starts by itself.";
+
+	type DeezerTrack = NonNullable<typeof deezer>['tracks'][number];
+
+	// One missing Deezer track asked for by name, at its place on the
+	// album so a file with no number of its own is filed in order.
+	async function askFor(track: DeezerTrack): Promise<void> {
+		if (!deezer) return;
+		await wantTrack.mutateAsync({
+			artistName: deezer.artist_name,
+			trackTitle: track.title,
+			albumTitle: deezer.title,
+			durationSeconds: track.duration_seconds ?? null,
+			isrc: track.isrc ?? null,
+			trackNumber: track.position,
+			discNumber: track.disc
+		});
+		wanted = new Set([...wanted, track.provider_track_id]);
+	}
+
+	async function want(track: DeezerTrack): Promise<void> {
+		asking = track.provider_track_id;
+		try {
+			await askFor(track);
+			toastStore.show({ message: `Asked for ${track.title}.`, type: 'success' });
+		} catch {
+			toastStore.show({ message: `Couldn't ask for ${track.title}.`, type: 'error' });
+		} finally {
+			asking = null;
+		}
+	}
+
+	// Fork: "Request album" on a Deezer album: every track no file holds
+	// and not already asked for, one by one, as each Request would.
+	const deezerMissing = $derived(
+		deezer
+			? deezer.tracks.filter((track) => !track.track_id && !wanted.has(track.provider_track_id))
+			: []
+	);
+	async function requestMissing(): Promise<{ message: string; ok: boolean }> {
+		const asks = [...deezerMissing];
+		let failed = 0;
+		for (const track of asks) {
+			asking = track.provider_track_id;
+			try {
+				await askFor(track);
+			} catch {
+				failed += 1;
+			}
+		}
+		asking = null;
+		const sent = asks.length - failed;
+		if (sent === 0) {
+			return { message: "The album couldn't be requested", ok: false };
+		}
+		const noun = sent === 1 ? 'track' : 'tracks';
+		return {
+			message:
+				failed > 0
+					? `Requesting ${sent} missing ${noun}; ${failed} couldn't be asked for.`
+					: `Requesting ${sent} missing ${noun}.`,
+			ok: true
+		};
+	}
+
+	const deezerHeld = $derived(deezer ? deezer.tracks.filter((track) => track.track_id).length : 0);
+	const deezerLength = $derived(
+		deezer ? deezer.tracks.reduce((sum, track) => sum + (track.duration_seconds ?? 0), 0) : 0
+	);
+	const slots = $derived.by((): TrackSlot[] | undefined => {
+		if (!deezer) return undefined;
+		const multiDisc = deezer.tracks.some((track) => track.disc > 1);
+		const byId = new Map(tracks.map((track) => [track.id, track]));
+		const list: TrackSlot[] = deezer.tracks.map((entry) => {
+			const number = multiDisc ? `${entry.disc}.${entry.position}` : `${entry.position}`;
+			const held = entry.track_id ? byId.get(entry.track_id) : undefined;
+			if (held) {
+				return { key: held.id, number, track: held };
+			}
+			return {
+				key: `deezer-${entry.provider_track_id}`,
+				number,
+				missing: {
+					title: entry.title,
+					duration_seconds: entry.duration_seconds ?? null,
+					wanted: wanted.has(entry.provider_track_id),
+					pending: asking === entry.provider_track_id,
+					onwant: authStore.isTrusted ? () => void want(entry) : undefined
+				}
+			};
+		});
+		const placed = deezer.tracks.map((entry) => entry.track_id);
+		for (const track of tracks) {
+			if (!placed.includes(track.id)) {
+				list.push({ key: track.id, number: `${track.disc_number}.${track.track_number}`, track });
+			}
+		}
+		return list;
+	});
+	// The files in play order: Deezer's order on a Deezer-matched album.
+	const orderedTracks = $derived(
+		slots ? slots.flatMap((slot) => ('track' in slot ? [slot.track] : [])) : tracks
+	);
+	const deezerFacts = $derived(
+		deezer
+			? [
+					...(deezer.label ? [{ label: 'Label', value: deezer.label }] : []),
+					...(deezer.release_date ? [{ label: 'Released', value: deezer.release_date }] : []),
+					...(deezer.upc ? [{ label: 'Barcode', value: deezer.upc }] : [])
+				]
+			: []
+	);
+
 	function play(shuffle: boolean): void {
-		const queue = buildDiscoveryQueueFromLocal(tracks);
+		const queue = buildDiscoveryQueueFromLocal(orderedTracks);
 		if (!queue.length) return;
 		playerStore.playQueue(withPlayedFrom(queue, { kind: 'album', id: albumId }), 0, shuffle);
 	}
@@ -173,8 +322,50 @@
 			null,
 			playlistModal,
 			downloadAllowed,
-			undefined,
+			authStore.isTrusted ? () => openRemoveFile(track) : undefined,
 			shareLink.can ? () => void shareLink.share('track', track.id) : undefined
+		);
+	}
+
+	// Fork: remove a wrong file, or the whole album, as on a MusicBrainz
+	// album page. The files go to the recycle bin; a playlist song whose file
+	// is removed is marked so syncs never fetch it again (a person may).
+	const removeTrack = createRemoveLibraryTrackMutation();
+	let removeFileTarget = $state<TrackView | null>(null);
+	let removeFileError = $state<string | null>(null);
+
+	function openRemoveFile(track: TrackView): void {
+		removeFileError = null;
+		removeFileTarget = track;
+	}
+
+	function confirmRemoveFile(): void {
+		const target = removeFileTarget;
+		if (!target || removeTrack.isPending) return;
+		removeTrack.mutate(
+			{
+				fileId: target.id,
+				expectedRevision: target.row_revision,
+				albumMbid: target.release_group_mbid ?? albumId,
+				albumId
+			},
+			{
+				onSuccess: () => {
+					removeFileTarget = null;
+					void tracksQuery.refetch();
+					void albumQuery.refetch();
+					toastStore.show({ message: 'File removed', type: 'success' });
+				},
+				onError: (error) => {
+					if (isStaleRevision(error)) {
+						removeFileTarget = null;
+						void tracksQuery.refetch();
+						toastStore.show({ message: error.message, type: 'error' });
+						return;
+					}
+					removeFileError = "Couldn't remove this file";
+				}
+			}
 		);
 	}
 
@@ -257,7 +448,7 @@
 				});
 			}
 		}
-		if (authStore.isTrusted && album?.identity_state === 'local_only') {
+		if (authStore.isTrusted && album && album.identity_state !== 'linked') {
 			items.push({
 				label: album.contribution_id ? 'Contribution in progress' : 'Contribute to MusicBrainz',
 				icon: FileUp,
@@ -265,8 +456,55 @@
 				onclick: openContribution
 			});
 		}
+		// Fork: an album that came from Spotify can be added to MusicBrainz
+		// from Spotify's own data (Harmony drafts the release: tracks,
+		// ISRCs, barcode, label, links). Once it is in MusicBrainz, the
+		// album is matched by its Spotify link.
+		const spotifyAlbum = album?.spotify_album_id;
+		if (spotifyAlbum && album && album.identity_state !== 'linked') {
+			items.push({
+				label: 'Add to MusicBrainz from Spotify',
+				icon: ExternalLink,
+				onclick: () =>
+					window.open(
+						harmonyUrl(`https://open.spotify.com/album/${spotifyAlbum}`),
+						'_blank',
+						'noopener'
+					)
+			});
+		}
+		// Fork: Harmony drafts a release from Deezer's album as well.
+		if (!spotifyAlbum && deezer && album && album.identity_state !== 'linked') {
+			items.push({
+				label: 'Add to MusicBrainz from Deezer',
+				icon: ExternalLink,
+				onclick: () => window.open(harmonyUrl(deezer.url), '_blank', 'noopener')
+			});
+		}
+		if (deezer) {
+			items.push({
+				label: 'Open on Deezer',
+				icon: ExternalLink,
+				onclick: () => window.open(deezer.url, '_blank', 'noopener')
+			});
+			if (authStore.isAdmin) {
+				items.push({
+					label: "Use Deezer's title and artist...",
+					icon: FileUp,
+					onclick: () => (retagging = true)
+				});
+			}
+		}
 		return items;
 	});
+
+	/** Harmony's release draft for a Spotify or Deezer album page. */
+	function harmonyUrl(albumUrl: string): string {
+		const url = new URL('https://harmony.pulsewidth.org.uk/release');
+		url.searchParams.set('url', albumUrl);
+		url.searchParams.set('category', 'preferred');
+		return url.toString();
+	}
 
 	function openContribution(): void {
 		if (!album) return;
@@ -309,7 +547,16 @@
 			</div>
 		</div>
 	{:else}
-		<AlbumHero eyebrow={album.is_compilation ? 'Compilation' : 'Album'} title={album.title} {back}>
+		<AlbumHero
+			eyebrow={deezer?.record_type
+				? (DEEZER_TYPES[deezer.record_type] ?? deezer.record_type)
+				: album.is_compilation
+					? 'Compilation'
+					: 'Album'}
+			title={album.title}
+			facts={deezerFacts}
+			{back}
+		>
 			{#snippet cover()}
 				<AlbumImage
 					albumId={album.id}
@@ -335,10 +582,18 @@
 				<span class="opacity-50" aria-hidden="true">•</span>
 				<span>{album.year ?? 'Year unknown'}</span>
 				<span class="opacity-50" aria-hidden="true">•</span>
-				<span>{album.track_count} {album.track_count === 1 ? 'track' : 'tracks'}</span>
-				{#if album.total_duration_seconds}
-					<span class="opacity-50" aria-hidden="true">•</span>
-					<span>{formatTotalDurationSec(album.total_duration_seconds)}</span>
+				{#if deezer}
+					<span>{deezer.tracks.length} {deezer.tracks.length === 1 ? 'track' : 'tracks'}</span>
+					{#if deezerLength}
+						<span class="opacity-50" aria-hidden="true">•</span>
+						<span>{formatTotalDurationSec(deezerLength)}</span>
+					{/if}
+				{:else}
+					<span>{album.track_count} {album.track_count === 1 ? 'track' : 'tracks'}</span>
+					{#if album.total_duration_seconds}
+						<span class="opacity-50" aria-hidden="true">•</span>
+						<span>{formatTotalDurationSec(album.total_duration_seconds)}</span>
+					{/if}
 				{/if}
 				{#if hasFiles && formatLabel}
 					<span class="opacity-50" aria-hidden="true">•</span>
@@ -377,6 +632,13 @@
 							: undefined}
 					/>
 				{/if}
+				{#if deezer?.genres.length}
+					<ul class="flex flex-wrap gap-1.5" aria-label="Album genres">
+						{#each deezer.genres as genre (genre)}
+							<li class="badge badge-ghost badge-sm">{genre}</li>
+						{/each}
+					</ul>
+				{/if}
 				<FoundOnDiscover mbid={album.release_group_mbid} />
 			{/snippet}
 
@@ -391,7 +653,22 @@
 					>
 						Play
 					</Button>
-					<StatusChip size="md" icon={Check}>In Library</StatusChip>
+					{#if deezer && deezerHeld < deezer.tracks.length}
+						{#if authStore.isTrusted && deezerMissing.length > 0}
+							<RequestRestButton
+								kept={deezerHeld}
+								total={deezer.tracks.length}
+								asks={deezerMissing.length}
+								onrequest={requestMissing}
+							/>
+						{:else}
+							<StatusChip tone="warning" size="md" icon={Check}>
+								In Library · {deezerHeld}/{deezer.tracks.length}
+							</StatusChip>
+						{/if}
+					{:else}
+						<StatusChip size="md" icon={Check}>In Library</StatusChip>
+					{/if}
 					<AlbumDownloadButton
 						albumId={album.id}
 						mbid={null}
@@ -421,6 +698,17 @@
 
 			<section class="space-y-3" aria-labelledby="local-tracks-title">
 				<h2 id="local-tracks-title" class="text-2xl text-base-content sm:text-3xl">Tracks</h2>
+				{#if deezer && retagging && authStore.isAdmin}
+					<div class="rounded-box border border-base-content/10 bg-base-100 p-3">
+						<TagWritePreview
+							album={{ userId: authStore.user?.id, localId: album.id }}
+							edition={{ releaseMbid: `deezer:${deezer.provider_album_id}`, identityRevision: 0 }}
+							placing={false}
+							placingSentenceId="provider-tags-sentence"
+							sentence={RETAG_SENTENCE}
+						/>
+					</div>
+				{/if}
 				{#if tracksQuery.isLoading}
 					<PaperPanel>
 						<ul class="divide-y divide-paper-border" aria-busy="true">
@@ -449,8 +737,8 @@
 							<AlbumSourceBar
 								sourceLabel="Local Files"
 								sourceColor="var(--color-accent)"
-								trackCount={tracks.length}
-								totalTracks={tracks.length}
+								trackCount={deezer ? deezerHeld : tracks.length}
+								totalTracks={deezer ? deezer.tracks.length : tracks.length}
 								extraBadge={formatLabel}
 								onPlayAll={() => play(false)}
 								onShuffle={() => play(true)}
@@ -462,7 +750,8 @@
 							<TrackPopularityLegend tiers={popularity.legend} />
 						{/snippet}
 						<LocalAlbumTrackList
-							{tracks}
+							tracks={orderedTracks}
+							{slots}
 							popularRecordings={popularity.tiers}
 							framed={false}
 							notes={fileNotes}
@@ -474,6 +763,12 @@
 								heart.mutate({ kind: 'track', itemId: trackId, favorited })}
 						/>
 					</PaperPanel>
+				{/if}
+				{#if deezer?.release_date}
+					<p class="text-xs text-muted">
+						<span class="font-semibold">Release Date:</span>
+						{deezer.release_date}
+					</p>
 				{/if}
 			</section>
 
@@ -533,6 +828,18 @@
 		<ShareLinkModal link={shareLink} />
 	{/if}
 </div>
+
+{#if removeFileTarget}
+	<RemoveTrackFileDialog
+		trackTitle={removeFileTarget.title}
+		removing={removeTrack.isPending}
+		error={removeFileError}
+		onconfirm={confirmRemoveFile}
+		onclose={() => {
+			if (!removeTrack.isPending) removeFileTarget = null;
+		}}
+	/>
+{/if}
 
 <style>
 	.dn-album-page {

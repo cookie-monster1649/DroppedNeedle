@@ -14,6 +14,8 @@
 	import SelectionBar from '$lib/ui/SelectionBar.svelte';
 
 	import HeldEntryCard from './HeldEntryCard.svelte';
+	import HeldGroup from './HeldGroup.svelte';
+	import { groupHeld } from './heldGroups';
 	import QueueSectionHead from './QueueSectionHead.svelte';
 
 	interface Props {
@@ -49,6 +51,9 @@
 	const shown = $derived(
 		reason === ALL ? entries : entries.filter((e) => e.files.some((f) => f.reason === reason))
 	);
+
+	// Fork: an album's held entries show as one group (of those the filter shows).
+	const heldGroups = $derived(groupHeld(shown));
 
 	const selected = new SvelteSet<number>();
 	// Only ticked entries the filter shows are acted on, so nothing hidden goes.
@@ -284,13 +289,23 @@
 	{/if}
 
 	<div class="space-y-3">
-		{#each shown as entry (entry.id)}
-			<HeldEntryCard
-				{entry}
-				retryTaskId={retryTaskOf(entry)}
-				selected={entries.length > 1 ? selected.has(entry.id) : undefined}
-				onselect={(on) => (on ? selected.add(entry.id) : selected.delete(entry.id))}
-			/>
+		{#each heldGroups as group (group.key)}
+			{#if group.entries.length > 1}
+				<HeldGroup
+					{group}
+					{retryTaskOf}
+					selectedOf={(id) => (entries.length > 1 ? selected.has(id) : undefined)}
+					onselect={(id, on) => (on ? selected.add(id) : selected.delete(id))}
+				/>
+			{:else}
+				<HeldEntryCard
+					entry={group.entries[0]}
+					retryTaskId={retryTaskOf(group.entries[0])}
+					selected={entries.length > 1 ? selected.has(group.entries[0].id) : undefined}
+					onselect={(on) =>
+						on ? selected.add(group.entries[0].id) : selected.delete(group.entries[0].id)}
+				/>
+			{/if}
 		{/each}
 	</div>
 </section>

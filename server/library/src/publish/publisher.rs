@@ -311,6 +311,7 @@ pub(super) fn commit_bundle(
     for (track, written) in commit.tracks.iter().zip(&written) {
         if let Some(adoption) = &track.adopt {
             let joined = adopt_track(conn, track, adoption)?;
+            crate::identity::link_track(conn, &track.track_id, &adoption.links, now)?;
             if let Some(identity) = &track.identity {
                 imported.push(crate::identity::ImportedFile {
                     track_id: &track.track_id,
@@ -2247,6 +2248,20 @@ impl<P: SpaceProbe> PublishRun<'_, P> {
                         })?;
                         captured_raw_header = Some((snap, raw_blob));
                         saved
+                    } else if item.adopt.is_some() {
+                        // Fork: a file coming in may have its old tag rewritten.
+                        super::staging::stage_tags_import(
+                            &temp,
+                            &source,
+                            &item.managed_updates,
+                            pictures.as_deref(),
+                            original_bytes,
+                        )
+                        .map_err(|error| {
+                            error
+                                .track(&item.track_id)
+                                .file(&item.source_root, &item.source_rel)
+                        })?
                     } else {
                         super::staging::stage_tags_with_bytes(
                             &temp,

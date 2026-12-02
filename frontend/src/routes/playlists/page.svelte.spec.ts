@@ -15,21 +15,6 @@ vi.mock('$app/navigation', async () => ({
 
 import PlaylistsPage from './+page.svelte';
 
-type Sync = RouteData<'GET /api/v3/playlists/{playlist_id}/sync'>;
-
-const SYNC_OK: Sync = {
-	syncable: true,
-	enabled: true,
-	whole_albums: false,
-	grant: 'not_needed',
-	progress: 'caught_up',
-	songs_left: 0,
-	hold: null,
-	failure: null,
-	spotify_off: false,
-	checked_at: null
-};
-
 // Monday 30 November 2026, 00:00 UTC.
 const NEXT = 1_795_996_800;
 
@@ -102,9 +87,7 @@ function routes(
 		'GET /api/v3/me/connections': {
 			connections: spotifyLinked ? [{ service: 'spotify', enabled: true, username: 'me' }] : []
 		},
-		'GET /api/v3/me/rotation': { enabled: true, next_change_at: NEXT, waiting: [], thin: [] },
-		'GET /api/v3/playlists/{playlist_id}/sync': (request) =>
-			request.params.playlist_id === 'indie' ? { ...SYNC_OK, failure: 'playlist_gone' } : SYNC_OK
+		'GET /api/v3/me/rotation': { enabled: true, next_change_at: NEXT, waiting: [], thin: [] }
 	});
 }
 
@@ -143,12 +126,8 @@ describe('the Playlists page', () => {
 		await expect.element(region('Your playlists').getByText('Road trip')).toBeVisible();
 		expect(rowNames()).toEqual(['Road trip', 'Liked Songs', 'Indie summer']);
 
-		// The source shows on an import; a sync shows only when it needs a look.
+		// The source shows on an import.
 		await expect.element(region('Your playlists').getByText('Spotify').first()).toBeVisible();
-		await expect
-			.element(region('Your playlists').getByText('Sync stopped', { exact: true }))
-			.toBeVisible();
-		expect(region('Your playlists').getByText('Sync stopped').elements()).toHaveLength(1);
 
 		const shared = region('Shared with you');
 		await expect.element(shared.getByText('Wedding')).toBeVisible();

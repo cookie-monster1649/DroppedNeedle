@@ -88,8 +88,7 @@ pub const SPOTIFY_REGISTERED_REDIRECT: &str =
     "http://app.test/api/v3/acquire/spotify/auth/callback";
 
 /// The scopes the mock's token answers name: every scope the app asks for.
-pub const SPOTIFY_SCOPES: &str =
-    "playlist-read-private playlist-read-collaborative user-read-private user-library-read";
+pub const SPOTIFY_SCOPES: &str = "playlist-read-private playlist-read-collaborative user-read-private user-library-read user-follow-read";
 
 /// Liked Songs the mock lists until a test sets its own: more than one
 /// page of 50.
@@ -123,6 +122,12 @@ pub fn spotify_track(id: &str, name: &str, artist: &str, album: (&str, &str), is
 pub struct MockRecorder {
     inner: Arc<Mutex<RecordedCalls>>,
     limit_playlists: Arc<std::sync::atomic::AtomicBool>,
+    grown: Arc<std::sync::atomic::AtomicBool>,
+    unliked: Arc<std::sync::atomic::AtomicBool>,
+    saved_more: Arc<std::sync::atomic::AtomicBool>,
+    unsaved: Arc<std::sync::atomic::AtomicBool>,
+    unfollowed: Arc<std::sync::atomic::AtomicBool>,
+    albums_slowed: Arc<std::sync::atomic::AtomicBool>,
     limit_playlist_items: Arc<Mutex<(usize, u64)>>,
     refuse_refresh: Arc<Mutex<Option<(u16, &'static str)>>>,
     library: Arc<Mutex<MockLibrary>>,
@@ -130,6 +135,51 @@ pub struct MockRecorder {
 }
 
 impl MockRecorder {
+    /// Fork: from now on `sp-playlist-1` has a third song ("Paper
+    /// Lanterns", no proving ISRC) and a new snapshot id.
+    pub fn grow_playlist(&self) {
+        self.grown.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn is_grown(&self) -> bool {
+        self.grown.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Fork: "Midnight Drive" is unliked from now on (Liked Songs keeps
+    /// only "Glass Tides").
+    pub fn unlike_song(&self) {
+        self.unliked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Fork: "Glass Tides" is saved from now on (a third saved album).
+    pub fn save_album(&self) {
+        self.saved_more
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Fork: "Neon Meridian" is un-saved from now on.
+    pub fn unsave_album(&self) {
+        self.unsaved
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Fork: follow or unfollow "Aurora Current" at Spotify.
+    pub fn set_followed(&self, followed: bool) {
+        self.unfollowed
+            .store(!followed, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Fork: every artist-albums call is rate limited (429) from now on.
+    pub fn slow_artist_albums(&self) {
+        self.albums_slowed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn flag(flag: &std::sync::atomic::AtomicBool) -> bool {
+        flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Statuses the Lidarr mock answers its next requests with, ahead of
     /// its routes, and the requests it saw.
     pub fn lidarr_statuses(&self) -> &ScriptedStatuses {
@@ -165,26 +215,6 @@ impl MockRecorder {
                 .playlists
                 .insert(id.to_owned(), (snapshot.to_owned(), tracks));
         }
-    }
-
-    fn liked(&self) -> Vec<Value> {
-        self.library
-            .lock()
-            .ok()
-            .and_then(|library| library.liked.clone())
-            .unwrap_or_else(|| {
-                (0..SPOTIFY_LIKED_DEFAULT)
-                    .map(|n| {
-                        spotify_track(
-                            &format!("sp-liked-{n}"),
-                            &format!("Liked {n}"),
-                            "Aurora Current",
-                            ("sp-album-liked", "Liked Album"),
-                            &format!("QZLIK26{n:05}"),
-                        )
-                    })
-                    .collect()
-            })
     }
 
     fn playlist(&self, id: &str) -> Option<(String, Vec<Value>)> {
@@ -382,10 +412,18 @@ pub async fn serve_spotify()
     let api = axum::Router::new()
         .route("/me", get(spotify_me))
         .route("/me/playlists", get(spotify_playlists))
-        .route("/me/tracks", get(spotify_saved_tracks))
+        .route("/users/{id}/playlists", get(spotify_user_playlists))
         .route("/playlists/{id}", get(spotify_playlist))
         .route("/playlists/{id}/items", get(spotify_items))
         .route("/playlists/{id}/tracks", get(spotify_tracks_tombstone))
+        .route("/me/tracks", get(spotify_liked))
+        .route("/me/albums", get(spotify_saved_albums))
+        .route("/me/following", get(spotify_following))
+        .route("/tracks/{id}", get(spotify_track_by_id))
+        .route("/albums/{id}", get(spotify_album))
+        .route("/artists/{id}", get(spotify_artist))
+        .route("/artists/{id}/albums", get(spotify_artist_albums))
+        .route("/oembed", get(spotify_oembed))
         .with_state(state);
     let accounts = axum::Router::new()
         .route("/api/token", axum::routing::post(spotify_token))
@@ -419,6 +457,15 @@ async fn spotify_me(State(state): State<SpotifyState>, headers: HeaderMap) -> Re
     Json(json!({"id": SPOTIFY_USER_ID, "display_name": "Mock Listener"})).into_response()
 }
 
+/// Fork: another user's playlists: refused, as Spotify refuses a
+/// development-mode app.
+async fn spotify_user_playlists(State(state): State<SpotifyState>) -> Response {
+    state
+        .recorder
+        .record(|calls| calls.spotify_paths.push("/users/{id}/playlists".to_owned()));
+    StatusCode::FORBIDDEN.into_response()
+}
+
 async fn spotify_playlists(
     State(state): State<SpotifyState>,
     headers: HeaderMap,
@@ -438,12 +485,8 @@ async fn spotify_playlists(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     // Current simplified-playlist shape: the count under `items` as a dict,
-    // `tracks` null, `collaborative` on every entry. The list runs past one
-    // page (the client asks for 50 at a time): sp-playlist-2 is its fiftieth
-    // entry and comes again first on the second page, as Spotify can when the
-    // list moves between requests. Followed playlists of other owners fill the
-    // first page, and only the collaborative one is kept.
-    let mut all = vec![
+    // `tracks` null. One foreign-owned playlist must be filtered out.
+    let all = vec![
         json!({
             "id": "sp-playlist-1",
             "name": "Neon Nights",
@@ -453,19 +496,18 @@ async fn spotify_playlists(
                 {"url": format!("{}/covers/neon.jpg", state.cover_base), "width": 640},
             ],
             "owner": {"id": SPOTIFY_USER_ID, "display_name": "Mock Listener"},
-            "collaborative": false,
-            "items": {"href": "https://api.spotify.com/v1/x", "total": 2},
+            "items": {"href": "https://api.spotify.com/v1/x", "total": if state.recorder.is_grown() { 3 } else { 2 }},
             "tracks": null,
+            "snapshot_id": if state.recorder.is_grown() { "snap-2" } else { "snap-1" },
         }),
         json!({
-            "id": "sp-joined",
-            "name": "Joined Mix",
+            "id": "sp-playlist-2",
+            "name": "Paper Satellites",
             "description": "",
             "images": [],
-            "owner": {"id": "another-user", "display_name": "Stranger"},
-            "collaborative": true,
-            "items": {"href": "https://api.spotify.com/v1/j", "total": 4},
-            "tracks": null,
+            "owner": {"id": SPOTIFY_USER_ID, "display_name": "Mock Listener"},
+            "tracks": {"href": "https://api.spotify.com/v1/y", "total": 0},
+            "snapshot_id": "snap-p2",
         }),
         json!({
             "id": "sp-foreign",
@@ -473,34 +515,10 @@ async fn spotify_playlists(
             "description": "",
             "images": [],
             "owner": {"id": "another-user", "display_name": "Stranger"},
-            "collaborative": false,
             "items": {"href": "https://api.spotify.com/v1/z", "total": 9},
             "tracks": null,
         }),
     ];
-    all.extend((0..46).map(|n| {
-        json!({
-            "id": format!("sp-followed-{n}"),
-            "name": format!("Followed {n}"),
-            "description": "",
-            "images": [],
-            "owner": {"id": "another-user", "display_name": "Stranger"},
-            "collaborative": false,
-            "items": {"href": "https://api.spotify.com/v1/f", "total": 1},
-            "tracks": null,
-        })
-    }));
-    let page_boundary = json!({
-        "id": "sp-playlist-2",
-        "name": "Paper Satellites",
-        "description": "",
-        "images": [],
-        "owner": {"id": SPOTIFY_USER_ID, "display_name": "Mock Listener"},
-        "collaborative": false,
-        "tracks": {"href": "https://api.spotify.com/v1/y", "total": 0},
-    });
-    all.push(page_boundary.clone());
-    all.push(page_boundary);
     let offset: usize = params
         .get("offset")
         .and_then(|value| value.parse().ok())
@@ -512,43 +530,6 @@ async fn spotify_playlists(
     let total = all.len();
     let items: Vec<Value> = all.into_iter().skip(offset).take(limit).collect();
     Json(json!({"items": items, "total": total, "limit": limit, "offset": offset})).into_response()
-}
-
-async fn spotify_saved_tracks(
-    State(state): State<SpotifyState>,
-    headers: HeaderMap,
-    Query(params): Query<HashMap<String, String>>,
-) -> Response {
-    state
-        .recorder
-        .record(|calls| calls.spotify_paths.push("/me/tracks".to_owned()));
-    if !spotify_authed(&headers) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    let offset: usize = params
-        .get("offset")
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
-    let limit: usize = params
-        .get("limit")
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(20);
-    let all = state.recorder.liked();
-    let total = all.len();
-    let items: Vec<Value> = all
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .map(|track| json!({"added_at": "2026-11-20T10:00:00Z", "track": track}))
-        .collect();
-    let next = (offset + limit < total).then(|| {
-        format!(
-            "https://api.spotify.com/v1/me/tracks?offset={}&limit={limit}",
-            offset + limit
-        )
-    });
-    Json(json!({"items": items, "next": next, "total": total, "limit": limit, "offset": offset}))
-        .into_response()
 }
 
 async fn spotify_playlist(
@@ -592,7 +573,8 @@ async fn spotify_playlist(
             {"url": format!("{}/covers/neon-small.jpg", state.cover_base), "width": 60},
             {"url": format!("{}/covers/neon.jpg", state.cover_base), "width": 640},
         ],
-        "tracks": {"total": 2},
+        "tracks": {"total": if state.recorder.is_grown() { 3 } else { 2 }},
+        "snapshot_id": if state.recorder.is_grown() { "snap-2" } else { "snap-1" },
     }))
     .into_response()
 }
@@ -640,8 +622,18 @@ async fn spotify_items(
         return StatusCode::NOT_FOUND.into_response();
     }
     // One entry under the legacy `track` alias, one under the new `item`
-    // key, plus an `is_local` row the client must skip.
-    Json(json!({
+    // key, plus an `is_local` row the client must skip. A grown playlist
+    // (fork) has a third song.
+    let grown = state.recorder.is_grown().then(|| {
+        json!({"track": {
+            "id": "sp-track-3", "type": "track", "name": "Paper Lanterns",
+            "artists": [{"name": "Boreal Static"}],
+            "album": {"id": "sp-album-4", "name": "Paper Lanterns", "images": []},
+            "external_ids": {"isrc": "USRC17607841"},
+            "track_number": 1, "disc_number": 1, "duration_ms": 222000,
+        }})
+    });
+    let mut body = json!({
         "items": [
             {"track": {
                 "id": "sp-track-1", "type": "track", "name": "Midnight Drive",
@@ -668,8 +660,235 @@ async fn spotify_items(
             }},
         ],
         "next": null,
-    }))
+    });
+    if let (Some(extra), Some(items)) = (grown, body["items"].as_array_mut()) {
+        items.insert(2, extra);
+    }
+    Json(body).into_response()
+}
+
+/// Fork: a Spotify id the library mock answers for "Midnight Drive",
+/// "Neon Meridian" and "Aurora Current" (22 base-62 characters, so links
+/// to them parse).
+pub const SPOTIFY_LINK_TRACK: &str = "0MidnightDrive00000001";
+/// See [`SPOTIFY_LINK_TRACK`].
+pub const SPOTIFY_LINK_ALBUM: &str = "0NeonMeridian000000001";
+/// See [`SPOTIFY_LINK_TRACK`].
+pub const SPOTIFY_LINK_ARTIST: &str = "0AuroraCurrent00000001";
+/// A Spotify album id nothing here matches ("Nothing Known").
+pub const SPOTIFY_LINK_UNKNOWN: &str = "0NothingKnown000000001";
+/// Fork: a followed artist whose albums Spotify answers with a 400.
+pub const SPOTIFY_ARTIST_REFUSED: &str = "0RefusedArtist00000001";
+
+fn midnight_drive() -> Value {
+    json!({
+        "id": "sp-track-1", "type": "track", "name": "Midnight Drive",
+        "artists": [{"name": "Aurora Current"}],
+        "album": {"id": "sp-album-1", "name": "Neon Meridian", "images": []},
+        "external_ids": {"isrc": "USRC17607839"},
+        "track_number": 1, "disc_number": 1, "duration_ms": 183000,
+    })
+}
+
+fn glass_tides_song() -> Value {
+    json!({
+        "id": "sp-track-2", "type": "track", "name": "Glass Tides",
+        "artists": [{"name": "Boreal Static"}],
+        "album": {"id": "sp-album-2", "name": "Glass Tides", "images": []},
+        "external_ids": {"isrc": "USRC17607840"},
+        "track_number": 2, "disc_number": 1, "duration_ms": 201000,
+    })
+}
+
+fn album_body(id: &str, title: &str, artist: &str, tracks: i64) -> Value {
+    json!({
+        "id": id, "name": title, "artists": [{"id": null, "name": artist}],
+        "total_tracks": tracks, "release_date": "2024-05-03", "album_type": "album",
+        "images": [], "external_ids": {},
+    })
+}
+
+fn page_of(all: Vec<Value>, params: &HashMap<String, String>) -> Value {
+    let offset: usize = params
+        .get("offset")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let limit: usize = params
+        .get("limit")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(50);
+    let total = all.len();
+    let items: Vec<Value> = all.into_iter().skip(offset).take(limit).collect();
+    json!({"items": items, "total": total, "next": null})
+}
+
+fn record_path(state: &SpotifyState, path: String) {
+    state
+        .recorder
+        .record(|calls| calls.spotify_paths.push(path));
+}
+
+/// Fork: Liked Songs, newest first.
+async fn spotify_liked(
+    State(state): State<SpotifyState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    record_path(&state, "/me/tracks".to_owned());
+    if !spotify_authed(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut all = vec![json!({"added_at": "2026-11-02T00:00:00Z", "track": glass_tides_song()})];
+    if !MockRecorder::flag(&state.recorder.unliked) {
+        all.push(json!({"added_at": "2026-11-01T00:00:00Z", "track": midnight_drive()}));
+    }
+    Json(page_of(all, &params)).into_response()
+}
+
+/// Fork: saved albums: "Neon Meridian" (matches at MusicBrainz by name)
+/// and "Nothing Known" (matches nowhere); "Glass Tides" once saved.
+async fn spotify_saved_albums(
+    State(state): State<SpotifyState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    record_path(&state, "/me/albums".to_owned());
+    if !spotify_authed(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut all = Vec::new();
+    if MockRecorder::flag(&state.recorder.saved_more) {
+        all.push(json!({"added_at": "2026-11-03T00:00:00Z",
+            "album": album_body("sp-album-2", "Glass Tides", "Boreal Static", 1)}));
+    }
+    if !MockRecorder::flag(&state.recorder.unsaved) {
+        all.push(json!({"added_at": "2026-11-02T00:00:00Z",
+            "album": album_body("sp-album-1", "Neon Meridian", "Aurora Current", 1)}));
+    }
+    all.push(json!({"added_at": "2026-11-01T00:00:00Z",
+        "album": album_body("sp-album-9", "Nothing Known", "Nobody Known", 3)}));
+    Json(page_of(all, &params)).into_response()
+}
+
+/// Fork: followed artists: "Aurora Current" unless unfollowed.
+async fn spotify_following(State(state): State<SpotifyState>, headers: HeaderMap) -> Response {
+    record_path(&state, "/me/following".to_owned());
+    if !spotify_authed(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut items = Vec::new();
+    if !MockRecorder::flag(&state.recorder.unfollowed) {
+        items.push(json!({"id": SPOTIFY_LINK_ARTIST, "name": "Aurora Current", "images": []}));
+    }
+    // An artist whose albums Spotify refuses: the sync skips it.
+    items.push(json!({"id": SPOTIFY_ARTIST_REFUSED, "name": "Static Refusal", "images": []}));
+    let total = items.len();
+    Json(
+        json!({"artists": {"items": items, "next": null, "cursors": {"after": null},
+        "total": total}}),
+    )
     .into_response()
+}
+
+async fn spotify_track_by_id(
+    State(state): State<SpotifyState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    record_path(&state, format!("/tracks/{id}"));
+    if !spotify_authed(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if id != SPOTIFY_LINK_TRACK {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Json(midnight_drive()).into_response()
+}
+
+async fn spotify_album(
+    State(state): State<SpotifyState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    record_path(&state, format!("/albums/{id}"));
+    if !spotify_authed(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match id.as_str() {
+        SPOTIFY_LINK_ALBUM => {
+            Json(album_body(&id, "Neon Meridian", "Aurora Current", 1)).into_response()
+        }
+        SPOTIFY_LINK_UNKNOWN => {
+            Json(album_body(&id, "Nothing Known", "Nobody Known", 3)).into_response()
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn spotify_artist(
+    State(state): State<SpotifyState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    record_path(&state, format!("/artists/{id}"));
+    if !spotify_authed(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if id != SPOTIFY_LINK_ARTIST {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Json(json!({"id": id, "name": "Aurora Current", "images": []})).into_response()
+}
+
+async fn spotify_artist_albums(
+    State(state): State<SpotifyState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    record_path(&state, format!("/artists/{id}/albums"));
+    if !spotify_authed(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    // Like the live API for development-mode apps: a limit over 10 is a 400.
+    let limit = params
+        .get("limit")
+        .and_then(|limit| limit.parse::<u32>().ok())
+        .unwrap_or(20);
+    if MockRecorder::flag(&state.recorder.albums_slowed) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, "3600")],
+        )
+            .into_response();
+    }
+    if limit > 10 || id == SPOTIFY_ARTIST_REFUSED {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    Json(
+        json!({"items": [album_body("sp-album-1", "Neon Meridian", "Aurora Current", 1)],
+        "next": null}),
+    )
+    .into_response()
+}
+
+/// Fork: the public oEmbed answer: a name, nothing more.
+async fn spotify_oembed(
+    State(state): State<SpotifyState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    record_path(&state, "/oembed".to_owned());
+    let url = params.get("url").cloned().unwrap_or_default();
+    let title = if url.contains(SPOTIFY_LINK_ALBUM) {
+        "Neon Meridian"
+    } else if url.contains(SPOTIFY_LINK_TRACK) {
+        "Midnight Drive"
+    } else if url.contains(SPOTIFY_LINK_ARTIST) {
+        "Aurora Current"
+    } else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    Json(json!({"title": title, "type": "rich"})).into_response()
 }
 
 /// The deprecated `/tracks` path: 403, as live Spotify answers dev-mode

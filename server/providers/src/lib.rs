@@ -68,9 +68,11 @@ pub mod rates;
 pub mod singleflight;
 pub mod skiddle;
 pub mod spotify;
+// Fork: stand-in ids for non-MusicBrainz metadata sources.
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod ticketmaster;
+pub mod virtual_ids;
 pub mod web_address;
 pub mod wikidata;
 pub mod youtube;
@@ -354,7 +356,6 @@ impl Providers {
         );
         let spotify = spotify::SpotifyClient::new(
             executor(&spotify::SPEC, spotify::SOURCE),
-            executor(&spotify::ACCOUNTS_SPEC, spotify::SOURCE),
             &endpoints.spotify_api,
             &endpoints.spotify_accounts,
         );

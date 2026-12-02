@@ -3,6 +3,7 @@
 	import { page } from '$app/state';
 	import PageHeader from '$lib/ui/PageHeader.svelte';
 	import DuplicateAlbums from '$lib/features/library-management/components/DuplicateAlbums.svelte';
+	import ArtistSuggestions from '$lib/features/library/components/ArtistSuggestions.svelte';
 	import ReviewQueue from '$lib/features/library/components/ReviewQueue.svelte';
 	import UnconfirmedAlbums, {
 		type WaitingView
@@ -10,18 +11,21 @@
 	import { ReviewFilters } from '$lib/features/library/components/review/reviewFilters.svelte';
 	import { getLibraryStatsQuery } from '$lib/features/library/queries/LibraryQueries.svelte';
 	import Tabs from '$lib/ui/Tabs.svelte';
+	import { authStore } from '$lib/stores/authStore.svelte';
 
-	type Tab = WaitingView | 'reviews' | 'duplicates';
+	type Tab = WaitingView | 'reviews' | 'duplicates' | 'artists';
 
 	// The address holds the open list: ?view=unmatched, ?view=looks_wrong, or
 	// ?view=duplicates for those lists, the review list's view, filters and
 	// order (?review=<id> opens one review first), and ?focus=<album id> for
 	// the row to come back to after comparing an album's editions.
-	const VIEWS: Array<WaitingView | 'duplicates'> = [
+	// Fork: ?view=artists for artists with no MusicBrainz link.
+	const VIEWS: Array<WaitingView | 'duplicates' | 'artists'> = [
 		'unconfirmed',
 		'unmatched',
 		'looks_wrong',
-		'duplicates'
+		'duplicates',
+		'artists'
 	];
 	let tab = $derived<Tab>(
 		ReviewFilters.inAddress(page.url.searchParams)
@@ -36,7 +40,9 @@
 		{ id: 'unmatched' as Tab, label: 'Not found', count: stats.data?.not_found_count },
 		{ id: 'looks_wrong' as Tab, label: 'Looks wrong', count: stats.data?.looks_wrong_count },
 		{ id: 'reviews' as Tab, label: 'Needs you', count: stats.data?.review_count },
-		{ id: 'duplicates' as Tab, label: 'Duplicates' }
+		{ id: 'duplicates' as Tab, label: 'Duplicates' },
+		// Fork: artists with no MusicBrainz link (curators).
+		...(authStore.isTrusted ? [{ id: 'artists' as Tab, label: 'Artists' }] : [])
 	]);
 
 	function show(next: Tab): void {
@@ -78,6 +84,8 @@
 				<ReviewQueue />
 			{:else if tab === 'duplicates'}
 				<DuplicateAlbums embedded />
+			{:else if tab === 'artists'}
+				<ArtistSuggestions />
 			{:else}
 				{#key tab}
 					<UnconfirmedAlbums view={tab} focus={focusId} />

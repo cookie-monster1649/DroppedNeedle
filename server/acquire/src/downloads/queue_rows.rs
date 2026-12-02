@@ -226,6 +226,10 @@ impl DownloadStore<'_> {
     /// it was fetched for, one that landed part, and one whose ask landed
     /// part before (the library then holds that part) keep retrying.
     pub fn retry_already_held(&self, task: &TaskRow) -> Result<bool, StoreError> {
+        // Fork: a track ask whose song the library holds in any edition.
+        if task.download_type == "track" {
+            return Ok(task.status == TaskStatus::Failed && self.song_held(task)?);
+        }
         if task.download_type != "album"
             || task.status != TaskStatus::Failed
             || task.release_group_mbid.trim().is_empty()
@@ -247,6 +251,22 @@ impl DownloadStore<'_> {
         Ok(droppedneedle_library::identity::reads::group_owned(
             self.conn,
             task.release_group_mbid.trim(),
+        )?)
+    }
+
+    /// Fork: whether the library already holds the song a track task
+    /// asks for, in any edition.
+    pub fn song_held(&self, task: &TaskRow) -> Result<bool, StoreError> {
+        if task.download_type != "track" {
+            return Ok(false);
+        }
+        let Some(title) = self.task_details(&task.id)?.track_title else {
+            return Ok(false);
+        };
+        Ok(droppedneedle_library::identity::reads::song_held(
+            self.conn,
+            &task.artist_name,
+            &title,
         )?)
     }
 
@@ -272,7 +292,11 @@ impl DownloadStore<'_> {
             }
             RetryStop::InLibrary => (
                 Reason::AlreadyInLibrary,
-                "retries stopped: the library holds this album".to_owned(),
+                if task.download_type == "track" {
+                    "retries stopped: the library already holds this song".to_owned()
+                } else {
+                    "retries stopped: the library holds this album".to_owned()
+                },
             ),
         };
         let changed = self.conn.execute(
@@ -297,7 +321,17 @@ impl DownloadStore<'_> {
         if self.get_task(&successor.id)?.is_some() {
             return Ok(false);
         }
-        let details = self.task_details(&source.id)?;
+        let mut details = self.task_details(&source.id)?;
+        // Fork: a retry moved from a stand-in album to its MusicBrainz
+        // group keeps no stand-in edition pin.
+        if successor.release_group_mbid != source.release_group_mbid
+            && details
+                .release_mbid
+                .as_deref()
+                .is_some_and(droppedneedle_providers::virtual_ids::is_virtual)
+        {
+            details.release_mbid = None;
+        }
         let plan = self.task_plan(&source.id)?.for_successor();
         if source.download_type == "track" {
             let recording = source.recording_mbid.clone().unwrap_or_default();
@@ -461,6 +495,8 @@ pub struct TaskFacts {
     /// A library album, id and title, whose guess is this task's album
     /// but whose files name another: the person may have it already.
     pub doubted_guess: Option<(String, String)>,
+    /// Fork: the library album the task's newest imported track sits in.
+    pub landed_album: Option<String>,
 }
 
 /// The newest import decision of a task.
@@ -482,6 +518,8 @@ pub struct ActivitySummary {
     pub active_count: i64,
     pub held_count: i64,
     pub failed_count: i64,
+    /// Fork: tasks waiting to start, however many the list pages hold.
+    pub queued_count: i64,
     pub landed_release_group_mbids: Vec<String>,
 }
 
@@ -562,6 +600,17 @@ impl DownloadStore<'_> {
             }
         }
 
+        let mut stmt = self.conn.prepare_cached(&sql::landed_album_facts(len))?;
+        let mut rows = stmt.query(ids())?;
+        while let Some(row) = rows.next()? {
+            let task_id: String = row.get(0)?;
+            if let Some(entry) = facts.get_mut(&task_id)
+                && entry.landed_album.is_none()
+            {
+                entry.landed_album = Some(row.get(1)?);
+            }
+        }
+
         let mut stmt = self.conn.prepare_cached(&sql::decision_facts(len))?;
         let mut rows = stmt.query(ids())?;
         while let Some(row) = rows.next()? {
@@ -599,10 +648,10 @@ impl DownloadStore<'_> {
                 })
                 .optional()?
         };
-        let (active_count, failed_count): (i64, i64) =
+        let (active_count, failed_count, queued_count): (i64, i64, i64) =
             self.conn
                 .query_row(sql::ACTIVITY_COUNTS.text(), params![owner], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                 })?;
         // What the Downloads page lists: the viewer's own, plus the import
         // folder's owner-less entries for an admin.
@@ -617,6 +666,7 @@ impl DownloadStore<'_> {
             active_count,
             held_count,
             failed_count,
+            queued_count,
             landed_release_group_mbids: landed,
         })
     }

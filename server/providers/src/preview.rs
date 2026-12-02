@@ -33,8 +33,13 @@ use crate::itunes::ITunesClient;
 use crate::itunes::models::SongSearch;
 use crate::web_address::{self, WebAddress};
 
+mod catalog;
 mod models;
 
+pub use self::catalog::{
+    ARTIST_ALBUMS_CAP, DeezerAlbum, DeezerAlbumHit, DeezerAlbumTrack, DeezerArtistAlbum,
+    DeezerArtistDetail, DeezerSearchHit, NamedRef,
+};
 pub use self::models::SongLookup;
 use self::models::{
     AlbumByUpc, AlbumSearch, AlbumTracks, ArtistTopTracks, DeezerArtist, DeezerFault, Track,
@@ -362,7 +367,26 @@ impl PreviewClient {
         match self.deezer.send(request, priority).await {
             Ok(reply) => Ok(Some(reply)),
             Err(ProviderError::NotFound { .. }) => Ok(None),
-            Err(error) => Err(error),
+            Err(error) => {
+                if matches!(
+                    error,
+                    ProviderError::Forbidden { .. } | ProviderError::BadRequest { .. }
+                ) {
+                    // Fork: the path and the search text, never a secret
+                    // (Deezer's API is keyless).
+                    let q = query
+                        .iter()
+                        .find(|(key, _)| *key == "q")
+                        .map_or("", |(_, value)| *value);
+                    tracing::warn!(
+                        path = %format!("/{}", segments.join("/")),
+                        q,
+                        %error,
+                        "deezer refused a request"
+                    );
+                }
+                Err(error)
+            }
         }
     }
 
@@ -891,6 +915,49 @@ impl PreviewClient {
             Ok(tracks) if !tracks.is_empty() => (tracks, Some(PreviewProvider::Itunes)),
             _ => (Vec::new(), None),
         }
+    }
+}
+
+#[cfg(test)]
+mod fork_deezer_tests {
+    use super::*;
+    use crate::preview::catalog::search_safe;
+
+    fn classified(status: u16, body: &str) -> Result<(), ProviderError> {
+        let reply = Reply::for_test(DEEZER, status, body);
+        classify(&Answer {
+            reply: &reply,
+            now_unix: 0,
+        })
+    }
+
+    #[test]
+    fn deezer_error_codes_are_sorted() {
+        let quota = r#"{"error":{"code":4,"type":"Exception","message":"Quota limit exceeded"}}"#;
+        assert!(matches!(
+            classified(200, quota),
+            Err(ProviderError::RateLimited { .. })
+        ));
+        assert!(matches!(
+            classified(200, r#"{"error":{"code":800,"message":"no data"}}"#),
+            Err(ProviderError::NotFound { .. })
+        ));
+        assert!(matches!(
+            classified(200, r#"{"error":{"code":600,"message":"Invalid query"}}"#),
+            Err(ProviderError::BadRequest { status: 200, .. })
+        ));
+        assert!(matches!(
+            classified(403, "<HTML>Access Denied</HTML>"),
+            Err(ProviderError::Forbidden { .. })
+        ));
+        assert!(classified(200, r#"{"data":[]}"#).is_ok());
+    }
+
+    /// Deezer's edge refuses `(001)` in a search; brackets go.
+    #[test]
+    fn search_text_drops_brackets_and_quotes() {
+        assert_eq!(search_safe(r#"No Sleep (001) "x""#), "No Sleep  001   x ");
+        assert!(!search_safe("Bailando (1)").contains(['(', ')']));
     }
 }
 

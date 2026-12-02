@@ -226,6 +226,14 @@ fn mount(m: Mount<'_>) -> Mount<'_> {
             )
         })
         .area(droppedneedle_media::routes(), |state| state.media.clone())
+        .area(
+            droppedneedle_acquire::playlist_import::http::routes(),
+            |state| state.acquire.playlist_import.clone(),
+        )
+        .area(
+            droppedneedle_acquire::bulk_requests::http::routes(),
+            |state| state.acquire.bulk_requests.clone(),
+        )
         .area(droppedneedle_compat::user_settings::routes(), |state| {
             state.compat.user_settings()
         })
@@ -271,10 +279,6 @@ fn mount(m: Mount<'_>) -> Mount<'_> {
         .area(
             droppedneedle_acquire::playlist_requests::http::routes(),
             |state| state.acquire.playlist_requests.clone(),
-        )
-        .area(
-            droppedneedle_acquire::spotify_sync::http::routes(),
-            |state| state.acquire.spotify_sync.clone(),
         )
         .area(droppedneedle_acquire::follows::routes(), |state| {
             state.acquire.requests.follows.clone()

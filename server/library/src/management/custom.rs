@@ -20,9 +20,13 @@ pub const CUSTOM_PREFIX: &str = "custom:";
 /// the local album id; they are never written to a file.
 pub const LOCAL_PREFIX: &str = "local:";
 
-/// True for a release built from a custom edition manifest.
+/// True for a release built from a custom edition manifest, or (fork)
+/// the stand-in release of an accepted Deezer match: either has no
+/// MusicBrainz release behind it, and its tracks are keyed by library
+/// track id.
 pub fn is_custom(release: &Release) -> bool {
     release.id.starts_with(CUSTOM_PREFIX)
+        || crate::provider_match::edition::is_edition_id(&release.id)
 }
 
 /// True for a synthetic release built from an unmatched album's indexed local tags.
@@ -143,6 +147,7 @@ pub fn local_release(conn: &Connection, album_id: &str) -> rusqlite::Result<Opti
                 .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
                 .map(|seconds| (seconds * 1000.0).round() as u64),
             isrcs: Vec::new(),
+            links: Vec::new(),
             genres: row
                 .genre
                 .as_deref()
@@ -278,6 +283,7 @@ pub fn active(conn: &Connection, album_id: &str) -> rusqlite::Result<Option<Rele
                 })
                 .into_iter()
                 .collect(),
+            links: Vec::new(),
         });
     }
     // The manifest must still be exactly the album's files.

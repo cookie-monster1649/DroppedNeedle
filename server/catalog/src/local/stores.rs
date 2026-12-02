@@ -220,6 +220,8 @@ pub struct AlbumRecord {
     /// True when the match is a guess its files' tags contradict
     /// (`NAMED_GROUP_DIFFERS`): it owns no group through that guess.
     pub guess_contradicted: bool,
+    /// Fork: true when the album has an accepted Deezer match.
+    pub provider_linked: bool,
     /// Streamable track count.
     pub track_count: u64,
     /// Summed streamable-track duration, seconds.
@@ -259,6 +261,8 @@ pub struct AlbumPageState {
     pub pending_review_id: Option<String>,
     /// True when rescans keep this album's track grouping fixed.
     pub grouping_locked: bool,
+    /// Fork: the Spotify album most of its tracks came from, if any.
+    pub spotify_album_id: Option<String>,
     /// True when the album has no indexed files and nothing holds it back from
     /// being forgotten.
     pub can_forget: bool,
@@ -292,6 +296,8 @@ pub struct ArtistRecord {
     pub artist_mbid: Option<String>,
     /// True when an identity row exists.
     pub linked: bool,
+    /// Fork: true when the artist is known on Deezer.
+    pub provider_linked: bool,
     /// Albums led as album artist.
     pub album_count: u64,
     /// Streamable tracks credited.

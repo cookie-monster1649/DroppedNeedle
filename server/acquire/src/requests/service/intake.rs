@@ -11,12 +11,13 @@ use crate::requests::batches::BatchFiling;
 use crate::requests::batches::models::BatchOutcome;
 use crate::requests::batches::store::{BatchWrite, NewBatch};
 use crate::requests::error::RequestsError;
+use crate::requests::identities::{WantIdentity, WantIdentityProvider};
 use crate::requests::ledger::{
-    BeginOutcome, RequestRecord, RequestStatus, meaningful_name, validate_mbid,
+    BeginOutcome, RequestRecord, RequestStatus, meaningful_name, validate_mbid, want_key,
 };
 use crate::requests::models::{
     AlbumIntake, BatchIntake, BatchIntakeResponse, BatchIntakeStatus, IntakeResponse, RequestKind,
-    TrackIntake, TrackIntakeResponse, WaitingReason,
+    TrackIntake, TrackIntakeResponse, WaitingReason, WantIntake, WantIntakeResponse,
 };
 use crate::requests::quota::QuotaLedger;
 use crate::requests::sqlite::read;
@@ -25,8 +26,21 @@ use droppedneedle_catalog::discover::record::MadeFrom;
 use droppedneedle_kernel::events::{AutoDownloadEnqueued, UserNotice};
 use droppedneedle_library::identity::reads::recording_held;
 
+/// The stored fields of one track ask, after validation.
+struct TrackFields {
+    artist_name: String,
+    album_title: String,
+    artist_mbid: Option<String>,
+    release_mbid: Option<String>,
+    track_title: String,
+    duration_seconds: Option<i64>,
+    release_group_mbid: Option<String>,
+}
+
 /// Batch row cap.
 const BATCH_MAX_ITEMS: usize = 500;
+/// Fork: how long one batch spends checking stand-in albums at MusicBrainz.
+const BATCH_CHECK_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long a pending row may go without a task before the waiting pass
 /// takes it for one that lost its dispatch.
@@ -453,7 +467,11 @@ impl RequestsService {
         granted: bool,
     ) -> Result<IntakeResponse, RequestsError> {
         let role = principal.role();
-        let mbid = validate_mbid(&body.musicbrainz_id)?;
+        let submitted = validate_mbid(&body.musicbrainz_id)?;
+        // Fork: a stand-in album MusicBrainz knows is asked for as its
+        // MusicBrainz group, linked to the stand-in.
+        let mbid = self.musicbrainz_for(&submitted).await;
+        let redirected = !mbid.eq_ignore_ascii_case(&submitted);
         let now = self.now_epoch();
         // Intake treats the submitted id as canonical and
         // requires real names up front.
@@ -490,7 +508,11 @@ impl RequestsService {
             .as_deref()
             .map(validate_mbid)
             .transpose()?
-            .map(|release| release.to_lowercase());
+            .map(|release| release.to_lowercase())
+            // Fork: a stand-in edition is no edition of the MusicBrainz group.
+            .filter(|release| {
+                !(redirected && droppedneedle_providers::virtual_ids::is_virtual(release))
+            });
         if let Some(existing) = self.store.get(RequestKind::Album, &mbid).await?
             && (existing.status.is_active() || existing.status == RequestStatus::Cancelling)
         {
@@ -579,27 +601,6 @@ impl RequestsService {
         principal: &Principal,
         body: &TrackIntake,
     ) -> Result<TrackIntakeResponse, RequestsError> {
-        self.intake_track(principal, body, false).await
-    }
-
-    /// Ask for one exact recording under a standing grant (a synced
-    /// playlist's approved requests): no per-request approval wait, quotas
-    /// and storage still apply.
-    pub async fn request_track_granted(
-        &self,
-        principal: &Principal,
-        body: &TrackIntake,
-    ) -> Result<TrackIntakeResponse, RequestsError> {
-        self.intake_track(principal, body, true).await
-    }
-
-    async fn intake_track(
-        &self,
-        principal: &Principal,
-        body: &TrackIntake,
-        granted: bool,
-    ) -> Result<TrackIntakeResponse, RequestsError> {
-        let role = principal.role();
         let mbid = validate_mbid(&body.recording_mbid)?;
         if let Some(rg) = body.release_group_mbid.as_deref() {
             validate_mbid(rg)?;
@@ -619,15 +620,119 @@ impl RequestsService {
         })?;
         let album_title = meaningful_name(body.album_title.as_deref())
             .unwrap_or_else(|| "Single track".to_owned());
+        let fields = TrackFields {
+            artist_name,
+            album_title,
+            artist_mbid: body.artist_mbid.clone(),
+            release_mbid: body.release_mbid.clone(),
+            track_title,
+            duration_seconds: body.duration_seconds,
+            release_group_mbid: body.release_group_mbid.clone(),
+        };
+        self.track_intake(principal, &mbid.to_lowercase(), fields)
+            .await
+    }
+
+    /// Ask for one track by name alone: no recording MBID, so the download
+    /// searches by artist and title, and what it finds waits in review to
+    /// be placed. The key is derived from artist and title, so asking twice
+    /// joins the first ask.
+    pub async fn request_want(
+        &self,
+        principal: &Principal,
+        body: &WantIntake,
+    ) -> Result<WantIntakeResponse, RequestsError> {
+        let artist_name = meaningful_name(Some(body.artist_name.as_str())).ok_or_else(|| {
+            RequestsError::InvalidInput {
+                message: "Artist is required".to_owned(),
+            }
+        })?;
+        let track_title = meaningful_name(Some(body.track_title.as_str())).ok_or_else(|| {
+            RequestsError::InvalidInput {
+                message: "Track title is required".to_owned(),
+            }
+        })?;
+        let album_title = meaningful_name(body.album_title.as_deref())
+            .unwrap_or_else(|| "Single track".to_owned());
+        let mut identities = Vec::new();
+        for (provider, raw) in [
+            (WantIdentityProvider::Isrc, body.isrc.as_deref()),
+            (
+                WantIdentityProvider::Spotify,
+                body.spotify_track_id.as_deref(),
+            ),
+        ] {
+            let Some(raw) = raw.filter(|raw| !raw.trim().is_empty()) else {
+                continue;
+            };
+            let external_id =
+                provider
+                    .normalize(raw)
+                    .ok_or_else(|| RequestsError::InvalidInput {
+                        message: format!("Not a valid {} id", provider.as_str()),
+                    })?;
+            identities.push(WantIdentity {
+                provider,
+                external_id,
+            });
+        }
+        let key = want_key(&artist_name, &track_title);
+        // Kept first: identities are facts about the song, whatever becomes
+        // of this ask (approval, quota), and a repeat ask adds to them.
+        self.store
+            .add_want_identities(&key, identities, self.now_epoch())
+            .await?;
+        // Fork: the album position rides beside the identities, a fact
+        // about the song on that album whatever becomes of this ask.
+        if let Some(track_number) = body.track_number.filter(|number| *number > 0)
+            && album_title != "Single track"
+        {
+            let disc_number = body.disc_number.filter(|disc| *disc > 0).unwrap_or(1);
+            self.store
+                .set_want_position(
+                    &key,
+                    &album_title,
+                    disc_number,
+                    track_number,
+                    self.now_epoch(),
+                )
+                .await?;
+        }
+        let fields = TrackFields {
+            artist_name,
+            album_title,
+            artist_mbid: None,
+            release_mbid: None,
+            track_title,
+            duration_seconds: body.duration_seconds.filter(|seconds| *seconds > 0),
+            release_group_mbid: None,
+        };
+        let response = self.track_intake(principal, &key, fields).await?;
+        Ok(WantIntakeResponse {
+            key,
+            status: response.status,
+            task_id: response.task_id,
+        })
+    }
+
+    /// The ledger and dispatch half of a track ask, keyed on a recording
+    /// MBID or a want key.
+    async fn track_intake(
+        &self,
+        principal: &Principal,
+        mbid: &str,
+        fields: TrackFields,
+    ) -> Result<TrackIntakeResponse, RequestsError> {
+        let role = principal.role();
         let now = self.now_epoch();
 
-        if let Some(existing) = self.store.get(RequestKind::Track, &mbid).await?
+        if let Some(existing) = self.store.get(RequestKind::Track, mbid).await?
             && (existing.status.is_active() || existing.status == RequestStatus::Cancelling)
         {
             self.store
                 .attach_requester(
                     RequestKind::Track,
-                    &mbid,
+                    mbid,
                     principal.user_id(),
                     Some(principal.username_display().to_owned()),
                     now,
@@ -635,8 +740,24 @@ impl RequestsService {
                 .await?;
             return Ok(track_duplicate(&existing));
         }
-        if self.library_holds(&mbid).await? {
+        if self.library_holds(mbid).await? {
             return Err(RequestsError::AlreadyInLibrary);
+        }
+
+        // Fork: a song the library already holds, in any edition, is
+        // answered as in, never searched for again.
+        if crate::edition::library_holds_song(
+            self.library.db(),
+            &fields.artist_name,
+            &fields.track_title,
+        )
+        .await
+        .map_err(|error| RequestsError::internal(&error))?
+        {
+            return Ok(TrackIntakeResponse {
+                status: RequestStatus::Imported,
+                task_id: None,
+            });
         }
 
         let gate = self.quota.request_gate(principal.user_id(), role, 1)?;
@@ -644,18 +765,18 @@ impl RequestsService {
             .check_storage_admission(principal.user_id(), role, DispatchOrigin::User)
             .await?;
 
-        let needs_approval = !granted && !auto_approves(role);
+        let needs_approval = !auto_approves(role);
         let record = RequestRecord {
-            artist_name,
-            album_title,
-            artist_mbid: body.artist_mbid.clone(),
-            release_mbid: body.release_mbid.clone(),
-            track_title: Some(track_title),
-            duration_seconds: body.duration_seconds,
-            track_release_group_mbid: body.release_group_mbid.clone(),
+            artist_name: fields.artist_name,
+            album_title: fields.album_title,
+            artist_mbid: fields.artist_mbid,
+            release_mbid: fields.release_mbid,
+            track_title: Some(fields.track_title),
+            duration_seconds: fields.duration_seconds,
+            track_release_group_mbid: fields.release_group_mbid,
             ..fresh_record(
                 RequestKind::Track,
-                mbid.to_lowercase(),
+                mbid.to_owned(),
                 principal,
                 DispatchOrigin::User,
                 status_for_role(needs_approval),
@@ -674,7 +795,7 @@ impl RequestsService {
                 self.store
                     .attach_requester(
                         RequestKind::Track,
-                        &mbid,
+                        mbid,
                         principal.user_id(),
                         Some(principal.username_display().to_owned()),
                         now,
@@ -751,10 +872,23 @@ impl RequestsService {
         // skipped.
         let mut seen_canonical = std::collections::HashSet::new();
         let mut normalized = Vec::new();
+        // Fork: stand-in albums are checked at MusicBrainz first, within a
+        // budget so a long batch is never held up; the rest go as they are.
+        let checks_until = std::time::Instant::now() + BATCH_CHECK_BUDGET;
         for item in raw_items {
             let Ok(mbid) = validate_mbid(&item.musicbrainz_id) else {
                 duplicate_count = duplicate_count.saturating_add(1);
                 continue;
+            };
+            let mbid = if std::time::Instant::now() < checks_until {
+                self.musicbrainz_for(&mbid).await
+            } else {
+                crate::stand_ins::musicbrainz_for(
+                    &self.library,
+                    &crate::stand_ins::LinkedOnly,
+                    &mbid,
+                )
+                .await
             };
             if seen_canonical.insert(mbid.to_lowercase()) {
                 normalized.push((mbid, item));

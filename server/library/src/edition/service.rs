@@ -40,6 +40,16 @@ impl Operations {
         })
     }
 
+    /// Fork: what tidying these albums (one Duplicates group) does. Blocking.
+    pub fn tidy_plan(
+        &self,
+        album_ids: Vec<String>,
+    ) -> Result<Option<crate::edition::tidy::DuplicateGroup>, OperationError> {
+        self.db.read_blocking("operations.tidy_plan", move |conn| {
+            Ok::<_, OperationError>(crate::edition::tidy::tidy_plan(conn, &album_ids)?)
+        })
+    }
+
     /// One page of the albums whose match waits for a person. Blocking.
     pub fn waiting_albums(
         &self,

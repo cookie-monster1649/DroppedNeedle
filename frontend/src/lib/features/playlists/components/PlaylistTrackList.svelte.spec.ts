@@ -96,52 +96,6 @@ beforeEach(() => {
 });
 
 describe('missing songs on a playlist', () => {
-	it('shows what each missing song waits for and asks for a requestable album', async () => {
-		const api = fakeApi({
-			'GET /api/v3/playlists/{playlist_id}/request-state': STATE,
-			'POST /api/v3/playlists/{playlist_id}/request-missing': {
-				batch_id: null,
-				requested: 1,
-				in_library: 0,
-				already_requested: 0,
-				rejected_before: 0,
-				over_cap: 0,
-				over_quota: 0,
-				needs_approval: true
-			}
-		});
-		await renderWithQuery(PlaylistTrackList, {
-			playlist: playlist(),
-			ontrackchange: () => {},
-			canRequest: true
-		});
-
-		await expect.element(page.getByText('Awaiting approval')).toBeVisible();
-		await expect.element(page.getByText('No album found yet')).toBeVisible();
-		await expect.element(page.getByText('Downloading')).not.toBeInTheDocument();
-
-		await page.getByLabelText('More actions for Salt Road').click();
-		await expect
-			.element(page.getByRole('menuitem', { name: 'Request album' }))
-			.not.toBeInTheDocument();
-		await page.getByLabelText('More actions for Salt Road').click();
-
-		await page.getByLabelText('More actions for Paper Lanterns').click();
-		await expect
-			.element(page.getByRole('menuitem', { name: 'Request just this song' }))
-			.toBeVisible();
-		await page.getByRole('menuitem', { name: 'Request album' }).click();
-
-		await expect
-			.poll(() => api.calls('POST /api/v3/playlists/{playlist_id}/request-missing').length)
-			.toBe(1);
-		const [call] = api.calls('POST /api/v3/playlists/{playlist_id}/request-missing');
-		expect(call?.params).toEqual({ playlist_id: 'pl-1' });
-		const body = call?.body as { idempotency_key: string; entry_id: string };
-		expect(body.entry_id).toBe('e1');
-		expect(body.idempotency_key).toMatch(/^[0-9a-f-]{36}$/);
-	});
-
 	it('shows a viewer no states and no request actions', async () => {
 		const api = fakeApi({ 'GET /api/v3/playlists/{playlist_id}/request-state': STATE });
 		await renderWithQuery(PlaylistTrackList, {
@@ -159,53 +113,6 @@ describe('missing songs on a playlist', () => {
 		expect(api.calls('GET /api/v3/playlists/{playlist_id}/request-state')).toEqual([]);
 	});
 
-	it('says where Spotify lists a moved song and lets only the owner keep it there', async () => {
-		const moved: RouteData<'GET /api/v3/playlists/{playlist_id}/request-state'> = {
-			...STATE,
-			entries: [{ entry_id: 'e1', state: 'queued', listed_on: 'Pop Classics' }]
-		};
-		const api = fakeApi({
-			'GET /api/v3/playlists/{playlist_id}/request-state': moved,
-			'POST /api/v3/playlists/{playlist_id}/tracks/{track_id}/spotify-album': {
-				album_id: null,
-				cancelled: true
-			}
-		});
-		const shown = await renderWithQuery(PlaylistTrackList, {
-			playlist: playlist(),
-			ontrackchange: () => {},
-			canRequest: true
-		});
-
-		await expect.element(page.getByText('Queued')).toBeVisible();
-		await expect.element(page.getByText('Spotify lists it on Pop Classics').first()).toBeVisible();
-		await page.getByLabelText('More actions for Paper Lanterns').click();
-		await expect
-			.element(page.getByRole('menuitem', { name: "Use Spotify's album" }))
-			.not.toBeInTheDocument();
-		await page.getByLabelText('More actions for Paper Lanterns').click();
-		shown.unmount();
-
-		await renderWithQuery(PlaylistTrackList, {
-			playlist: playlist(),
-			ontrackchange: () => {},
-			canRequest: true,
-			isOwner: true
-		});
-		await page.getByLabelText('More actions for Paper Lanterns').click();
-		await page.getByRole('menuitem', { name: "Use Spotify's album" }).click();
-
-		await expect
-			.poll(
-				() =>
-					api.calls('POST /api/v3/playlists/{playlist_id}/tracks/{track_id}/spotify-album')[0]
-						?.params
-			)
-			.toEqual({ playlist_id: 'pl-1', track_id: 'e1' });
-	});
-});
-
-describe("a playlist song's source", () => {
 	it('shows Local, with nothing to switch to, on a song linked to the library', async () => {
 		fakeApi({});
 		const linked = track('e5', 'Night Drive', {

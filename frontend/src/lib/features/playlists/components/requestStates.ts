@@ -1,5 +1,4 @@
 import type {
-	ImportFailureReasonV3,
 	PlaylistEntryStateV3,
 	PlaylistRequestStateV3
 } from '$lib/features/playlists/queries/PlaylistV3Queries.svelte';
@@ -20,22 +19,13 @@ export const ENTRY_CHIPS: Record<PlaylistEntryStateV3, { label: string; tone: To
 	queued: { label: 'Queued', tone: 'neutral' }
 };
 
-/** The one line a failed Spotify import shows, by why it failed. */
-export const IMPORT_FAILURES: Record<ImportFailureReasonV3, string> = {
-	not_linked: 'The Spotify import failed: link Spotify again in your profile.',
-	unavailable: "The Spotify import failed: Spotify didn't answer.",
-	forbidden:
-		'The Spotify import failed: Spotify only lets this server read playlists you own or have joined.',
-	rate_limited: 'The Spotify import failed: Spotify is limiting requests.',
-	save_failed: "The Spotify import failed: the playlist couldn't be saved.",
-	other: "The Spotify import didn't finish."
-};
-
 /** The line the Spotify import shows while it runs or after it failed. */
 export function importLine(state: PlaylistRequestStateV3 | undefined): string | null {
 	const job = state?.import;
 	if (!job) return null;
-	return job.state === 'running' ? 'Importing from Spotify...' : IMPORT_FAILURES[job.reason];
+	return job.state === 'running'
+		? 'Importing from Spotify...'
+		: `The Spotify import failed: ${job.message}.`;
 }
 
 const albums = (n: number) => `${n} ${n === 1 ? 'album' : 'albums'}`;

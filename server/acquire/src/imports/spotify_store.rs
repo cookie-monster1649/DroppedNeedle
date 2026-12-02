@@ -27,9 +27,7 @@ use droppedneedle_auth::sqlite::UserConnections;
 use droppedneedle_auth::times::{parse_iso, to_iso};
 use droppedneedle_catalog::collections::db::StoreError;
 use droppedneedle_catalog::collections::store::PlaylistStore;
-use droppedneedle_catalog::collections::store::playlists::{
-    CoverImage, NewEntry, SourceEntry, Written,
-};
+use droppedneedle_catalog::collections::store::playlists::{CoverImage, NewEntry, Written};
 use droppedneedle_kernel::clock::Clock;
 use droppedneedle_kernel::db::DbError;
 use droppedneedle_kernel::runtime_config::crypto::Crypto;
@@ -120,10 +118,9 @@ struct LinkDocument {
     username: String,
     #[serde(default)]
     spotify_user_id: String,
-    /// The scopes Spotify granted; absent on links made before they were
-    /// kept.
+    /// Fork: the granted scopes.
     #[serde(default)]
-    scopes: String,
+    scope: String,
 }
 
 impl From<&SpotifyConnection> for LinkDocument {
@@ -134,7 +131,7 @@ impl From<&SpotifyConnection> for LinkDocument {
             expires_at: to_iso(link.expires_at_unix),
             username: link.username.clone(),
             spotify_user_id: link.spotify_user_id.clone(),
-            scopes: link.scopes.clone(),
+            scope: link.scope.clone(),
         }
     }
 }
@@ -157,6 +154,11 @@ impl SqliteSpotifyLinks {
     /// The platform clock the links are stamped with.
     pub fn clock(&self) -> &Arc<dyn Clock> {
         self.db.clock()
+    }
+
+    /// Fork: the database the links live in, for the listing cache.
+    pub fn db(&self) -> &AcquireDb {
+        &self.db
     }
 
     fn seal(&self, link: &SpotifyConnection) -> Result<String, String> {
@@ -238,16 +240,28 @@ impl SqliteSpotifyLinks {
             expires_at_unix: parse_iso(&document.expires_at).unwrap_or(0),
             username: document.username,
             spotify_user_id: document.spotify_user_id,
-            scopes: document.scopes,
+            scope: document.scope,
         }))
     }
 
     /// Drop one user's link. Answers whether a link was there.
+    /// Fork: the playlists listed for it are forgotten too, so another
+    /// account linked next never shows them.
     pub async fn remove(&self, user_id: &str) -> Result<bool, String> {
-        self.writes
+        let removed = self
+            .writes
             .delete(user_id, SERVICE)
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        let user = user_id.to_owned();
+        self.db
+            .write("spotify.listed.forget_all", move |tx| {
+                tx.execute(sql::FORGET_ALL_LISTED.text(), params![user])?;
+                Ok(())
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(removed)
     }
 }
 
@@ -322,21 +336,20 @@ impl CollectionsPlaylistBridge {
     }
 
     /// Replace every row on one of the user's playlists with `tracks`, in
-    /// order, and keep which Spotify song each row is, in one transaction:
-    /// a failed write keeps the rows the playlist had. Then link the rows
-    /// whose album the library owns, or whose exact recording it holds on
-    /// proof.
+    /// order, in one transaction: a failed write keeps the rows the
+    /// playlist had. Then link the rows whose album the library owns.
     pub async fn replace_tracks(
         &self,
         user_id: &str,
         playlist_id: &str,
         tracks: &[ImportedTrack],
     ) -> Result<(), SpotifyError> {
-        let songs = tracks.iter().map(source_entry).collect();
+        let entries = tracks.iter().map(entry_for).collect();
         match self
             .playlists
             .owned_by(user_id)
-            .replace_from_source(playlist_id, songs)
+            .songs()
+            .replace_entries(playlist_id, entries)
             .await
             .map_err(|error| match error {
                 StoreError::Busy(_) => SpotifyError::Busy,
@@ -352,12 +365,54 @@ impl CollectionsPlaylistBridge {
                 {
                     tracing::warn!(%error, "imported playlist not linked to the library");
                 }
+                // Fork: rows upstream's linker leaves unlinked (no album,
+                // name-only) get the fork's name linker now rather than on
+                // its next pass. Best effort: the loop catches up.
+                if let Err(error) = self.playlists.link_library().await {
+                    tracing::warn!(%error, "imported playlist not name-linked to the library yet");
+                }
                 Ok(())
             }
             Written::Missing => Err(SpotifyError::Store(format!(
                 "playlist {playlist_id} is gone"
             ))),
         }
+    }
+
+    /// Fork: the entries of one of the user's playlists, in order.
+    pub async fn entries(
+        &self,
+        user_id: &str,
+        playlist_id: &str,
+    ) -> Result<Vec<droppedneedle_catalog::collections::models::PlaylistTrack>, SpotifyError> {
+        self.playlists
+            .owned_by(user_id)
+            .tracks(playlist_id)
+            .await
+            .map_err(|error| match error {
+                StoreError::Busy(_) => SpotifyError::Busy,
+                other => SpotifyError::Store(other.to_string()),
+            })
+    }
+
+    /// Fork: the Spotify album id of each entry of `playlist_id` that has
+    /// one, by entry id.
+    pub async fn entry_spotify_albums(
+        &self,
+        playlist_id: &str,
+    ) -> Result<std::collections::HashMap<String, String>, SpotifyError> {
+        let playlist_id = playlist_id.to_owned();
+        self.db
+            .db()
+            .read("spotify.entry_albums", move |conn| {
+                let mut statement = conn.prepare_cached(sql::ENTRY_SPOTIFY_ALBUMS.text())?;
+                let rows = statement
+                    .query_map(params![playlist_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<std::collections::HashMap<String, String>>>()?;
+                Ok::<_, DbError>(rows)
+            })
+            .await
+            .map_err(|error| SpotifyError::Store(format!("entry albums: {error}")))
     }
 
     /// Store the picked provider image as the local cover. Answers false
@@ -396,15 +451,6 @@ impl CollectionsPlaylistBridge {
     }
 }
 
-/// One imported track as a playlist entry and the Spotify song it is.
-pub(crate) fn source_entry(track: &ImportedTrack) -> SourceEntry {
-    SourceEntry {
-        song_id: track.song_id.clone(),
-        album: track.album.clone(),
-        entry: entry_for(track),
-    }
-}
-
 /// One imported track as a playlist entry.
 fn entry_for(track: &ImportedTrack) -> NewEntry {
     NewEntry {
@@ -421,7 +467,10 @@ fn entry_for(track: &ImportedTrack) -> NewEntry {
             .disc_number
             .and_then(|number| i32::try_from(number).ok()),
         duration: track.duration.map(|secs| secs as f64),
+        recording_mbid: track.recording_mbid.clone(),
+        spotify_track_id: track.spotify_track_id.clone(),
         isrc: track.isrc.clone(),
+        spotify_album_id: track.spotify_album_id.clone(),
         ..NewEntry::default()
     }
 }

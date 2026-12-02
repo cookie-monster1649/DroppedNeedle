@@ -308,7 +308,9 @@ fn to_entry(input: &TrackInput) -> Result<NewEntry, CollectionsError> {
         plex_rating_key: input.plex_rating_key.clone(),
         library_file_id,
         recording_mbid: input.recording_mbid.as_deref().and_then(clean_recording),
+        spotify_track_id: None,
         isrc: None,
+        spotify_album_id: None,
     })
 }
 
@@ -340,7 +342,9 @@ fn kept_entry(entry: &import::ParsedEntry) -> NewEntry {
         plex_rating_key: None,
         library_file_id: None,
         recording_mbid: None,
+        spotify_track_id: None,
         isrc: entry.isrc.clone(),
+        spotify_album_id: None,
     }
 }
 
@@ -386,10 +390,12 @@ pub(in crate::collections) fn import_entry(track: &PlayerTrack) -> NewEntry {
         track_number: i32::try_from(track.track_number).ok(),
         disc_number: i32::try_from(track.disc_number).ok(),
         duration: track.duration_seconds,
+        spotify_track_id: None,
+        isrc: None,
+        spotify_album_id: None,
         plex_rating_key: None,
         library_file_id: Some(track.id.clone()),
         recording_mbid: track.recording_mbid.as_deref().and_then(clean_recording),
-        isrc: None,
     }
 }
 

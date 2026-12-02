@@ -1,5 +1,6 @@
 import {
 	albumGroupChanged,
+	artistLinkChanged,
 	albumHistoryChanged,
 	albumRemovalsChanged,
 	albumStatusChanged,
@@ -12,7 +13,9 @@ import {
 	editionPlansChanged,
 	type Effect,
 	favoritesChanged,
+	localChanged,
 	identityPreparationsChanged,
+	libraryCountsChanged,
 	playlistsChanged,
 	ratingsChanged,
 	repairsChanged
@@ -31,6 +34,7 @@ import { LibraryQueryKeyFactory } from '$lib/features/library/queries/LibraryQue
 import { queryClient } from '$lib/queries/QueryClient';
 import { PROVIDER } from '$lib/queries/persistedCache';
 import { authStore } from '$lib/stores/authStore.svelte';
+import { createUuid } from '$lib/utils/uuid';
 import { AlbumQueryKeyFactory } from '$lib/features/album/queries/AlbumQueryKeyFactory';
 
 // Choosing an edition is for curators; the list of a group's editions is
@@ -393,6 +397,88 @@ export const getWaitingAlbumsQuery = (
 		};
 	});
 
+// Fork: artists with no MusicBrainz link, for Check albums' Artists tab.
+export type ArtistSuggestion = components['schemas']['ArtistSuggestionView'];
+
+export const getArtistSuggestionsQuery = (getUserId: Getter<EditionUserId>) =>
+	createQuery(() => ({
+		queryKey: LibraryQueryKeyFactory.catalog.unconfirmed(getUserId(), 'artists'),
+		enabled: !!getUserId() && authStore.isTrusted,
+		queryFn: ({ signal }): Promise<components['schemas']['ArtistSuggestionsView']> =>
+			api.v3.GET(v3('/api/v3/library/artist-suggestions'), { signal })
+	}));
+
+// Fork: take an artist suggestion through the existing routes: link the
+// MusicBrainz artist, or merge into the suggested artist (preview, then
+// apply its token; admins), which keeps that artist's link.
+export function createTakeArtistSuggestionMutation() {
+	return createAppMutation(() => ({
+		mutationFn: async (item: ArtistSuggestion): Promise<void> => {
+			if (item.merge) {
+				const request = {
+					source_artist_ids: [item.artist_id],
+					surviving_artist_id: item.merge.artist_id,
+					expected_revisions: {
+						[item.artist_id]: item.artist_revision,
+						[item.merge.artist_id]: item.merge.artist_revision
+					},
+					provider_choice: 'retain_survivor' as const
+				};
+				const preview = await api.v3.POST(v3('/api/v3/library/artists/merge-preview'), request);
+				await api.v3.POST(v3('/api/v3/library/artists/merge'), {
+					...request,
+					preview_token: preview.preview_token,
+					idempotency_key: createUuid()
+				});
+				return;
+			}
+			if (!item.musicbrainz) return;
+			await api.v3.PUT(
+				v3('/api/v3/library/artists/{id}/musicbrainz-link', { path: { id: item.artist_id } }),
+				{
+					musicbrainz_artist_id: item.musicbrainz.musicbrainz_artist_id,
+					expected_revision: item.artist_revision
+				}
+			);
+		},
+		effects: (_d, item) => {
+			const userId = authStore.user?.id;
+			return [
+				catalogChanged(userId),
+				artistLinkChanged(userId, item.artist_id),
+				libraryCountsChanged(userId),
+				localChanged()
+			];
+		}
+	}));
+}
+
+// Fork: "Not it" on an artist suggestion; it is not offered again.
+export function createDeclineArtistSuggestionMutation() {
+	return createAppMutation(() => ({
+		mutationFn: (item: ArtistSuggestion): Promise<void> =>
+			api.v3.DELETE(
+				v3('/api/v3/library/artists/{id}/suggestion', { path: { id: item.artist_id } })
+			),
+		effects: () => [catalogChanged(authStore.user?.id)]
+	}));
+}
+
+// Fork: "Accept all exact-name best guesses" (admins): how many it covers,
+// then take them all. Names several MusicBrainz artists share are skipped.
+export type ExactGuesses = components['schemas']['ExactGuessesView'];
+
+export const countExactGuesses = (): Promise<ExactGuesses> =>
+	api.v3.GET(v3('/api/v3/library/artist-suggestions/exact-name'));
+
+export function createAcceptExactGuessesMutation() {
+	return createAppMutation(() => ({
+		mutationFn: (): Promise<ExactGuesses> =>
+			api.v3.POST(v3('/api/v3/library/artist-suggestions/exact-name')),
+		effects: () => [catalogChanged(authStore.user?.id)]
+	}));
+}
+
 type EditionTarget = { userId: EditionUserId; localId: string; rgMbid?: string };
 // The edition status's `identity_revision` the action was decided on.
 type GuardedEditionTarget = EditionTarget & { identityRevision: number };
@@ -492,6 +578,19 @@ export function createClearLooksWrongMutation() {
 				v3('/api/v3/library/albums/{album_id}/looks-wrong', { path: { album_id: localId } })
 			),
 		effects: (_d, variables) => editionScope(variables)
+	}));
+}
+
+// Fork: "Use this" or "Not it" on an album's best guess from Deezer. Using
+// it changes the album's cover, year and page, so the catalogue refreshes.
+export function createDecideProviderMatchMutation() {
+	return createAppMutation(() => ({
+		mutationFn: ({ localId, accept }: EditionTarget & { accept: boolean }) =>
+			api.v3.PUT(
+				v3('/api/v3/library/albums/{album_id}/provider-match', { path: { album_id: localId } }),
+				{ accept }
+			),
+		effects: (_d, variables) => heldEditionScope(variables)
 	}));
 }
 

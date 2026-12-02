@@ -78,6 +78,7 @@
 		"components/NoFilesBadge.svelte",
 		"components/edition/EditionPlate.svelte",
 		"components/edition/EditionSheet.svelte",
+		"components/edition/TagWritePreview.svelte",
 		"components/edition/editionCopy.ts",
 		"components/edition/editionSheetState.svelte.ts",
 		"queries/EditionQueries.svelte.ts",
@@ -187,7 +188,8 @@
 		"queries/SearchV3Queries.svelte.ts",
 		"queries/enrichment.ts",
 		"queries/types.ts",
-		"queries/unifiedSearchQuery.ts"
+		"queries/unifiedSearchQuery.ts",
+		"source/sourceBadge.ts"
 	],
 	"settings": [
 		"components/qualityTiers.ts",
@@ -198,6 +200,12 @@
 		"queries/plex.svelte.ts",
 		"queries/plugins/PluginSourceQueries.svelte.ts",
 		"queries/section-prefs.svelte.ts"
+	],
+	"spotify": [
+		"components/LikedSongsCard.svelte",
+		"components/SpotifyLibrarySection.svelte",
+		"queries/library.svelte.ts",
+		"state/spotifyLink.ts"
 	],
 	"upgrade": [],
 	"year": ["components/YearHomeTicket.svelte", "components/YearReviewCard.svelte"],

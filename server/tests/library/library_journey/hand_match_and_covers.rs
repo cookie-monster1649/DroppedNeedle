@@ -2382,6 +2382,7 @@ fn junk_release(
                     .expect("file facts");
                 ReleaseTrack {
                     isrcs: Vec::new(),
+                    links: Vec::new(),
                     genres: Vec::new(),
                     id: format!("a1b2c3d4-0000-4000-8000-0000000{tag}d00{index}"),
                     recording_id: format!("a1b2c3d4-0000-4000-8000-0000000{tag}e00{index}"),

@@ -17,7 +17,7 @@ use droppedneedle_acquire::dispatch::DispatchOrigin;
 use droppedneedle_acquire::downloads::journal::Journal;
 use droppedneedle_acquire::downloads::worker::run_startup_recovery;
 use droppedneedle_acquire::held::store::{
-    EntryOrigin, GroupKey, HeldRoot, HeldRows, NewEntry, NewFile,
+    EntryOrigin, FileState, GroupKey, HeldRoot, HeldRows, NewEntry, NewFile,
 };
 use droppedneedle_acquire::reason::Reason;
 use droppedneedle_providers::health::ServiceHealth;
@@ -419,7 +419,7 @@ fn auto_retry_sweep_honors_backoff_newest_wins_and_held_gate() {
 
     // A held track pauses auto-retry for its task, while its entry is open.
     let held = HeldRows::new(&conn);
-    let (entry, _) = held
+    let (entry, file_ids) = held
         .hold(
             &NewEntry {
                 user_id: Some("u1".to_owned()),
@@ -449,6 +449,27 @@ fn auto_retry_sweep_honors_backoff_newest_wins_and_held_gate() {
         held.ask_holds("orig-r1").unwrap(),
         "an entry being acted on is open"
     );
+
+    // A song whose held file was imported by hand is done: no retry.
+    conn.execute(
+        "UPDATE download_tasks SET download_type = 'track', recording_mbid = 'rec-r' WHERE id = 'orig-r1'",
+        [],
+    )
+    .unwrap();
+    let ids = |store: &DownloadStore| -> Vec<String> {
+        store
+            .list_retryable(6)
+            .unwrap()
+            .into_iter()
+            .map(|task| task.id)
+            .collect()
+    };
+    assert!(ids(&store).contains(&"orig-r1".to_owned()));
+    assert!(store.retry_anchor("orig-r1").unwrap().is_some());
+    held.resolve(entry, &[file_ids[0].unwrap()], FileState::Imported, 3)
+        .unwrap();
+    assert!(!ids(&store).contains(&"orig-r1".to_owned()));
+    assert!(store.retry_anchor("orig-r1").unwrap().is_none());
 
     // Retry spawns keep the original terminal and carry the generation.
     let spawn = plan_retry("orig-r1", TaskStatus::Failed, "retry", 1).unwrap();
@@ -1139,6 +1160,7 @@ fn portishead(
             .map(|(index, (recording, title))| ReleaseTrack {
                 isrcs: Vec::new(),
                 genres: Vec::new(),
+                links: Vec::new(),
                 id: format!("{}b{}{index}", &id[..id.len() - 3], &id[id.len() - 1..]),
                 recording_id: (*recording).to_owned(),
                 title: (*title).to_owned(),
@@ -1310,6 +1332,83 @@ impl HeldRig {
             _platform: platform,
             _scratch: scratch,
         }
+    }
+}
+
+/// Fork: once a download's request imports another copy in full, the
+/// copies it held earlier are discarded by the held list's loop, their
+/// held files removed. A request that imported only part of the album,
+/// whose import came before the hold, or whose import held a file of its
+/// own, keeps its copies for a person.
+#[tokio::test]
+async fn copies_held_before_their_request_imported_in_full_are_discarded() {
+    let rig = HeldRig::new(vec![held_release()]).await;
+    let tracks = held_release().tracks;
+    let (db, acquire, held_dir) = (&rig.db, &rig.acquire, &rig.held_dir);
+    for name in ["full.flac", "partial.flac", "earlier.flac", "same.flac"] {
+        held_copy(held_dir, name, "flac_full_02.flac", "Sour Times", 2);
+    }
+    let mut entries = Vec::new();
+    for (task, file) in [
+        ("t-full", "full.flac"),
+        ("t-partial", "partial.flac"),
+        ("t-earlier", "earlier.flac"),
+        ("t-same", "same.flac"),
+    ] {
+        entries.push(
+            seed_held(
+                db,
+                &format!("task:{task}"),
+                "held",
+                vec![(file, tracks[1].clone(), Reason::WeakMatch)],
+            )
+            .await,
+        );
+    }
+    db.write("test.decisions", |tx| {
+        for (task, file, outcome, missing, at, held) in [
+            ("t-full", "full.flac", "imported", "[]", 50, 0),
+            ("t-partial", "partial.flac", "imported", "[[1,2]]", 50, 0),
+            ("t-earlier", "earlier.flac", "imported", "[]", 5, 0),
+            ("t-same", "same.flac", "imported", "[]", 50, 1),
+        ] {
+            tx.execute(
+                "INSERT INTO download_tasks (id, user_id, release_group_mbid, artist_name, \
+                 album_title, created_at, updated_at) \
+                 VALUES (?1, 'u-ada', ?2, 'Portishead', 'Dummy', 1, 1)",
+                rusqlite::params![task, HELD_GROUP],
+            )?;
+            tx.execute(
+                "UPDATE acquire_held_files SET source_task_id = ?1, created_at = 10 WHERE path = ?2",
+                rusqlite::params![task, file],
+            )?;
+            tx.execute(
+                "INSERT INTO download_import_decisions (task_id, outcome, missing_positions, \
+                 decided_at, files_held) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![task, outcome, missing, at, held],
+            )?;
+        }
+        Ok(())
+    })
+    .await
+    .expect("tasks and decisions");
+
+    acquire.held.tend().await;
+
+    assert_eq!(held_file(db, "full.flac").0, "discarded");
+    assert!(
+        !held_dir.join("full.flac").exists(),
+        "its held copy is removed"
+    );
+    assert_eq!(retry_of(db, entries[0]).0, "resolved");
+    for (file, entry) in [
+        ("partial.flac", entries[1]),
+        ("earlier.flac", entries[2]),
+        ("same.flac", entries[3]),
+    ] {
+        assert_eq!(held_file(db, file).0, "held", "{file} waits for a person");
+        assert!(held_dir.join(file).is_file());
+        assert_eq!(retry_of(db, entry).0, "held");
     }
 }
 

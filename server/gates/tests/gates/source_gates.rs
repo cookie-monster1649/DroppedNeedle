@@ -302,6 +302,10 @@ const IDENTITY_RULES: &[Rule] = &[
                 "the read benchmarks seed their own database",
             ),
             place(
+                "acquire/src/stand_ins/tests.rs",
+                "a fork unit test seeds a library album the stand-in settle reads as owned",
+            ),
+            place(
                 "library/src/identify/sqlite/tests.rs",
                 "a unit test seeds two chosen matches that disagree, which the module refuses to write",
             ),
@@ -419,6 +423,10 @@ const IDENTITY_USES: &[(&str, &str)] = &[
         "offers the album to identification and reads its input revision",
     ),
     ("identify::models", "the identity rows' data types"),
+    (
+        "sources::links::linked",
+        "fork: follows a Deezer stand-in to the MusicBrainz group its files landed under; one read",
+    ),
     ("catalog_actions::ActionKind", "the audit row's kind"),
     ("catalog_actions::CatalogAction", "the audit row"),
     ("catalog_actions::record_action", "the audit row"),
@@ -427,6 +435,10 @@ const IDENTITY_USES: &[(&str, &str)] = &[
         "closes an album's pending reviews",
     ),
     ("matching::Release", "the stored release document's type"),
+    (
+        "matching::SourceLink",
+        "a release track's identity outside MusicBrainz, adopted as a source link (fork)",
+    ),
     (
         "accepted",
         "its own SQL definition, exported at the crate root for the areas above",
@@ -657,13 +669,19 @@ const MATCH_STATE_READS: IdentityRead = IdentityRead {
     sites: &[
         (
             "library/src/edition/sql.rs",
-            3,
-            "the albums waiting on a check and an album's edition view show the flag itself",
+            5,
+            "the albums waiting on a check and an album's edition view show the flag itself; \
+             fork: which Check albums tab an album is on reads its stored candidates",
         ),
         (
             "library/src/management/sql.rs",
             1,
             "tagging's match gate reads the flag's state and reason",
+        ),
+        (
+            "library/src/provider_match/sql.rs",
+            1,
+            "fork: the Deezer match loop looks only at albums nothing on MusicBrainz fits",
         ),
         (
             "library/src/identify/sql.rs",
@@ -826,13 +844,24 @@ fn identity_reads_go_through_their_definitions() {
 /// request or a loop starts and waits for, or that logs its own end.
 const SPAWN_PLACES: &[&str] = &["kernel/src/jobs/", "kernel/src/db/"];
 
+const YTDLP_PUMP: &str = "yt-dlp's stderr reader, bound to one fetch and joined by it";
+const MANUAL_FETCH: &str =
+    "a fork manual fetch a curator starts; bounded by its timeout, it records its own end";
 const AWAITED: &str = "blocking file or store work, awaited by the request or loop that runs it";
 const UPLOAD_CLEANUP: &str = "removes unused uploads when the request's guard drops";
 const DROP_IMPORT_STEP: &str = "blocking file work, awaited by the drop import that runs it";
 const DROP_IMPORT: &str = "a drop import a request starts; it logs its own end";
 const HELD_ACTION: &str = "a held action a request starts and waits for, run detached so a dropped request cannot leave its entry claimed";
 const MIX_REFRESH: &str = "a personal-mix refresh a request starts; it logs its own end";
+const SPOTIFY_LIBRARY: &str =
+    "a fork Spotify library sync a user starts; one per user and part, it records its own end";
+const SPOTIFY_LIBRARY_PAUSED: &str =
+    "a fork note that a Spotify rate limit refused \"Sync now\"; one small write, then it ends";
+const SPOTIFY_SYNC_ALL: &str =
+    "a fork \"Sync all now\" a user starts; one per user, it logs its own end";
 const SEARCH: &str = "an acquire search a request starts; it logs its own end";
+const PLAYLIST_IMPORT: &str =
+    "a fork playlist-folder import an admin starts; one at a time, it records its own end";
 const LIBRARY_CHECK: &str = "the library folder check, bounded by a timeout; one that hangs is left to end and none starts beside it";
 const WORKER_CHILD: &str = "a landing or review the download worker waits for";
 const REQUEST: &str = "blocking file or store work, awaited by the request that runs it";
@@ -882,6 +911,8 @@ const SPAWN_SITES: &[(&str, usize, &str)] = &[
     ("acquire/src/drop_import/mod.rs", 1, DROP_IMPORT),
     ("acquire/src/held/http.rs", 1, HELD_ACTION),
     ("acquire/src/held/service.rs", 9, AWAITED),
+    ("acquire/src/held/fetch.rs", 1, YTDLP_PUMP),
+    ("acquire/src/held/manual_http.rs", 1, MANUAL_FETCH),
     ("acquire/src/import_folder/mod.rs", 5, LOOP_STEP),
     ("acquire/src/intake/dispose.rs", 1, AWAITED),
     ("acquire/src/landing/hold.rs", 1, AWAITED),
@@ -890,6 +921,16 @@ const SPAWN_SITES: &[(&str, usize, &str)] = &[
     ("acquire/src/probes.rs", 4, AWAITED),
     ("acquire/src/requests/batches/mod.rs", 1, AWAITED),
     ("acquire/src/requests/mix.rs", 1, MIX_REFRESH),
+    ("acquire/src/imports/spotify_library.rs", 1, SPOTIFY_LIBRARY),
+    (
+        "acquire/src/imports/spotify_library.rs",
+        1,
+        SPOTIFY_LIBRARY_PAUSED,
+    ),
+    ("acquire/src/imports/spotify_sync.rs", 1, SPOTIFY_SYNC_ALL),
+    ("acquire/src/playlist_import/mod.rs", 9, AWAITED),
+    ("acquire/src/playlist_import/mod.rs", 1, PLAYLIST_IMPORT),
+    ("acquire/src/playlist_import/spotify_match.rs", 1, AWAITED),
     ("acquire/src/requests/service/edition.rs", 1, AWAITED),
     ("acquire/src/search_jobs/mod.rs", 1, SEARCH),
     ("acquire/src/setup_folders/mod.rs", 1, AWAITED),

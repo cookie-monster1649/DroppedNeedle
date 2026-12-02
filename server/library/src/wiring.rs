@@ -892,6 +892,10 @@ pub struct LibrarySetup {
     pub publishing: Publishing,
     /// Finished downloads brought into the library.
     pub imports: Imports,
+    /// Fork: Deezer's catalogue, for albums MusicBrainz does not know.
+    pub deezer: droppedneedle_providers::preview::PreviewClient,
+    /// Fork: MusicBrainz at background priority, for artist suggestions.
+    pub musicbrainz: droppedneedle_providers::musicbrainz::MusicBrainzView,
     /// Each track's measured loudness, and the loop's passes.
     pub loudness: Loudness,
     /// Each track's sound, the loop's passes and its status.
@@ -938,6 +942,10 @@ impl LibrarySetup {
             Arc::new(cached(RequestPriority::UserInitiated)),
         );
         let import_acoustid = providers.acoustid.clone();
+        let deezer = providers.previews.clone();
+        let musicbrainz = providers
+            .musicbrainz
+            .live(mb_source.clone(), RequestPriority::BackgroundSync);
         Self::assemble(
             platform,
             endpoints.identify,
@@ -946,9 +954,12 @@ impl LibrarySetup {
             ports,
             imports,
             import_acoustid,
+            deezer,
+            musicbrainz,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn assemble(
         platform: &droppedneedle_kernel::platform::Platform,
         make_providers: IdentifyFactory,
@@ -959,6 +970,8 @@ impl LibrarySetup {
             Arc<dyn super::identify::sources::ReleaseSource>,
         >,
         import_acoustid: droppedneedle_providers::acoustid::AcoustIdClient,
+        deezer: droppedneedle_providers::preview::PreviewClient,
+        musicbrainz: droppedneedle_providers::musicbrainz::MusicBrainzView,
     ) -> Result<Self, String> {
         let db = &platform.db;
         let settings =
@@ -1130,6 +1143,8 @@ impl LibrarySetup {
             identification,
             publishing,
             imports,
+            deezer,
+            musicbrainz,
             loudness,
             sound,
             recovery_defers: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -1156,6 +1171,10 @@ pub struct LibraryServices {
     pub management: Management,
     pub mutations: Mutations,
     pub contrib: Arc<ContributionService>,
+    /// Fork: albums' matches outside MusicBrainz.
+    pub provider_matches: crate::provider_match::ProviderMatches,
+    /// Fork: suggestions for artists with no MusicBrainz link.
+    pub artist_suggestions: crate::artist_match::ArtistSuggestions,
     pub loudness: Loudness,
     pub sound: SoundAnalysis,
 }
@@ -1163,6 +1182,14 @@ pub struct LibraryServices {
 impl LibraryServices {
     /// Build every service once over `setup`.
     pub fn build(setup: &LibrarySetup) -> Self {
+        // Fork: lookups of stand-in ids read the library's source data.
+        setup
+            .musicbrainz
+            .attach_virtual_source(Arc::new(crate::sources::LibrarySources::new(
+                setup.db.clone(),
+                setup.deezer.clone(),
+                setup.clock.clone(),
+            )));
         let operations = operations(setup);
         Self {
             repairs: Repairs::new(
@@ -1188,6 +1215,17 @@ impl LibraryServices {
             identification: setup.identification.clone(),
             publishing: setup.publishing.clone(),
             operations,
+            provider_matches: crate::provider_match::ProviderMatches::new(
+                setup.db.clone(),
+                setup.deezer.clone(),
+                setup.clock.clone(),
+            ),
+            artist_suggestions: crate::artist_match::ArtistSuggestions::new(
+                setup.db.clone(),
+                setup.deezer.clone(),
+                setup.musicbrainz.clone(),
+                setup.clock.clone(),
+            ),
             setup: setup.clone(),
         }
     }
@@ -1268,6 +1306,8 @@ substate!(
     management: Management,
     mutations: Mutations,
     contrib: Arc<ContributionService>,
+    provider_matches: crate::provider_match::ProviderMatches,
+    artist_suggestions: crate::artist_match::ArtistSuggestions,
     loudness: Loudness,
     sound: SoundAnalysis,
 );

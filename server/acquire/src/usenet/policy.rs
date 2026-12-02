@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use crate::landing::quality::{RecipeFit, names_format, recipe_fit};
 use crate::settings::{clamp_u32, clamp_u64};
-use droppedneedle_kernel::runtime_config::sections::{DownloadPolicy, QualityRecipeEntry};
+use droppedneedle_kernel::runtime_config::sections::{
+    DownloadPolicy, QualityRecipeEntry, recipe_within,
+};
 
 /// Words in a release title that name a format a recipe cannot list.
 const OTHER_FORMAT_WORDS: [&str; 7] = ["ogg", "vorbis", "opus", "aac", "m4a", "alac", "wav"];
@@ -145,6 +147,8 @@ pub struct UsenetPolicy {
     pub quality_recipe: Vec<QualityRecipeEntry>,
     /// Stop upgrading once the worst held track reaches this tier.
     pub quality_cutoff: QualityTier,
+    /// Fork: best tier an upgrade download may take.
+    pub upgrade_quality_max: QualityTier,
     /// Per-indexer HTTP call budget.
     pub indexer_timeout: Duration,
     /// NZB fetch + SABnzbd add budget.
@@ -170,6 +174,7 @@ impl Default for UsenetPolicy {
             quality_max: QualityTier::Mp3_320,
             quality_recipe: DownloadPolicy::default().quality_recipe,
             quality_cutoff: QualityTier::Lossless,
+            upgrade_quality_max: QualityTier::Lossless,
             indexer_timeout: Duration::from_secs(30),
             enqueue_timeout: Duration::from_secs(60),
             poll_timeout: Duration::from_secs(30),
@@ -205,12 +210,37 @@ impl UsenetPolicy {
             out.quality_cutoff = tier;
         }
         out.quality_recipe.clone_from(&policy.quality_recipe);
+        if let Some(tier) = QualityTier::parse(&policy.upgrade_quality_max) {
+            out.upgrade_quality_max = tier;
+        }
         out.retention_days = clamp_u32(policy.usenet_retention_days);
         out.max_size_mb = clamp_u64(policy.max_size_mb);
         out.stall_timeout =
             Duration::from_secs(clamp_u64(policy.download_stall_timeout_minutes).max(1) * 60);
         out.queued_timeout =
             Duration::from_secs(clamp_u64(policy.download_queued_timeout_minutes).max(1) * 60);
+        out
+    }
+
+    /// Fork: the policy one task works to. An upgrade drops every recipe
+    /// entry above `upgrade_quality_max` and lowers the band's ceiling to
+    /// match; any other task keeps the policy as saved.
+    #[must_use]
+    pub fn for_task(&self, upgrade: bool) -> Self {
+        let mut out = self.clone();
+        if upgrade && self.upgrade_quality_max < self.quality_max {
+            match recipe_within(&self.quality_recipe, self.upgrade_quality_max.key()) {
+                Some(recipe) => {
+                    out.quality_recipe = recipe;
+                    out.quality_max = self.upgrade_quality_max;
+                    out.quality_min = out.quality_min.min(out.quality_max);
+                }
+                None => tracing::warn!(
+                    cap = self.upgrade_quality_max.key(),
+                    "upgrade_quality_max leaves no recipe entry; using the full recipe"
+                ),
+            }
+        }
         out
     }
 

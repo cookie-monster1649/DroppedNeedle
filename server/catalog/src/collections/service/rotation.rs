@@ -139,7 +139,9 @@ impl CollectionsService<'_> {
                 plex_rating_key: track.plex_rating_key,
                 library_file_id: track.library_file_id,
                 recording_mbid: track.recording_mbid,
+                spotify_track_id: None,
                 isrc: None,
+                spotify_album_id: None,
             })
             .collect();
         let name = format!("{} ({})", row.name, short_date(self.state.db.now_ms()));

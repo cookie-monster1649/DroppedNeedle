@@ -112,7 +112,7 @@ const EXPECTED: Record<keyof typeof EFFECTS, Sweep[]> = {
 		key(U, 'me', 'scrobble-status')
 	],
 	sourcePlaylistsChanged: [key(U, 'source-playlists', 'job')],
-	spotifyPlaylistsChanged: [key(U, 'spotify', 'playlists')],
+	spotifyPlaylistsChanged: [key(U, 'spotify', 'playlists'), key(U, 'spotify', 'import-status')],
 	playlistSyncChanged: [
 		key(U, 'playlists', 'sync', 'job'),
 		key(U, 'playlists', 'request-state', 'job')

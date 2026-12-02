@@ -21,6 +21,8 @@ use crate::imports::handlers::ImportsDeps;
 /// Every `sql.rs` of this crate, one line each, for the schema test.
 pub fn statement_files() -> Vec<StatementFile> {
     vec![
+        // Fork: bulk playlist requests.
+        crate::bulk_requests::sql::registered(),
         crate::downloads::sql::registered(),
         crate::drop_import::sql::registered(),
         crate::flows::sql::registered(),
@@ -28,9 +30,14 @@ pub fn statement_files() -> Vec<StatementFile> {
         crate::held::sql::registered(),
         crate::imports::sql::registered(),
         crate::landing::sql::registered(),
+        // Fork: the playlist import's provider links.
+        crate::playlist_import::sql::registered(),
         crate::requests::sql::registered(),
+        // Fork: the source-album leftover sweep.
+        crate::requests::source_leftovers::sql::registered(),
         crate::search_jobs::sql::registered(),
-        crate::spotify_sync::sql::registered(),
+        // Fork: settling linked stand-in albums.
+        crate::stand_ins::sql::registered(),
         crate::test_support::sql::registered(),
     ]
 }

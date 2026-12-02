@@ -17,6 +17,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
+use super::explain::{self, Asked, HeldReasonSummary};
 use super::service::{
     Acted, BulkAction, HeldError, HeldService, imports_in_bulk, is_retry, rechecks,
     retries_by_itself,
@@ -59,9 +60,12 @@ pub enum HeldFileAction {
 /// The actions one held file offers. A file paired with no track offers
 /// no import: picking the album (Match) is the way forward. Import, Retry
 /// and "Use this file" are offered exactly for the files bulk Import takes.
-fn actions_for(file: &HeldFile) -> Vec<HeldFileAction> {
+fn actions_for(file: &HeldFile, want: bool) -> Vec<HeldFileAction> {
     let mut actions = Vec::new();
     match file.reason {
+        // Fork: a want's file goes in as tagged on a release made from the
+        // ask, so it imports with no pairing.
+        Reason::NoRelease if want => actions.push(HeldFileAction::Import),
         Reason::AlbumVersionOnly => actions.push(HeldFileAction::GetFromAlbum),
         Reason::VersionLowerQuality => actions.push(HeldFileAction::UseThisVersion),
         _ if !imports_in_bulk(file) => {}
@@ -77,14 +81,15 @@ fn actions_for(file: &HeldFile) -> Vec<HeldFileAction> {
 
 /// The reason a file is held, as one sentence. A file left in the import
 /// folder was never copied anywhere: it is still in the import folder.
-fn reason_text(file: &HeldFile) -> String {
-    let text = file.reason.message();
+fn reason_text(file: &HeldFile, asked: Asked<'_>) -> String {
+    // Fork: said from the file itself (`held::explain`).
+    let text = explain::file_text(file, asked);
     match file.root {
         HeldRoot::Import => text.replace(
             "The held file is still here.",
             "The file is still in the import folder.",
         ),
-        HeldRoot::Held | HeldRoot::Drop => text.to_owned(),
+        HeldRoot::Held | HeldRoot::Drop => text,
     }
 }
 
@@ -124,13 +129,24 @@ pub struct HeldFileResponse {
     pub actions: Vec<HeldFileAction>,
     /// When it was held, in milliseconds.
     pub created_at: i64,
+    /// Fork: the song the track download asked for, when it was one.
+    pub requested_title: Option<String>,
+    /// Fork: that song's length.
+    pub requested_duration_seconds: Option<f64>,
 }
 
 impl From<HeldFile> for HeldFileResponse {
     fn from(file: HeldFile) -> Self {
-        let reason_text = reason_text(&file);
+        Self::of(file, false, Asked::default())
+    }
+}
+
+impl HeldFileResponse {
+    fn of(file: HeldFile, want: bool, asked: Asked<'_>) -> Self {
+        let reason_text = reason_text(&file, asked);
+        let reason_action = explain::action_text(file.reason, asked);
         Self {
-            actions: actions_for(&file),
+            actions: actions_for(&file, want),
             id: file.id,
             original_name: file.original_name,
             release_mbid: file.pairing.release_mbid,
@@ -149,10 +165,12 @@ impl From<HeldFile> for HeldFileResponse {
             source_task_id: file.source_task_id,
             reason: file.reason,
             reason_text,
-            reason_action: file.reason.action().to_owned(),
+            reason_action,
             reason_kind: file.reason.kind(),
             reason_detail: file.reason_detail,
             created_at: file.created_at,
+            requested_title: file.requested_title,
+            requested_duration_seconds: file.requested_duration_seconds,
         }
     }
 }
@@ -183,13 +201,33 @@ pub struct HeldEntryResponse {
     /// The library album whose match a person should check before the
     /// better copy held here can go in: its "Check this album" target.
     pub check_album_id: Option<String>,
+    /// Fork: each reason the entry's files are held for, once, said for
+    /// all of them (the artists they claim, the quality they are).
+    pub reasons: Vec<HeldReasonSummary>,
     pub files: Vec<HeldFileResponse>,
 }
 
 impl From<Entry> for HeldEntryResponse {
     fn from(entry: Entry) -> Self {
         let retries = entry.files.iter().any(retries_by_itself);
+        let want = entry.origin == EntryOrigin::Download
+            && entry
+                .recording_mbid
+                .as_deref()
+                .is_some_and(crate::requests::ledger::is_want_key);
+        let asked = Asked {
+            artist: entry.artist_name.as_deref(),
+            album: entry.album_title.as_deref(),
+        };
+        let reasons = explain::summaries(&entry.files, asked);
+        let files = entry
+            .files
+            .iter()
+            .cloned()
+            .map(|file| HeldFileResponse::of(file, want, asked))
+            .collect();
         Self {
+            reasons,
             next_retry_at: entry.retry_at.filter(|_| retries),
             check_album_id: None,
             id: entry.id,
@@ -202,7 +240,7 @@ impl From<Entry> for HeldEntryResponse {
             album_title: entry.album_title,
             created_at: entry.created_at,
             expires_at: entry.expires_at,
-            files: entry.files.into_iter().map(Into::into).collect(),
+            files,
         }
     }
 }
@@ -711,13 +749,90 @@ pub async fn audio_handler(
 /// The held-list routes. Match is for curators; the rest for the entry's
 /// owner and admins, checked by the service.
 pub fn routes() -> Routes<Arc<HeldService>> {
-    Routes::new()
+    // Fork: manual import onto a still-hunting song (`manual_http`).
+    super::manual_http::add_routes(Routes::new())
         .user(routes!(list_handler))
         .user(routes!(recheck_all_handler))
         .user(routes!(bulk_handler))
         .user(routes!(import_handler))
         .curator(routes!(match_handler))
+        .user(routes!(spotify_candidates_handler))
+        .user(routes!(match_spotify_handler))
         .user(routes!(recheck_handler))
         .user(routes!(discard_handler))
         .user(routes!(audio_handler))
+}
+
+/// Fork: search the owner's Spotify playlist songs.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct SpotifyCandidatesQuery {
+    /// Words of the title or artist; the held file's title when left out.
+    pub q: Option<String>,
+}
+
+/// Fork: Spotify songs a held entry's files could be matched to.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SpotifyCandidatesResponse {
+    pub candidates: Vec<super::spotify_match::SpotifyCandidate>,
+}
+
+/// Fork: the Spotify song picked, and the files it takes (all when left out).
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct HeldSpotifyMatchRequest {
+    /// The playlist entry the song was read from.
+    pub entry_id: String,
+    #[serde(default)]
+    pub file_ids: Option<Vec<i64>>,
+}
+
+/// Fork: songs from the owner's playlists imported from Spotify that a held
+/// entry's files could be matched to.
+/// `GET /api/v3/held/{entry_id}/spotify-candidates`.
+#[utoipa::path(
+    get,
+    tag = "held",
+    path = "/api/v3/held/{entry_id}/spotify-candidates",
+    params(("entry_id" = i64, Path, description = "Held entry id"), SpotifyCandidatesQuery),
+    responses((status = 200, body = SpotifyCandidatesResponse))
+)]
+pub async fn spotify_candidates_handler(
+    State(service): State<Arc<HeldService>>,
+    User(principal): User,
+    Path(entry_id): Path<String>,
+    ValidQuery(query): ValidQuery<SpotifyCandidatesQuery>,
+) -> Result<Json<SpotifyCandidatesResponse>, ApiError> {
+    let candidates = service
+        .spotify_candidates(&viewer(&principal), id_of(&entry_id)?, query.q)
+        .await?;
+    Ok(Json(SpotifyCandidatesResponse { candidates }))
+}
+
+/// Fork: import a held entry's files as a song from the owner's Spotify
+/// playlists, tagged from Spotify's metadata with its Spotify id and ISRC.
+/// `POST /api/v3/held/{entry_id}/match-spotify`.
+#[utoipa::path(
+    post,
+    tag = "held",
+    path = "/api/v3/held/{entry_id}/match-spotify",
+    params(("entry_id" = i64, Path, description = "Held entry id")),
+    request_body = HeldSpotifyMatchRequest,
+    responses((status = 200, body = HeldActionResponse))
+)]
+pub async fn match_spotify_handler(
+    State(service): State<Arc<HeldService>>,
+    User(principal): User,
+    Path(entry_id): Path<String>,
+    ValidJson(body): ValidJson<HeldSpotifyMatchRequest>,
+) -> Result<Json<HeldActionResponse>, ApiError> {
+    let acted = service
+        .match_spotify(
+            &viewer(&principal),
+            id_of(&entry_id)?,
+            &body.entry_id,
+            body.file_ids,
+            principal.user_id(),
+        )
+        .await?;
+    Ok(Json(acted.into()))
 }

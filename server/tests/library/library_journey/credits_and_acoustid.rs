@@ -429,6 +429,7 @@ fn sibling_editions(n: u32, title: &str) -> (Release, Release) {
             .enumerate()
             .map(|(index, title)| ReleaseTrack {
                 isrcs: Vec::new(),
+                links: Vec::new(),
                 genres: Vec::new(),
                 id: format!("5e1a0000-000{n}-4000-8000-0000000{letter}{index:04}"),
                 recording_id: format!("5e1a0000-000{n}-4000-8000-0000000d{index:04}"),

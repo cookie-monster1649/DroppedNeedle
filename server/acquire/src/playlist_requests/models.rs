@@ -3,8 +3,6 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::imports::jobs::ImportFailureReason;
-
 /// Body asking for a playlist's missing albums.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct PlaylistRequestBody {
@@ -40,15 +38,15 @@ pub struct PlaylistRequestResult {
 }
 
 /// Where the Spotify import of a playlist stands, while it is not done.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum PlaylistImportState {
     /// Queued or running.
     Running,
     /// The last import failed.
     Failed {
-        /// Why.
-        reason: ImportFailureReason,
+        /// What went wrong, user-safe (fork: the import's message).
+        message: String,
     },
 }
 

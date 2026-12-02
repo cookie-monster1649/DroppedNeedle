@@ -29,8 +29,8 @@ use crate::landing::specs::Target;
 use crate::reason::Reason;
 use droppedneedle_kernel::db::DbError;
 use droppedneedle_kernel::jobs::{Schedule, SplitMix64};
-use droppedneedle_library::matching::Release;
 use droppedneedle_library::matching::decide::ACCEPT_ALBUM;
+use droppedneedle_library::matching::{LocalAlbum, Release};
 use droppedneedle_providers::RequestPriority;
 
 /// Releases fetched from fingerprint or group lookups.
@@ -339,23 +339,49 @@ enum FingerprintFailure {
 }
 
 /// Files a person assigned to one release group: the library's edition of
-/// it when it keeps one, else the group's closest edition, out of the
-/// release the files' tags name (when it is of the group) and the
-/// editions closest by track count. No closeness gate: the person's choice
-/// of album is the authority.
+/// it when it keeps one, else the edition the download asked for (`asked`,
+/// the request's default: the plain album) when the files pair with it,
+/// else the group's closest edition, out of the release the files' tags
+/// name (when it is of the group) and the editions closest by track count.
+/// No closeness gate: the person's choice of album is the authority.
 pub async fn assigned(
     library: &dyn LandingLibrary,
     landing: &Landing,
     release_group_mbid: &str,
+    asked: Option<&str>,
 ) -> Outcome {
     let group = release_group_mbid.trim().to_ascii_lowercase();
     let chosen = match read_chosen(library, &group, PERSON_TRIES).await {
         Ok(chosen) => chosen,
         Err(outcome) => return outcome,
     };
+    // Fork: without a library edition, the asked edition goes first, so a
+    // folder carrying bonus tracks or a second copy's files does not pull
+    // the album onto a bonus or promo edition by track count. The extra
+    // files are left out, as for any pinned edition.
+    if chosen.is_none()
+        && let Some(asked) = asked.map(str::trim).filter(|mbid| !mbid.is_empty())
+    {
+        let outcome = assigned_to(library, landing, &group, Some(asked.to_ascii_lowercase())).await;
+        if !matches!(outcome, Outcome::Review { .. }) {
+            return outcome;
+        }
+    }
+    assigned_to(library, landing, &group, chosen).await
+}
+
+/// [`assigned`] against `pin` when there is one, else the group's closest
+/// edition. A pin MusicBrainz no longer has falls back to the group.
+async fn assigned_to(
+    library: &dyn LandingLibrary,
+    landing: &Landing,
+    group: &str,
+    pin: Option<String>,
+) -> Outcome {
+    let group = group.to_owned();
     let mut target = Target {
         release_group_mbid: group.clone(),
-        release_mbid: chosen,
+        release_mbid: pin,
         ..Target::default()
     };
     let local = local_album(&landing.audio, &target);
@@ -399,16 +425,68 @@ pub async fn assigned(
             }
         }
     }
+    let releases_read = releases.len();
     let aliases = match merged_recordings(library, &local, &releases, PERSON).await {
         Ok(aliases) => aliases,
         Err(detail) => return Outcome::Unavailable(detail),
     };
-    let mut summary = choose(&local, releases, &aliases, &target);
+    let mut summary = choose(&local, releases.clone(), &aliases, &target);
+    if summary.best().is_none() && carries_ids(&local) {
+        // Fork: the person picked this album, so their pick outranks
+        // MusicBrainz ids in the tags that name another release: the files
+        // are matched on their names, numbers and lengths instead.
+        let untagged = without_ids(&local);
+        summary = choose(&untagged, releases, &aliases, &target);
+        if summary.best().is_some() {
+            tracing::info!(
+                release_group = %group,
+                "held match: tagged MusicBrainz ids disagree with the picked album; matched without them"
+            );
+        }
+    }
     if summary.best().is_none() {
-        return review(Reason::AlbumNotFound);
+        tracing::info!(
+            release_group = %group,
+            files = landing.audio.len(),
+            state = ?summary.state,
+            "held match: no release of the picked album pairs with the files"
+        );
+        // Fork: say why, so a person's match never fails without a word.
+        let detail = match releases_read {
+            0 if droppedneedle_providers::virtual_ids::is_virtual(&group) => Some(
+                "Deezer's track list for this album could not be read; open the album page \
+                 and try again.",
+            ),
+            0 => Some("MusicBrainz lists no release of this album to match the files against."),
+            _ => None,
+        };
+        return Outcome::Review {
+            reason: Reason::AlbumNotFound,
+            detail: detail.map(str::to_owned),
+        };
     }
     summary.owned = library.owned(&group, None).await;
     Outcome::Matched(Box::new(summary))
+}
+
+/// Whether any file names a MusicBrainz recording, track or release.
+fn carries_ids(local: &LocalAlbum) -> bool {
+    local.tracks.iter().any(|track| {
+        track.recording_mbid.is_some()
+            || track.release_track_mbid.is_some()
+            || track.release_mbid.is_some()
+    })
+}
+
+/// The album with its files' MusicBrainz ids left out.
+fn without_ids(local: &LocalAlbum) -> LocalAlbum {
+    let mut local = local.clone();
+    for track in &mut local.tracks {
+        track.recording_mbid = None;
+        track.release_track_mbid = None;
+        track.release_mbid = None;
+    }
+    local
 }
 
 /// The third tier: releases the audio is heard on, voted by file.
@@ -499,4 +577,62 @@ async fn chosen_edition(
     }
     summary.owned = library.owned(&group, None).await;
     Outcome::Matched(Box::new(summary))
+}
+
+#[cfg(test)]
+mod fork_tests {
+    use super::{carries_ids, without_ids};
+    use crate::landing::matching::choose;
+    use crate::landing::specs::Target;
+    use droppedneedle_library::matching::{LocalAlbum, LocalTrack, Release, ReleaseTrack};
+    use std::collections::HashMap;
+
+    /// Fork: a file whose tags name a recording the picked album does not
+    /// carry rules every release out, until its ids are left out.
+    #[test]
+    fn a_foreign_recording_id_gives_way_to_the_picked_album() {
+        let release = Release {
+            id: "rel".to_owned(),
+            release_group_id: "rg".to_owned(),
+            title: "SULA (Paperback)".to_owned(),
+            tracks: vec![ReleaseTrack {
+                id: "rt".to_owned(),
+                title: "SULA (Paperback)".to_owned(),
+                recording_id: "r-on-release".to_owned(),
+                disc: 1,
+                position: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let local = LocalAlbum {
+            title: "SULA (Paperback)".to_owned(),
+            artist: "Jamila Woods".to_owned(),
+            tracks: vec![LocalTrack {
+                id: "0".to_owned(),
+                title: "SULA (Paperback)".to_owned(),
+                artist: "Jamila Woods".to_owned(),
+                track_number: 1,
+                disc_number: 1,
+                recording_mbid: Some("r-elsewhere".to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let target = Target::default();
+        let aliases = HashMap::new();
+        assert!(carries_ids(&local));
+        assert!(
+            choose(&local, vec![release.clone()], &aliases, &target)
+                .best()
+                .is_none()
+        );
+        let untagged = without_ids(&local);
+        assert!(!carries_ids(&untagged));
+        assert!(
+            choose(&untagged, vec![release], &aliases, &target)
+                .best()
+                .is_some()
+        );
+    }
 }

@@ -707,7 +707,7 @@ async fn a_management_run_asks_each_media_server_to_rescan_once() {
 
 /// Plan the undo of a written tag write as `headers`, apply it, and wait
 /// until the files are back.
-async fn undo_written(app: &TestApp, headers: &[(&str, &str)], tags: &str, job: &str) {
+pub(super) async fn undo_written(app: &TestApp, headers: &[(&str, &str)], tags: &str, job: &str) {
     let uri = format!("{tags}/{job}");
     let written = settled_tag_write(app, headers, &uri).await;
     let (status, body) = app
@@ -4411,7 +4411,13 @@ async fn artist_duplicate_groups_list_open_and_dismiss() {
 
 /// Tag `file` as the one track of `album` by `name`, with this sort name and
 /// MusicBrainz artist id when given, on both sides, and no release ids.
-fn tag_artist(file: &Path, album: &str, name: &str, sort: Option<&str>, id: Option<&str>) {
+pub(super) fn tag_artist(
+    file: &Path,
+    album: &str,
+    name: &str,
+    sort: Option<&str>,
+    id: Option<&str>,
+) {
     use droppedneedle_library::tags::TagField;
     use droppedneedle_library::tags::save::{TagEdit, save_tags};
     let one = |value: &str| vec![value.to_owned()];

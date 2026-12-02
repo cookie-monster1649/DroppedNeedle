@@ -4,8 +4,7 @@
 //! unless that key already has one queued or running, so one import per
 //! user and playlist runs at a time. The route answers at once; the job
 //! fetches the playlist, resolves its albums and replaces the playlist's
-//! rows in one transaction, unless the playlist's sync is on by then: its
-//! songs are the sync's, so the job queues the sync's pass instead.
+//! rows in one transaction.
 //!
 //! A run is safe to repeat: it reads the playlist from Spotify again and
 //! replaces the rows wholesale, so a run cut short by a restart is simply
@@ -14,7 +13,7 @@
 //! attempt. Spotify app settings that do not read hold the job until they
 //! are saved again (or a recheck comes round), then put it back the same
 //! way, so a broken section never fails an import. Any other failure ends
-//! the job failed, with a code read back as an [`ImportFailureReason`].
+//! the job failed, with a code the status route turns into its message.
 //!
 //! The jobs module runs one handler per kind, so imports run one at a time
 //! across users.
@@ -30,7 +29,6 @@ use droppedneedle_kernel::jobs::queue::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::LIKED_SONGS_REF;
 use super::spotify::{ImportFailure, SpotifyImportService};
 use super::spotify_client::SpotifyError;
 
@@ -47,11 +45,10 @@ pub const SPEC: KindSpec = KindSpec::new(KIND)
 pub const NOT_LINKED: &str = "SPOTIFY_NOT_LINKED";
 /// Spotify did not answer, or answered something the import cannot read.
 pub const UNAVAILABLE: &str = "SPOTIFY_UNAVAILABLE";
-/// Spotify refused the playlist's songs: it gives them only to the
-/// playlist's owner and the collaborators who joined it.
-pub const FORBIDDEN: &str = "SPOTIFY_FORBIDDEN";
 /// Spotify kept asking us to slow down.
 pub const RATE_LIMITED: &str = "SPOTIFY_RATE_LIMITED";
+/// Fork: Spotify's allowance for this app is used up for now.
+pub const QUOTA_USED: &str = "SPOTIFY_QUOTA_USED";
 /// The playlist could not be saved.
 pub const SAVE_FAILED: &str = "SPOTIFY_SAVE_FAILED";
 
@@ -79,43 +76,22 @@ pub enum ImportState {
     Running,
     /// Finished.
     Done,
-    /// Failed.
+    /// Failed. The message is user-safe.
     Error {
-        /// Why.
-        reason: ImportFailureReason,
+        /// What went wrong.
+        message: String,
     },
 }
 
-/// Why an import failed, read from the job's code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, utoipa::ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ImportFailureReason {
-    /// Not linked to Spotify, or the link no longer refreshes.
-    NotLinked,
-    /// Spotify did not answer, or answered something the import cannot read.
-    Unavailable,
-    /// Spotify refused the playlist's songs: it gives them only to the
-    /// playlist's owner and the collaborators who joined it.
-    Forbidden,
-    /// Spotify kept asking us to slow down.
-    RateLimited,
-    /// The playlist could not be saved.
-    SaveFailed,
-    /// Anything else.
-    Other,
-}
-
-impl ImportFailureReason {
-    /// The reason a failed job's code names.
-    pub fn of(code: Option<&str>) -> Self {
-        match code {
-            Some(NOT_LINKED) => Self::NotLinked,
-            Some(UNAVAILABLE) => Self::Unavailable,
-            Some(FORBIDDEN) => Self::Forbidden,
-            Some(RATE_LIMITED) => Self::RateLimited,
-            Some(SAVE_FAILED) => Self::SaveFailed,
-            _ => Self::Other,
-        }
+/// The user-safe line for a failed import's code.
+pub fn failure_message(code: Option<&str>) -> &'static str {
+    match code {
+        Some(NOT_LINKED) => "Spotify account not linked",
+        Some(UNAVAILABLE) => "Failed to fetch playlist from Spotify",
+        Some(RATE_LIMITED) => "Spotify is limiting requests. Try again later",
+        Some(QUOTA_USED) => "Spotify quota used up. The import tries again by itself later",
+        Some(SAVE_FAILED) => "Failed to save the imported playlist",
+        _ => "The import did not finish",
     }
 }
 
@@ -175,7 +151,7 @@ impl SpotifyImports {
                 State::Queued | State::Running => ImportState::Running,
                 State::Done => ImportState::Done,
                 State::Failed => ImportState::Error {
-                    reason: ImportFailureReason::of(status.last_error.as_deref()),
+                    message: failure_message(status.last_error.as_deref()).to_owned(),
                 },
             }))
     }
@@ -234,25 +210,10 @@ impl JobHandler for SpotifyImportJobs {
                     tracing::warn!(%cause, "spotify import fetch failed");
                     UNAVAILABLE
                 }
-                // A collaborative playlist the person follows but has not
-                // joined is listed, and refused here. Liked Songs is never
-                // such a playlist.
-                Err(ImportFailure::Spotify(SpotifyError::Forbidden)) => {
-                    tracing::warn!("spotify import refused (403)");
-                    if import.spotify_playlist_id == LIKED_SONGS_REF {
-                        UNAVAILABLE
-                    } else {
-                        FORBIDDEN
-                    }
-                }
-                Err(ImportFailure::Spotify(SpotifyError::NotFound)) => {
-                    tracing::warn!("spotify import found no such playlist (404)");
-                    UNAVAILABLE
-                }
                 // The wait Spotify named decides the next try.
-                Err(ImportFailure::Spotify(SpotifyError::RateLimited { retry_after })) => {
+                Err(ImportFailure::Spotify(SpotifyError::RateLimited { retry_after, quota })) => {
                     return Outcome::Retry {
-                        code: RATE_LIMITED,
+                        code: if quota { QUOTA_USED } else { RATE_LIMITED },
                         at: retry_after.map(|secs| {
                             service
                                 .now_ms()

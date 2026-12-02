@@ -66,6 +66,13 @@ function actionSummary(result: HeldActionResult): string {
 	return result.message ? `${summary}. ${result.message}` : summary;
 }
 
+// Fork: an action that moved no file is a warning, never a quiet "info".
+export function heldToastType(result: HeldActionResult): 'success' | 'info' | 'warning' {
+	if (result.imported > 0) return 'success';
+	if (result.already_owned > 0 || result.discarded > 0 || result.still_held > 0) return 'info';
+	return 'warning';
+}
+
 // A held action can move files into the library, end a download's hold and
 // settle a drop item: refresh the queue (which holds the held lists), the
 // import jobs, and, when files went in, the library surfaces that show them.
@@ -91,7 +98,7 @@ export interface HeldMatchInput extends HeldFilesInput {
 	matchMbid: string;
 }
 
-function heldMutation<I extends HeldFilesInput>(
+export function createHeldMutation<I extends HeldFilesInput>(
 	post: (input: I) => Promise<HeldActionResult>,
 	failure: string
 ) {
@@ -100,7 +107,7 @@ function heldMutation<I extends HeldFilesInput>(
 		onSuccess: (result: HeldActionResult) => {
 			toastStore.show({
 				message: actionSummary(result),
-				type: result.imported > 0 ? 'success' : 'info'
+				type: heldToastType(result)
 			});
 		},
 		effects: (result: HeldActionResult, input: I) => {
@@ -118,7 +125,7 @@ const fileBody = (input: HeldFilesInput) => ({ file_ids: input.fileIds ?? null }
 
 /** Import, Retry, "Use this version" and "Use this file" all place files this way. */
 export const createImportHeldMutation = () =>
-	heldMutation(
+	createHeldMutation(
 		(input: HeldFilesInput) =>
 			api.v3.POST(
 				v3('/api/v3/held/{entry_id}/import', { path: { entry_id: input.entryId } }),
@@ -129,7 +136,7 @@ export const createImportHeldMutation = () =>
 
 /** Curators only: import the files as the album picked. */
 export const createMatchHeldMutation = () =>
-	heldMutation(
+	createHeldMutation(
 		(input: HeldMatchInput) =>
 			api.v3.POST(v3('/api/v3/held/{entry_id}/match', { path: { entry_id: input.entryId } }), {
 				release_group_mbid: input.matchMbid,
@@ -139,7 +146,7 @@ export const createMatchHeldMutation = () =>
 	);
 
 export const createRecheckHeldMutation = () =>
-	heldMutation(
+	createHeldMutation(
 		(input: HeldFilesInput) =>
 			api.v3.POST(
 				v3('/api/v3/held/{entry_id}/recheck', { path: { entry_id: input.entryId } }),
@@ -149,7 +156,7 @@ export const createRecheckHeldMutation = () =>
 	);
 
 export const createDiscardHeldMutation = () =>
-	heldMutation(
+	createHeldMutation(
 		(input: HeldFilesInput) =>
 			api.v3.POST(
 				v3('/api/v3/held/{entry_id}/discard', { path: { entry_id: input.entryId } }),

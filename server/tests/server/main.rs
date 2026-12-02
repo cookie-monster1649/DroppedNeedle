@@ -20,6 +20,8 @@ mod contract;
 mod disk_full;
 mod envelope;
 mod events_stream;
+// Fork: live playlist folders.
+mod fork_playlist_folders;
 mod health;
 mod health_db;
 mod jobs_events;
@@ -41,6 +43,7 @@ mod providers_events;
 mod providers_models;
 mod providers_musicbrainz;
 mod providers_rates;
+mod providers_stand_ins;
 mod recent_problems;
 mod route_walk;
 mod settings_deemix;

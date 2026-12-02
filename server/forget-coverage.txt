@@ -76,6 +76,7 @@ drop_import_jobs kept: their uploads
 search_jobs kept: their manual album searches
 wanted_watches kept: albums they are waiting for
 user_quotas kept: their request quota
+acquire_bulk_runs kept: fork, their bulk request runs
 
 # Account, sign-in, links and settings.
 auth_api_keys kept: their admin API keys
@@ -84,6 +85,11 @@ auth_app_passwords kept: their app passwords
 auth_password_recovery_codes kept: their recovery codes
 auth_providers kept: their single sign-on links
 spotify_auth_requests kept: a Spotify sign-in under way, gone when it expires
+acquire_spotify_library kept: fork, their Spotify library sync settings
+acquire_spotify_liked_hearts kept: fork, songs their Spotify Liked Songs hearted here
+acquire_spotify_listed_playlists kept: fork, their Spotify playlist listing
+acquire_spotify_followed_artists kept: fork, artists they follow at Spotify
+acquire_spotify_saved_albums kept: fork, albums they saved at Spotify, for review
 user_connections kept: their ListenBrainz, Last.fm and media server links
 user_listening_prefs kept: their scrobbling and listening settings
 media_scrobble_status kept: scrobble delivery health for their linked Last.fm and ListenBrainz accounts
@@ -120,3 +126,5 @@ library_work_control kept: who did a library or admin task, for its history
 local_album_external_identities kept: who did a library or admin task, for its history
 local_artist_external_identities kept: who did a library or admin task, for its history
 local_entity_source_links kept: who did a library or admin task, for its history
+library_album_provider_matches kept: fork, who did a library or admin task, for its history
+library_artist_suggestions kept: fork, who did a library or admin task, for its history

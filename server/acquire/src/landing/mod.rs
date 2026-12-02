@@ -27,14 +27,17 @@
 
 pub mod confine;
 pub mod decision;
+pub mod foreign;
 pub mod hold;
 pub mod library;
 pub mod matching;
 pub mod ports;
 pub mod probe;
 pub mod quality;
+pub mod quality_words;
 pub mod specs;
 pub(crate) mod sql;
+pub mod want;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -161,6 +164,11 @@ pub struct LandingReport {
     /// Files the recipe does not list were not copied because the album
     /// already holds a set of them.
     pub format_set_held: bool,
+    /// Fork: the files were held only on names or ids, though they pair
+    /// with every track of the release and carry nothing else. Another
+    /// source would most likely be the same album again, so the task stops
+    /// for the person instead of fetching another copy.
+    pub whole_copy: bool,
 }
 
 /// What an import that discarded the album's held set of unlisted files says.
@@ -193,6 +201,8 @@ struct Acted {
     imported_sources: Vec<PathBuf>,
     /// See [`LandingReport::format_set_held`].
     format_set_held: bool,
+    /// See [`LandingReport::whole_copy`].
+    whole_copy: bool,
     /// What a person reads about a clean import.
     note: Option<String>,
 }
@@ -208,6 +218,7 @@ impl Acted {
             local_only: false,
             imported_sources: Vec::new(),
             format_set_held: false,
+            whole_copy: false,
             note: None,
         }
     }
@@ -353,6 +364,29 @@ impl LandingService {
             }
         };
         let mut target = target_for(task, &details, &plan);
+        // Fork: a want whose ask carried no length takes Deezer's, from an
+        // accepted album match holding the song, so its file can still be
+        // checked and filed by itself instead of waiting for a person.
+        if target.want_seconds.is_none()
+            && want::want_key(&target).is_some()
+            && let Some(title) = target.track_title.clone()
+        {
+            let artist = target.artist_name.clone();
+            target.want_seconds = self
+                .journal
+                .db()
+                .db()
+                .read("downloads.landing.deezer_length", move |conn| {
+                    Ok::<_, droppedneedle_kernel::db::DbError>(
+                        droppedneedle_library::provider_match::confirmed_track_seconds(
+                            conn, &artist, &title,
+                        )?,
+                    )
+                })
+                .await
+                .ok()
+                .flatten();
+        }
         target.wait_for_files = patient;
         // A waiver covers only the attempt that fetched the candidate the
         // person confirmed, never a failover or a fallback search.
@@ -405,7 +439,7 @@ impl LandingService {
         let paths: Vec<PathBuf> = reported.into_iter().map(|file| file.path).collect();
         let probed =
             tokio::task::spawn_blocking(move || probe::probe_landed(&paths, &skipped)).await;
-        let landing = match probed {
+        let mut landing = match probed {
             Ok(landing) => Landing {
                 downloads_folders: folders,
                 remote_names: remote_names(&task.id, handle.as_deref()),
@@ -434,10 +468,32 @@ impl LandingService {
             quality_recipe: settings.quality_recipe.clone(),
             held_tier: None,
         };
+        // Fork: an upgrade is judged against the recipe capped at
+        // upgrade_quality_max, so a FLAC landing is not kept for it.
+        if target.origin == "upgrade" {
+            policy.cap_for_upgrade(&settings.upgrade_quality_max);
+        }
         if target.origin == "upgrade" && !target.release_group_mbid.is_empty() {
             policy.held_tier = library
                 .held_tier(&target.release_group_mbid, target.planned_album_id())
                 .await;
+        }
+        // Fork: an album download holding two copies of a track keeps the
+        // best one; the copies left over stay where they landed.
+        if !target.is_track && want::want_key(&target).is_none() {
+            let recipe = policy.quality_recipe.clone();
+            let aside = matching::set_aside_copies(&mut landing, |file| {
+                quality::recipe_fit(
+                    &recipe,
+                    file.format.as_str(),
+                    file.header.bitrate_kbps.map(|rate| rate as i32),
+                    file.header.bit_depth.map(i32::from),
+                    file.header.sample_rate.map(|rate| rate as i32),
+                ) != quality::RecipeFit::Outside
+            });
+            if !aside.is_empty() {
+                tracing::info!(task_id = %task.id, set_aside = aside.len(), "landing keeps the best copy of each track");
+            }
         }
         let (checks, early) = check_files(&target, &landing, &policy);
         let acted = match early {
@@ -476,10 +532,15 @@ impl LandingService {
                         .await
                     }
                     _ => {
+                        let whole_copy = whole_copy(&decision, &matched)
+                            || want_agreed(&target, &landing, &decision);
                         let held = self
                             .hold_decided(task, &target, &landing, &decision, Some(&matched))
                             .await;
-                        Acted::holding(decision, held)
+                        Acted {
+                            whole_copy,
+                            ..Acted::holding(decision, held)
+                        }
                     }
                 }
             }
@@ -670,22 +731,60 @@ impl LandingService {
             return (0, 0, true);
         }
         let found = matched.and_then(MatchSummary::best);
+        // Fork: a want's files that agree with the ask are held paired to
+        // it; the held loop files them by themselves (`landing::want`).
+        let ask = (*code == Reason::NoRelease)
+            .then(|| want::ask(target))
+            .flatten();
+        // One song is one file: only the first agreeing copy is paired, so a
+        // download holding the song twice files it once; the rest wait for
+        // a person.
+        let mut paired = false;
+        // Fork: songs by other artists that are no track of the release are
+        // not part of this album: they are left where they landed, never
+        // held under it (`landing::foreign`). Unless nothing would be left.
+        let release = found.map(|found| &found.release);
+        let foreign: HashSet<usize> = release
+            .map(|release| foreign::foreign_files(target, landing, release))
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let foreign = if foreign.len() < landing.audio.len() {
+            foreign
+        } else {
+            HashSet::new()
+        };
+        if !foreign.is_empty() {
+            tracing::info!(task_id = %task.id, left_out = foreign.len(), "files by other artists not held under the album");
+        }
         let held: Vec<Held<'_>> = landing
             .audio
             .iter()
             .enumerate()
-            .map(|(index, file)| Held {
-                file,
-                track: found
-                    .and_then(|found| found.scored.pair_for(index))
-                    .filter(|pair| pair.distance <= ACCEPT_TRACK)
-                    .map(|pair| pair.track),
-                code: *code,
-                detail: detail.clone(),
+            .filter(|(index, _)| !foreign.contains(index))
+            .map(|(index, file)| {
+                let wanted = ask
+                    .as_ref()
+                    .filter(|_| !paired && want::agrees(target, file))
+                    .map(|_| 0);
+                paired |= wanted.is_some();
+                Held {
+                    file,
+                    track: wanted.or_else(|| {
+                        found
+                            .and_then(|found| found.scored.pair_for(index))
+                            .filter(|pair| pair.distance <= ACCEPT_TRACK)
+                            .map(|pair| pair.track)
+                    }),
+                    code: *code,
+                    detail: detail.clone(),
+                }
             })
             .collect();
         let attempted = held.len();
-        let held_count = self.hold(task, target, landing, found, held).await;
+        let held_count = self
+            .hold(task, target, landing, ask.as_ref().or(found), release, held)
+            .await;
         (held_count, attempted.saturating_sub(held_count), false)
     }
 
@@ -745,6 +844,7 @@ impl LandingService {
             // Short with nothing left to ask a source for: local holds.
             local_only: !complete && last.missing_positions.trim() == "[]",
             format_set_held: false,
+            whole_copy: false,
         }))
     }
 
@@ -922,7 +1022,16 @@ impl LandingService {
         self.record_wrong_product(task, target, &held, imported_tracks.len())
             .await;
         let attempted_hold = held.len();
-        let held_count = self.hold(task, target, landing, Some(found), held).await;
+        let held_count = self
+            .hold(
+                task,
+                target,
+                landing,
+                Some(found),
+                Some(&found.release),
+                held,
+            )
+            .await;
         let unheld = attempted_hold.saturating_sub(held_count);
 
         // What the release still lacks after this landing: the next
@@ -1017,6 +1126,7 @@ impl LandingService {
             local_only,
             imported_sources,
             format_set_held: false,
+            whole_copy: false,
             note: None,
         }
     }
@@ -1066,6 +1176,7 @@ impl LandingService {
         target: &Target,
         landing: &Landing,
         found: Option<&FoundRelease>,
+        verify: Option<&droppedneedle_library::matching::Release>,
         held: Vec<Held<'_>>,
     ) -> usize {
         if held.is_empty() {
@@ -1081,6 +1192,7 @@ impl LandingService {
                     target,
                     item.file,
                     paired,
+                    verify,
                     &root,
                     item.code,
                     &item.detail,
@@ -1126,6 +1238,7 @@ impl LandingService {
             local_only,
             imported_sources,
             format_set_held,
+            whole_copy,
             note,
         } = acted;
         let result = match &decision.outcome {
@@ -1229,8 +1342,43 @@ impl LandingService {
             files_unheld: unheld,
             local_only,
             format_set_held,
+            whole_copy,
         }
     }
+}
+
+/// Fork: a want held for want of a release, with a file that agrees with
+/// the ask: that file lands by itself, so no other copy is fetched.
+fn want_agreed(target: &Target, landing: &Landing, decision: &Decision) -> bool {
+    matches!(
+        &decision.outcome,
+        Outcome::Hold {
+            code: Reason::NoRelease,
+            ..
+        }
+    ) && want::want_key(target).is_some()
+        && landing.audio.iter().any(|file| want::agrees(target, file))
+}
+
+/// Fork: a weak-match hold on the album's names alone. The files pair with
+/// every track of the matched release, carry nothing beyond it, and are
+/// close enough as a whole to import but for the album title or artist.
+/// Files that name other tracks are far from the release and are not this.
+fn whole_copy(decision: &Decision, matched: &MatchSummary) -> bool {
+    matches!(
+        &decision.outcome,
+        Outcome::Hold {
+            code: Reason::WeakMatch,
+            ..
+        }
+    ) && matched.best().is_some_and(|found| {
+        !found.scored.names_agree
+            && !found.scored.pairs.is_empty()
+            && found.scored.missing.is_empty()
+            && found.scored.unmatched.is_empty()
+            && found.scored.library_distance()
+                <= droppedneedle_library::matching::decide::ACCEPT_ALBUM
+    })
 }
 
 /// What the task asked for, from its row, details, and plan.
@@ -1265,6 +1413,7 @@ pub fn target_for(task: &TaskRow, details: &TaskDetails, plan: &TaskPlan) -> Tar
         origin: task.origin.as_str().to_owned(),
         album_version: task.download_type == "track" && plan.album_version,
         album_copy_proven: false,
+        playlist_song: task.download_type == "track" && plan.playlist_song,
         album_positions: plan.track_album.as_ref().map(|album| {
             (
                 plan.release_mbid
@@ -1283,6 +1432,12 @@ pub fn target_for(task: &TaskRow, details: &TaskDetails, plan: &TaskPlan) -> Tar
             .collect(),
         planned_album: planned_album(details, plan),
         quality_waived: false,
+        want_seconds: task
+            .recording_mbid
+            .as_deref()
+            .filter(|key| crate::requests::ledger::is_want_key(key.trim()))
+            .and_then(|_| plan.expected_tracks.first())
+            .and_then(|track| track.duration_seconds),
     }
 }
 
@@ -1494,6 +1649,14 @@ async fn decide_hearing(
                 && specs::artist_only_mismatch(target, landing, found) =>
         {
             HearingReason::ArtistMismatch
+        }
+        // Fork: a track whose only hold is that it names another album may be
+        // the requested recording from another release; AcoustID can show it.
+        Some(check)
+            if check.spec == "close_album_match"
+                && specs::album_version(target, landing, found).is_some() =>
+        {
+            HearingReason::ArtistEvidence
         }
         _ => return (unheard, None),
     };
@@ -1733,11 +1896,13 @@ fn non_empty(value: &str) -> Option<String> {
 /// The held file for one landed file, with the release track it was
 /// paired to when there is one. The file is named by its path inside the
 /// download, so two discs' `01.flac` stay apart.
+#[allow(clippy::too_many_arguments)]
 fn hold_item(
     task: &TaskRow,
     target: &Target,
     file: &LandedFile,
     paired: Option<(&FoundRelease, usize)>,
+    verify: Option<&droppedneedle_library::matching::Release>,
     root: &Path,
     code: Reason,
     detail: &str,
@@ -1758,17 +1923,23 @@ fn hold_item(
             pairing: HeldPairing {
                 release_mbid: track
                     .map(|(release, _)| release.id.clone())
+                    .filter(|id| !id.is_empty())
                     .or_else(|| target.release_mbid.clone()),
-                release_track_mbid: track.map(|(_, track)| track.id.clone()),
+                release_track_mbid: track
+                    .map(|(_, track)| track.id.clone())
+                    .filter(|id| !id.is_empty()),
                 recording_mbid: track
                     .map(|(_, track)| track.recording_id.clone())
                     .or_else(|| tag.musicbrainz_recording_id.clone()),
                 disc_number: Some(i64::from(
                     track.map_or(tag.disc_number.max(1), |(_, track)| track.disc.max(1)),
                 )),
-                track_number: Some(i64::from(
-                    track.map_or(tag.track_number, |(_, track)| track.position),
-                ))
+                // Fork: a file paired to no track shows its own number only
+                // when the release's track at that number is its song.
+                track_number: match track {
+                    Some((_, track)) => Some(i64::from(track.position)),
+                    None => foreign::trusted_number(verify, file),
+                }
                 .filter(|number| *number > 0),
                 track_title: track
                     .map(|(_, track)| track.title.clone())

@@ -72,6 +72,43 @@ pub const LOOPS: &[&str] = &[
     super::sound::SOUND_JOB,
 ];
 
+/// Fork: suggestions for artists with no MusicBrainz link (a merge, a
+/// MusicBrainz artist, a Deezer picture), a batch a turn. An artist costs
+/// at most one MusicBrainz search, paced at 1 a second by its rate row, so
+/// a batch of 30 takes about half a minute and the next turn starts a
+/// minute after it ends.
+pub const ARTIST_SUGGESTION_JOB: &str = "library-artist-suggestions";
+const ARTIST_SUGGESTION_EVERY: Duration = Duration::from_secs(60);
+const ARTIST_SUGGESTION_BATCH: u32 = 30;
+const ARTIST_SUGGESTION_FAILED: &str = "ARTIST_SUGGESTION_FAILED";
+/// Fork: artists whose Deezer artist is asked of MusicBrainz a turn (at
+/// most three URL lookups each, at MusicBrainz's pace).
+const DEEZER_LINK_BATCH: u32 = 10;
+/// Fork: artists the evidence ladder checks a turn.
+const ARTIST_LADDER_BATCH: u32 = 10;
+
+/// Fork: best guesses from Deezer for albums MusicBrainz has nothing for,
+/// a batch a turn. An album costs at most five Deezer calls (an ISRC, a
+/// search, three album details), paced at 5 a second by the `deezer` rate
+/// row, so a batch of 50 takes under a minute and the next turn starts a
+/// minute after it ends.
+pub const PROVIDER_MATCH_JOB: &str = "library-provider-matches";
+const PROVIDER_MATCH_EVERY: Duration = Duration::from_secs(60);
+const PROVIDER_MATCH_BATCH: u32 = 50;
+/// Fork: confirmed albums given their stand-in identity per tick.
+const SOURCE_ADOPT_BATCH: u32 = 10;
+/// Fork: albums on stand-in ids looked up at MusicBrainz per tick.
+const SOURCE_PROMOTE_BATCH: u32 = 2;
+/// Fork: albums on stand-in ids whose Deezer editions are looked up per tick.
+const SOURCE_EDITIONS_BATCH: u32 = 2;
+const PROVIDER_MATCH_FAILED: &str = "PROVIDER_MATCH_FAILED";
+
+/// Fork: the merge of albums that are plainly one album (same folder, same
+/// artist and title), and how often it looks.
+pub const SAME_FOLDER_JOB: &str = "library-same-folder-albums";
+const SAME_FOLDER_EVERY: Duration = Duration::from_secs(600);
+const SAME_FOLDER_FAILED: &str = "SAME_FOLDER_MERGE_FAILED";
+
 /// Scan idle ceiling: how often the scan loop looks for scheduled work
 /// when nothing wakes it (backstop; scan requests notify `"scan"`).
 const SUPERVISOR_IDLE_CEILING: Duration = Duration::from_secs(60);
@@ -917,6 +954,118 @@ pub(crate) fn start_loops(
     )?;
     let (db, blobs) = (setup.db.clone(), setup.core.blobs.clone());
     supervisor.one_shot(UNDO_MOVE_JOB, move |ctx| undo_move(db, blobs, ctx))?;
+    let corrections = services.corrections.clone();
+    supervisor.periodic_blocking(
+        SAME_FOLDER_JOB,
+        Schedule::new(SAME_FOLDER_EVERY)
+            .with_initial_delay(Duration::from_secs(90))
+            .with_backoff(Duration::from_secs(60), SAME_FOLDER_EVERY),
+        // The first pass, shortly after start, is the backfill. Albums on
+        // one release are joined by the scan's copy join.
+        move |_ctx| match caught("same-folder merge", || {
+            corrections.merge_same_folder_albums()
+        })? {
+            Ok(_) => Ok(Next::Continue),
+            Err(error) => Err(TickError::new(SAME_FOLDER_FAILED, error.to_string())),
+        },
+    )?;
+    let (matches, match_handle) = (services.provider_matches.clone(), Handle::current());
+    // Fork: confirmed albums take their stand-in identity, and albums on
+    // one move to MusicBrainz once it has a confident match.
+    let (source_db, source_clock) = (setup.db.clone(), setup.clock.clone());
+    let editions = matches.editions();
+    let promotion = crate::sources::promote::Promotion::new(
+        setup.db.clone(),
+        setup.identify_store.clone(),
+        setup.identify.clone(),
+    );
+    supervisor.periodic_blocking(
+        PROVIDER_MATCH_JOB,
+        Schedule::new(PROVIDER_MATCH_EVERY)
+            .with_initial_delay(Duration::from_secs(45))
+            .with_jitter(Duration::from_secs(10))
+            .with_backoff(Duration::from_secs(300), Duration::from_secs(3600)),
+        move |_ctx| {
+            let now = source_clock.now_ms();
+            if let Err(error) =
+                crate::sources::adopt::backfill_some(&source_db, SOURCE_ADOPT_BATCH, now)
+            {
+                tracing::warn!(%error, "stand-in identities could not be backfilled");
+            }
+            match drive(
+                &match_handle,
+                "source promotion",
+                promotion.check_some(SOURCE_PROMOTE_BATCH, now),
+            )? {
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "source promotion check failed"),
+            }
+            match drive(
+                &match_handle,
+                "source editions",
+                editions.check_some(SOURCE_EDITIONS_BATCH),
+            )? {
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "source edition check failed"),
+            }
+            // Fork: suggestions already waiting that are sure accept first.
+            match drive(
+                &match_handle,
+                "sure provider matches",
+                matches.confirm_sure(),
+            )? {
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "sure provider match sweep failed"),
+            }
+            match drive(
+                &match_handle,
+                "provider matches",
+                matches.suggest_some(PROVIDER_MATCH_BATCH),
+            )? {
+                Ok(_) => Ok(Next::Continue),
+                Err(error) => Err(TickError::new(PROVIDER_MATCH_FAILED, error)),
+            }
+        },
+    )?;
+    let (artists, artist_handle) = (services.artist_suggestions.clone(), Handle::current());
+    supervisor.periodic_blocking(
+        ARTIST_SUGGESTION_JOB,
+        Schedule::new(ARTIST_SUGGESTION_EVERY)
+            .with_initial_delay(Duration::from_secs(60))
+            .with_jitter(Duration::from_secs(10))
+            .with_backoff(Duration::from_secs(300), Duration::from_secs(3600)),
+        move |_ctx| match drive(&artist_handle, "artist suggestions", {
+            let artists = artists.clone();
+            async move {
+                // Fork: the Deezer artist's own MusicBrainz link first,
+                // so a row it links leaves the name search out.
+                artists.link_some(DEEZER_LINK_BATCH).await?;
+                let looked = artists.suggest_some(ARTIST_SUGGESTION_BATCH).await?;
+                // Fork: then the evidence ladder (ISRCs, Deezer links,
+                // co-credits, Deezer only) for those still unlinked.
+                artists.ladder_some(ARTIST_LADDER_BATCH).await?;
+                Ok::<_, String>(looked)
+            }
+        })? {
+            Ok(_) => Ok(Next::Continue),
+            Err(error) => Err(TickError::new(ARTIST_SUGGESTION_FAILED, error)),
+        },
+    )?;
+    // Fork: unlinked artists their matched albums settle, and joined
+    // credits ("A/B") split into their artists: soon after boot, then a
+    // batch every two minutes until nothing is left (store only).
+    let backfill = services.artist_suggestions.clone();
+    supervisor.periodic_blocking(
+        crate::artist_match::credits::SPLIT_JOB,
+        Schedule::new(Duration::from_secs(120))
+            .with_initial_delay(Duration::from_secs(90))
+            .with_jitter(Duration::from_secs(10))
+            .with_backoff(Duration::from_secs(300), Duration::from_secs(3600)),
+        move |_ctx| match caught("artist credit splits", || backfill.backfill_turn())? {
+            Ok(_) => Ok(Next::Continue),
+            Err(error) => Err(TickError::new(ARTIST_SUGGESTION_FAILED, error)),
+        },
+    )?;
     let publish = services.publishing.clone();
     let retention_db = setup.db.clone();
     let retention_clock = setup.core.clock.clone();

@@ -130,7 +130,11 @@ droppedneedle_kernel::sql! {
         + (library_entry_cover!("catalog_playlist_tracks"))
         + ", source_type, available_sources, \
          format, track_number, disc_number, duration_ms / 1000.0, created_at / 1000, \
-         plex_rating_key, library_file_id, recording_mbid FROM catalog_playlist_tracks";
+         plex_rating_key, library_file_id, recording_mbid, \
+         (SELECT x.spotify_track_id FROM catalog_playlist_entry_identities x \
+          WHERE x.entry_id = catalog_playlist_tracks.id), \
+         (SELECT x.isrc FROM catalog_playlist_entry_identities x \
+          WHERE x.entry_id = catalog_playlist_tracks.id) FROM catalog_playlist_tracks";
 
     /// Every playlist, then whether the caller may read it. A private
     /// playlist with no owner is left out unless `?2`, an admin asking.
@@ -283,6 +287,131 @@ droppedneedle_kernel::sql! {
     pub(super) REMOVE_ENTRY = "DELETE FROM catalog_playlist_tracks WHERE playlist_id = ?1 AND id = ?2";
     /// Whether playlist `?1` holds entry `?2`.
     pub(super) ENTRY_EXISTS = "SELECT 1 FROM catalog_playlist_tracks WHERE playlist_id = ?1 AND id = ?2";
+    /// Fork: link entries the library can now play. An entry with no file
+    /// takes an indexed track that is provably its track: the same
+    /// MusicBrainz recording (the Spotify import proves it by ISRC), or the
+    /// same Spotify track or ISRC among the track's provider links (a want
+    /// placed from the entry carries them). The lowest id wins when the
+    /// library holds several copies. Entries already linked are left alone,
+    /// so a person's own choice stays.
+    pub(super) LINK_LIBRARY = "WITH unlinked AS ( \
+         SELECT p.id, lower(p.recording_mbid) AS recording, x.spotify_track_id, x.isrc \
+         FROM catalog_playlist_tracks p \
+         LEFT JOIN catalog_playlist_entry_identities x ON x.entry_id = p.id \
+         WHERE p.library_file_id IS NULL), \
+         candidates AS ( \
+         SELECT u.id AS entry_id, i.local_track_id AS track_id FROM unlinked u \
+         JOIN local_track_external_identities i ON i.recording_mbid = u.recording \
+         UNION ALL SELECT u.id, l.local_track_id FROM unlinked u \
+         JOIN local_entity_source_links l ON l.provider = 'spotify' \
+         AND l.external_entity_type = 'track' AND l.external_id = u.spotify_track_id \
+         UNION ALL SELECT u.id, l.local_track_id FROM unlinked u \
+         JOIN local_entity_source_links l ON l.provider = 'isrc' \
+         AND l.external_entity_type = 'recording' AND l.external_id = u.isrc), \
+         chosen AS ( \
+         SELECT c.entry_id, MIN(c.track_id) AS track_id FROM candidates c \
+         WHERE (SELECT t.availability FROM local_tracks t WHERE t.id = c.track_id) = 'indexed' \
+         GROUP BY c.entry_id) \
+         UPDATE catalog_playlist_tracks SET library_file_id = chosen.track_id \
+         FROM chosen WHERE catalog_playlist_tracks.id = chosen.entry_id";
+    /// Fork: entries no id links, asked for by name: id, artist, title.
+    pub(super) UNLINKED_BY_NAME = "SELECT id, artist_name, track_name \
+         FROM catalog_playlist_tracks WHERE library_file_id IS NULL \
+         AND COALESCE(recording_mbid, '') = ''";
+    /// Fork: the newest indexed track a download for want key `?1` landed
+    /// as (the request a playlist row's artist and title ask under).
+    pub(super) TRACK_OF_WANT = "SELECT t.id FROM download_tasks d \
+         CROSS JOIN local_tracks t ON t.download_task_id = d.id \
+         WHERE d.recording_mbid = ?1 AND t.download_task_id IS NOT NULL \
+         AND t.availability = 'indexed' \
+         ORDER BY t.imported_at DESC, t.id LIMIT 1";
+    /// Fork: every entry still unlinked: id, playlist, artist, title.
+    pub(super) UNLINKED_ENTRIES = "SELECT id, playlist_id, artist_name, track_name \
+         FROM catalog_playlist_tracks WHERE library_file_id IS NULL";
+    /// Fork: song `?2` (want key) of playlist `?1`'s mark not to be
+    /// fetched, a person having removed or unlinked its file: one row with
+    /// the file, which may be none, or no row when the song has no mark.
+    pub(super) DECLINED_FILE = "SELECT library_file_id FROM catalog_playlist_declines \
+         WHERE playlist_id = ?1 AND name_key = ?2";
+    /// Fork: lift song `?2` (want key) of playlist `?1`'s mark: its entry
+    /// plays another copy of the song now.
+    pub(super) UNDECLINE = "DELETE FROM catalog_playlist_declines \
+         WHERE playlist_id = ?1 AND name_key = ?2";
+    /// Fork: link entry `?1` to track `?2`.
+    pub(super) LINK_ENTRY = "UPDATE catalog_playlist_tracks SET library_file_id = ?2 \
+         WHERE id = ?1 AND library_file_id IS NULL";
+    /// Fork: a linked entry lists the library among its sources, which is
+    /// what the player and the playlist page read to play it locally; an
+    /// entry with no source yet (a Spotify import's) takes the library.
+    pub(super) MARK_LINKED_LOCAL = "UPDATE catalog_playlist_tracks SET available_sources = \
+         json_insert(CASE WHEN json_valid(available_sources) THEN available_sources \
+         ELSE '[]' END, '$[#]', 'local'), \
+         source_type = CASE WHEN source_type = '' THEN 'local' ELSE source_type END \
+         WHERE library_file_id IS NOT NULL AND (available_sources IS NULL \
+         OR NOT json_valid(available_sources) \
+         OR NOT EXISTS (SELECT 1 FROM json_each(available_sources) s WHERE s.value = 'local'))";
+    /// Fork: a linked library entry takes the shape of one added from the
+    /// library: its source id is the file, its album and artist are the
+    /// MusicBrainz ids of the album holding the file (so the row links where
+    /// the album page is), and format and recording come from the file. An
+    /// album or artist the library hasn't matched keeps what the entry had.
+    pub(super) FILL_LINKED_LOCAL = "UPDATE catalog_playlist_tracks SET \
+         track_source_id = library_file_id, \
+         album_id = COALESCE((SELECT e.release_group_mbid FROM local_tracks t \
+           JOIN local_album_external_identities e ON e.local_album_id = t.local_album_id \
+           AND e.provider = 'musicbrainz' WHERE t.id = library_file_id \
+           AND COALESCE(e.release_group_mbid, '') != ''), NULLIF(album_id, '')), \
+         artist_id = COALESCE(NULLIF(artist_id, ''), (SELECT ae.provider_artist_id \
+           FROM local_tracks t JOIN local_albums b ON b.id = t.local_album_id \
+           JOIN local_artist_external_identities ae ON ae.local_artist_id = b.album_artist_id \
+           AND ae.provider = 'musicbrainz' WHERE t.id = library_file_id)), \
+         format = COALESCE(NULLIF(format, ''), (SELECT lower(t.file_format) \
+           FROM local_tracks t WHERE t.id = library_file_id)), \
+         recording_mbid = COALESCE(NULLIF(recording_mbid, ''), (SELECT i.recording_mbid \
+           FROM local_track_external_identities i WHERE i.local_track_id = library_file_id \
+           AND COALESCE(i.recording_mbid, '') != '' LIMIT 1)) \
+         WHERE library_file_id IS NOT NULL AND source_type = 'local'";
+    /// Fork: a linked library entry with a MusicBrainz album shows that
+    /// album's cover, as one added from the library does, not the remote
+    /// image its import carried.
+    pub(super) FILL_LINKED_COVER = "UPDATE catalog_playlist_tracks SET \
+         cover_url = '/api/v3/covers/release-group/' || lower(album_id) || '?size=250' \
+         WHERE library_file_id IS NOT NULL AND source_type = 'local' \
+         AND length(COALESCE(album_id, '')) = 36 \
+         AND COALESCE(cover_url, '') NOT LIKE '/api/v3/covers/release-group/' || lower(album_id) || '%'";
+    /// Fork: entries linked to a file a person removed (gone from the
+    /// library with a `remove_track` action): entry, playlist, artist,
+    /// title, Spotify track and file.
+    pub(super) LINKED_REMOVED = "SELECT p.id, p.playlist_id, p.artist_name, p.track_name, \
+         x.spotify_track_id, p.library_file_id FROM catalog_playlist_tracks p \
+         JOIN local_tracks t ON t.id = p.library_file_id \
+         LEFT JOIN catalog_playlist_entry_identities x ON x.entry_id = p.id \
+         WHERE t.availability != 'indexed' AND EXISTS (SELECT 1 \
+         FROM library_catalog_actions a WHERE a.local_track_id = t.id \
+         AND a.action_kind = 'remove_track')";
+    /// Fork: mark song `?2` (want key) of playlist `?1` not to be fetched
+    /// again, with its Spotify track `?3`, removed file `?4` and time `?5`.
+    pub(super) DECLINE = "INSERT INTO catalog_playlist_declines (playlist_id, name_key, \
+         spotify_track_id, library_file_id, declined_at) VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT(playlist_id, name_key) DO UPDATE SET \
+         spotify_track_id = COALESCE(excluded.spotify_track_id, spotify_track_id), \
+         library_file_id = excluded.library_file_id, declined_at = excluded.declined_at";
+    /// Fork: unlink entry `?1` from its removed file, the library no longer
+    /// among its sources.
+    pub(super) UNLINK_REMOVED = "UPDATE catalog_playlist_tracks SET library_file_id = NULL, \
+         available_sources = (SELECT json_group_array(s.value) FROM json_each( \
+           CASE WHEN json_valid(available_sources) THEN available_sources ELSE '[]' END) s \
+           WHERE s.value != 'local') \
+         WHERE id = ?1";
+    /// Fork: a removed file put back from the recycle bin lifts its mark.
+    /// Starts from the marks, so the track table is reached by id.
+    pub(super) UNDECLINE_RESTORED = "DELETE FROM catalog_playlist_declines \
+         WHERE library_file_id IS NOT NULL AND EXISTS (SELECT 1 FROM local_tracks t \
+           WHERE t.id = catalog_playlist_declines.library_file_id \
+           AND t.availability = 'indexed')";
+    /// Fork: an entry's provider ids (`catalog_playlist_entry_identities`).
+    pub(super) INSERT_ENTRY_IDENTITY = "INSERT INTO catalog_playlist_entry_identities \
+         (entry_id, spotify_track_id, isrc, spotify_album_id) VALUES (?1, ?2, ?3, ?4)";
     /// An entry's preferred source. A recording belongs to the source that
     /// gave it, so another source starts with none.
     pub(super) SET_SOURCE_TYPE = "UPDATE catalog_playlist_tracks SET source_type = ?1, \

@@ -47,6 +47,7 @@
 		return {
 			...view,
 			search_review: view.search_review ?? 'when_unsure',
+			upgrade_quality_max: view.upgrade_quality_max ?? 'lossless',
 			recipe: recipeFromPolicy(view).recipe
 		};
 	}
@@ -166,6 +167,7 @@
 						bind:upgradeAllowed={draft.upgrade_allowed}
 						bind:backgroundScan={draft.background_upgrade_scan_enabled}
 						bind:qualityCutoff={draft.quality_cutoff}
+						bind:upgradeQualityMax={draft.upgrade_quality_max}
 						minTier={range?.quality_min ?? 'mp3_320'}
 						maxTier={range?.quality_max ?? 'lossless'}
 					/>

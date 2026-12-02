@@ -18,6 +18,12 @@ struct AllowedLiteral {
 
 const ALLOWED_LITERALS: &[AllowedLiteral] = &[
     AllowedLiteral {
+        path: "acquire/src/held/store.rs",
+        starts_with: "INSERT INTO download_tasks (id, user_id, release_group_mbid,",
+        whole: false,
+        why: "fork: a unit test's seed rows (the held tables' superseded copies), not a query",
+    },
+    AllowedLiteral {
         path: "kernel/src/db/analyze.rs",
         starts_with: "CREATE TABLE db_planner_stats_reload (x); DROP TABLE",
         whole: false,

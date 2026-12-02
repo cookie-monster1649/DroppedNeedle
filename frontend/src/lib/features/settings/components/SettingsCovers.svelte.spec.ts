@@ -14,6 +14,7 @@ const stored: AdvancedSettings = {
 	audiodb_api_key: SECRET_MASK,
 	audiodb_enabled: true,
 	audiodb_name_search_fallback: false,
+	deezer_search_enabled: true,
 	direct_remote_images_enabled: true,
 	ignored_releases_retention_days: 365,
 	prefer_local_cover_art: true,
