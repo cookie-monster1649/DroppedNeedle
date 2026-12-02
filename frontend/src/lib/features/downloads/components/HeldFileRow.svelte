@@ -1,11 +1,15 @@
 <script module lang="ts">
 	import { v3 } from '$lib/api/v3/endpoint';
+	import { audioFocus } from '$lib/features/player/state/audioFocus.svelte';
 	// Only one preview plays at a time - starting one pauses whatever was playing, so two
 	// files never overlap. Separate from the main player: listening never touches the queue.
 	let activePreview: HTMLAudioElement | null = null;
 	function claimPreview(el: HTMLAudioElement): void {
 		if (activePreview && activePreview !== el) activePreview.pause();
 		activePreview = el;
+		// Fork: share the one-sound rule with the sample button, so the held
+		// file and the requested song's sample take turns.
+		audioFocus.claim('held-file', () => el.pause());
 	}
 </script>
 
@@ -14,6 +18,7 @@
 	import { Check, Disc3, Pause, Play, RotateCcw, Trash2 } from 'lucide-svelte';
 
 	import { getApiUrl } from '$lib/api/api-utils';
+	import HeldSampleButton from './HeldSampleButton.svelte';
 	import {
 		createDiscardHeldMutation,
 		createImportHeldMutation,
@@ -66,9 +71,11 @@
 	const recording = $derived(file.recording_mbid ?? entry.recording_mbid ?? null);
 	const offers = $derived(new Set(file.actions));
 
+	// Fork: a number is shown only for a file paired to the release's track,
+	// so a song that is not on the album never reads as one of its tracks.
 	const title = $derived(
 		file.track_title
-			? `${file.track_number ? `${file.track_number}. ` : ''}${file.track_title}`
+			? `${file.track_number && file.release_track_mbid ? `${file.track_number}. ` : ''}${file.track_title}`
 			: file.original_name
 	);
 
@@ -84,7 +91,10 @@
 		const by = artist ? ` by ${artist}` : '';
 		if (file.reason === 'tag_mismatch') return `Its tags say “${heard ?? 'unknown'}”${by}`;
 		if (file.reason === 'wrong_track') return `Tagged “${heard ?? 'unknown'}”${by}`;
-		const pct = file.evidence_score != null ? ` (${Math.round(file.evidence_score * 100)}%)` : '';
+		// Fork: only a score says AcoustID heard it; otherwise these are the
+		// file's own tags.
+		if (file.evidence_score == null) return `Tagged “${heard ?? 'unknown'}”${by}`;
+		const pct = ` (${Math.round(file.evidence_score * 100)}%)`;
 		return `AcoustID heard “${heard ?? 'a different recording'}”${by}${pct}`;
 	});
 
@@ -127,11 +137,16 @@
 
 	const fmt = (s: number) => formatCountdown(Number.isFinite(s) ? s : 0);
 
+	// Fork: the song a track download asked for, beside what the file is, so a
+	// wrong song shows at a glance.
+	const asked = $derived(file.requested_title?.trim() || null);
+	const expected = $derived(
+		file.expected_duration_seconds ?? file.requested_duration_seconds ?? null
+	);
+
 	const meta = $derived(
 		[
-			file.expected_duration_seconds != null && total > 0
-				? `Length ${fmt(total)} · expected ${fmt(file.expected_duration_seconds)}`
-				: null,
+			expected != null && total > 0 ? `Length ${fmt(total)} · expected ${fmt(expected)}` : null,
 			showExpiry ? keptUntil(entry.expires_at) : null
 		]
 			.filter(Boolean)
@@ -162,6 +177,15 @@
 <div class="space-y-2">
 	{#if showTitle}
 		<p class="truncate text-sm font-semibold" title={file.original_name}>{title}</p>
+	{/if}
+	{#if asked}
+		<p class="text-xs">
+			<span class="text-muted">Asked for</span> “{asked}”{#if file.requested_duration_seconds}<span
+					class="tabular-nums text-muted"
+				>
+					({fmt(file.requested_duration_seconds)})
+				</span>{/if}
+		</p>
 	{/if}
 	<p class="text-xs text-muted">
 		{file.reason_text}{#if evidence}{` ${evidence}.`}{/if}
@@ -196,6 +220,7 @@
 		<span class="shrink-0 text-[11px] tabular-nums text-muted">
 			{fmt(currentTime)} / {fmt(total)}
 		</span>
+		<HeldSampleButton {entry} {file} />
 		<audio
 			bind:this={audioEl}
 			preload="none"

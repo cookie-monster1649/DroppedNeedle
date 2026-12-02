@@ -563,9 +563,36 @@ impl LocalCatalog {
                     row_revision: row.row_revision,
                     listing_revision: row.listing_revision,
                     pending_review_id: row.pending_review_id,
+                    spotify_album_id: row.spotify_album_id,
                     can_forget: row.can_forget,
                 })
             })
+        })
+        .await
+    }
+
+    /// Fork: the album's accepted match from another catalogue (Deezer),
+    /// with the tracks the album holds marked. None when it has none.
+    pub async fn album_provider_match(
+        &self,
+        album_id: &str,
+    ) -> Result<Option<droppedneedle_library::provider_match::AlbumProviderPage>, StoreError> {
+        let id = album_id.to_owned();
+        self.read("library.albums.provider_match", move |conn| {
+            droppedneedle_library::provider_match::album_page(conn, &id)
+        })
+        .await
+    }
+
+    /// Fork: what other catalogues know of an artist with no MusicBrainz
+    /// link. None when nothing.
+    pub async fn artist_provider_page(
+        &self,
+        artist_id: &str,
+    ) -> Result<Option<droppedneedle_library::artist_match::ArtistProviderPage>, StoreError> {
+        let id = artist_id.to_owned();
+        self.read("library.artists.provider_page", move |conn| {
+            droppedneedle_library::artist_match::artist_page(conn, &id)
         })
         .await
     }

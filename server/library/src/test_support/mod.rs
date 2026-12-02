@@ -48,6 +48,9 @@ pub fn statement_files() -> Vec<StatementFile> {
         crate::import::sql::registered(),
         crate::catalog_actions::sql::registered(),
         crate::edition::sql::registered(),
+        crate::provider_match::sql::registered(),
+        crate::sources::sql::registered(),
+        crate::artist_match::sql::registered(),
         crate::reidentify::sql::registered(),
         crate::reviews::sql::registered(),
         crate::reconcile::sql::registered(),
@@ -357,4 +360,10 @@ impl TagReader for NullTagReader {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
         Ok(ScannedTags::default())
     }
+}
+
+/// Fork: the input hash a stored release document is filed under, for tests
+/// that plant one.
+pub fn release_input_hash() -> String {
+    crate::identity::reads::release_input_hash()
 }

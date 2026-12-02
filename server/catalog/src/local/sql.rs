@@ -58,8 +58,8 @@ use super::player::{
 use super::stores::{AlbumSort, ArtistScope, ArtistSort, TrackSort};
 use droppedneedle_library::identity::asked_groups;
 use droppedneedle_library::{
-    album_can_forget, all_owners, copy_of_group, match_flag_state, named_group_guess,
-    not_yet_identified, owns_group, recording_mbid,
+    album_can_forget, all_owners, best_guess_listed, copy_of_group, named_group_guess,
+    not_found_listed, not_yet_identified, owns_group, recording_mbid,
 };
 
 /// An album that has not been merged into another, over an album alias.
@@ -256,13 +256,21 @@ droppedneedle_kernel::sql! {
         rte.provider_artist_id AS artist_mbid, \
         (ae.local_album_id IS NOT NULL) AS linked, "
         + (named_group_guess!("a.id")) + " AS guess_contradicted, \
+        EXISTS (SELECT 1 FROM library_album_provider_matches pl WHERE pl.local_album_id = a.id \
+         AND pl.match_state = 'confirmed') AS provider_linked, \
         COUNT(t.id) AS track_count, \
         COALESCE(SUM(t.duration_seconds), 0.0) AS total_duration_seconds, \
         COALESCE(SUM(t.file_size_bytes), 0) AS total_size_bytes, "
         + "a.primary_format AS format, "
         + (album_primary_bitrate!("a")) + " AS bit_rate, \
-        a.year AS year, a.is_compilation AS is_compilation, \
-        COALESCE(w.source IN ('folder','embedded'), 0) AS cover_available, \
+        COALESCE(a.year, (SELECT CAST(substr(pm.release_date, 1, 4) AS INTEGER) \
+         FROM library_album_provider_matches pm WHERE pm.local_album_id = a.id \
+         AND pm.match_state = 'confirmed' AND pm.release_date GLOB '[1-9][0-9][0-9][0-9]*')) AS year, \
+        a.is_compilation AS is_compilation, \
+        (COALESCE(w.source IN ('folder','embedded'), 0) \
+         OR EXISTS (SELECT 1 FROM library_album_provider_matches pm \
+         WHERE pm.local_album_id = a.id AND pm.match_state = 'confirmed' \
+         AND pm.cover_url IS NOT NULL)) AS cover_available, \
         CASE WHEN w.source IN ('folder','embedded') THEN w.version END AS art_version, \
         a.created_at / 1000.0 AS date_added, \
         (SELECT c.id FROM library_contribution_drafts c WHERE c.local_album_id = a.id \
@@ -351,6 +359,17 @@ droppedneedle_kernel::sql! {
         (SELECT r.id FROM library_identify_reviews r \
          WHERE r.local_album_id = a.id AND r.state = 'pending' \
          ORDER BY r.created_at DESC, r.id LIMIT 1) AS pending_review_id, \
+        (SELECT x.spotify_album_id FROM local_tracks t \
+         INDEXED BY idx_local_tracks_album_availability \
+         JOIN catalog_playlist_entry_identities x ON x.spotify_album_id IS NOT NULL \
+         AND (x.entry_id IN (SELECT p.id FROM catalog_playlist_tracks p \
+              WHERE p.library_file_id = t.id) \
+           OR x.spotify_track_id IN (SELECT l.external_id FROM local_entity_source_links l \
+              WHERE l.local_track_id = t.id AND l.provider = 'spotify' \
+              AND l.external_entity_type = 'track')) \
+         WHERE t.local_album_id = a.id AND t.availability = 'indexed' \
+         GROUP BY x.spotify_album_id ORDER BY COUNT(*) DESC, x.spotify_album_id LIMIT 1) \
+         AS spotify_album_id, \
         " + (album_can_forget!("a")) + " AS can_forget \
         FROM local_albums a WHERE a.id = ?";
     /// Revisions, pending review and forget eligibility for one album page.
@@ -358,6 +377,7 @@ droppedneedle_kernel::sql! {
         row_revision: i64,
         listing_revision: i64,
         pending_review_id: Option<String>,
+        spotify_album_id: Option<String>,
         can_forget: bool,
     }
     /// Why library management leaves an album's files alone: a person's
@@ -430,7 +450,10 @@ droppedneedle_kernel::sql! {
          t.bit_rate AS bit_rate, t.sample_rate AS sample_rate, \
          t.bit_depth AS bit_depth, t.channels AS channels, \
          t.file_size_bytes AS file_size_bytes, t.imported_at / 1000.0 AS date_added, \
-         COALESCE(w.source IN ('folder','embedded'), 0) AS cover_available, \
+         (COALESCE(w.source IN ('folder','embedded'), 0) \
+          OR EXISTS (SELECT 1 FROM library_album_provider_matches pm \
+          WHERE pm.local_album_id = t.local_album_id AND pm.match_state = 'confirmed' \
+          AND pm.cover_url IS NOT NULL)) AS cover_available, \
          t.row_revision AS row_revision"
     ));
     /// The track projection's joins. A statement adds the availability
@@ -613,6 +636,8 @@ droppedneedle_kernel::sql! {
     /// subquery per row.
     pub(crate) fragment ARTIST_COLUMNS = "r.id AS id, r.display_name AS name, \
         e.provider_artist_id AS artist_mbid, (e.local_artist_id IS NOT NULL) AS linked, \
+        EXISTS (SELECT 1 FROM library_artist_suggestions pl WHERE pl.local_artist_id = r.id \
+         AND pl.deezer_artist_id IS NOT NULL) AS provider_linked, \
         r.created_at / 1000.0 AS date_added, " + ARTIST_DISAMBIGUATION;
     /// MusicBrainz's note on artist `r`'s linked artist (`e`), as
     /// identification stored it, while another live ordinary record has
@@ -756,20 +781,22 @@ droppedneedle_kernel::sql! {
          ON a.id = r.local_album_id WHERE r.state = 'pending' AND " + (owned_album!("a")) + ") \
          AS reviews, \
         (SELECT COUNT(*) FROM local_albums a WHERE " + (owned_album!("a")) + " \
-         AND " + (match_flag_state!("a.id", "unconfirmed")) + ") AS guesses, \
+         AND " + (best_guess_listed!("a.id")) + ") AS guesses, \
         (SELECT COUNT(*) FROM local_albums a WHERE " + (owned_album!("a")) + " \
-         AND " + (match_flag_state!("a.id", "unmatched")) + ") AS not_found, \
+         AND " + (not_found_listed!("a.id")) + ") AS not_found, \
         (SELECT COUNT(DISTINCT w.local_album_id) FROM library_album_looks_wrong w \
          JOIN local_albums a ON a.id = w.local_album_id \
          WHERE " + (owned_album!("a")) + ") AS looks_wrong, \
         (SELECT COUNT(*) FROM local_albums a WHERE " + (owned_album!("a")) + " AND ("
-        + (match_flag_state!("a.id", "unconfirmed")) + " \
+        + (best_guess_listed!("a.id")) + " \
          OR EXISTS (SELECT 1 FROM library_album_looks_wrong w WHERE w.local_album_id = a.id) \
          OR EXISTS (SELECT 1 FROM library_identify_reviews r \
          WHERE r.local_album_id = a.id AND r.state = 'pending'))) AS to_check, \
         (SELECT COUNT(*) FROM local_albums a WHERE " + (owned_album!("a"))
         + " AND NOT EXISTS (SELECT 1 FROM local_album_external_identities i \
-        WHERE i.local_album_id = a.id AND " + (musicbrainz!("i")) + ")) AS local_only, \
+        WHERE i.local_album_id = a.id AND " + (musicbrainz!("i")) + ") \
+         AND NOT EXISTS (SELECT 1 FROM library_album_provider_matches pl \
+         WHERE pl.local_album_id = a.id AND pl.match_state = 'confirmed')) AS local_only, \
         (SELECT MAX(terminal_at) / 1000.0 FROM library_scan_runs WHERE state = 'completed') AS last_scan";
 
     /// Which of a page of ids a user favorited, for one kind.
@@ -1843,7 +1870,9 @@ pub(crate) fn artist_art_in(ids: ListLen) -> String {
          JOIN local_album_artwork w ON w.local_album_id = a.id \
          AND w.source IN ('folder','embedded') \
          WHERE laa.local_artist_id = r.id AND a.retired_into_album_id IS NULL \
-         AND a.has_indexed_track = 1))",
+         AND a.has_indexed_track = 1) \
+         OR EXISTS (SELECT 1 FROM library_artist_suggestions s \
+         WHERE s.local_artist_id = r.id AND s.picture_url IS NOT NULL))",
         marks(ids)
     )
 }

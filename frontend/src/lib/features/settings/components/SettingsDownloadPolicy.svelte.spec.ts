@@ -38,6 +38,7 @@ const basePolicy: DownloadPolicySettings = {
 	background_upgrade_scan_enabled: false,
 	background_upgrade_scan_interval_hours: 12,
 	background_upgrade_max_per_run: 3,
+	upgrade_quality_max: 'lossless',
 	ignored_terms: [],
 	required_terms: [],
 	max_size_mb: 0,

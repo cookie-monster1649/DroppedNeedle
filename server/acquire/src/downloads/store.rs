@@ -522,6 +522,31 @@ impl<'conn> DownloadStore<'conn> {
         Ok(())
     }
 
+    /// Fork: the album name a want was asked for on, when it names one.
+    pub fn want_album(&self, want_key: &str) -> Result<Option<String>, StoreError> {
+        use rusqlite::OptionalExtension as _;
+        let album: Option<Option<String>> = self
+            .conn
+            .query_row(sql::WANT_ALBUM.text(), [want_key], |row| row.get(0))
+            .optional()?;
+        Ok(album
+            .flatten()
+            .map(|album| album.trim().to_owned())
+            .filter(|album| !album.is_empty() && album != "Single track"))
+    }
+
+    /// Fork: the length, in seconds, a track asked for by name was asked
+    /// with; `None` when the ask gave none or its row is gone.
+    pub fn want_duration(&self, want_key: &str) -> Result<Option<f64>, StoreError> {
+        use rusqlite::OptionalExtension as _;
+        let seconds: Option<Option<i64>> = self
+            .conn
+            .query_row(sql::WANT_DURATION.text(), [want_key], |row| row.get(0))
+            .optional()?;
+        #[allow(clippy::cast_precision_loss)]
+        Ok(seconds.flatten().filter(|s| *s > 0).map(|s| s as f64))
+    }
+
     /// Newest still-active task for one album. Queued rows count as active: a queued task is a live
     /// download-in-progress from the request's view.
     pub fn newest_active_for_album(
@@ -1400,6 +1425,7 @@ impl<'conn> DownloadStore<'conn> {
     /// first. Upgrades are excluded on both sides: a failed upgrade never
     /// auto-retries, and a newer upgrade cannot suppress a user task's
     /// legitimate retry.
+    /// A song whose held file was imported by hand is done: it never retries.
     pub fn list_retryable(&self, max_retry_count: i64) -> Result<Vec<TaskRow>, StoreError> {
         self.rows(
             sql::RETRYABLE.text(),

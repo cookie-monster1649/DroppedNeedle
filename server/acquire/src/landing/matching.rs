@@ -20,9 +20,7 @@ use droppedneedle_library::identify::providers::GROUP_FETCH;
 use droppedneedle_library::identify::sources::ReleaseHit;
 use droppedneedle_library::matching::decide::{ACCEPT_TRACK, EDITION_COHORT};
 use droppedneedle_library::matching::score::{NAME_GATE, TrackPair};
-use droppedneedle_library::matching::strings::{
-    artist_subset, fold, string_dist, strip_edition_words,
-};
+use droppedneedle_library::matching::strings::{fold, string_dist, strip_edition_words};
 use droppedneedle_library::matching::{
     LocalAlbum, LocalTrack, Release, ReleaseMatch, ReleaseTrack, usable_mbid,
 };
@@ -114,24 +112,32 @@ impl FoundRelease {
                     .any(|at| at.disc == track.disc && at.track == track.position)
             })
         };
+        // Fork: a song from another release of it (another edition, a
+        // soundtrack, a compilation) carries another recording id and sits
+        // at another position: its title still names it. The length check
+        // (`wrong_track`) guards the title match.
+        let by_title = || {
+            let title = target.track_title.as_deref()?;
+            self.scored
+                .pairs
+                .iter()
+                .filter(|pair| string_dist(&track_of(pair).title, title) <= 0.2)
+                .min_by(|a, b| a.distance.total_cmp(&b.distance))
+        };
         if let Some(recording) = target.recording_mbid.as_deref() {
             return self
                 .scored
                 .pairs
                 .iter()
                 .find(|pair| track_of(pair).recording_id.eq_ignore_ascii_case(recording))
-                .or_else(by_position);
+                .or_else(by_position)
+                .or_else(by_title);
         }
         if let Some(pair) = by_position() {
             return Some(pair);
         }
-        if let Some(title) = target.track_title.as_deref() {
-            return self
-                .scored
-                .pairs
-                .iter()
-                .filter(|pair| string_dist(&track_of(pair).title, title) <= 0.2)
-                .min_by(|a, b| a.distance.total_cmp(&b.distance));
+        if target.track_title.is_some() {
+            return by_title();
         }
         match self.scored.pairs.as_slice() {
             [only] => Some(only),
@@ -485,10 +491,15 @@ pub async fn album_copy_proven(
             return false;
         }
     };
-    let credit = release.artist_text();
     let same_artist = various
-        || string_dist(&credit, &target.artist_name) <= NAME_GATE
-        || artist_subset(&target.artist_name, &credit);
+        || droppedneedle_library::matching::score::release_artist_dist(
+            &target.artist_name,
+            &release,
+        ) <= NAME_GATE
+        || droppedneedle_library::matching::score::release_artist_subset(
+            &target.artist_name,
+            &release,
+        );
     let title = match tag.title.trim() {
         "" => file_name_parts(file).2,
         tagged => tagged.to_owned(),
@@ -1015,9 +1026,150 @@ pub(crate) fn is_various(name: &str) -> bool {
     matches!(fold(name).as_str(), "variousartists" | "various" | "va")
 }
 
+/// Fork: two copies of one track in a landing are within this many seconds
+/// of each other.
+const SAME_COPY_SECS: f64 = 2.0;
+
+/// Fork: a track's title for telling copies apart: folded, with every
+/// character but letters and digits left out, so "Love/Paranoia",
+/// "Love-Paranoia" and "Love Paranoia" or "‘Cause I’m" and "Cause Im"
+/// read the same.
+fn copy_title(file: &LandedFile) -> String {
+    fold(&file.tag.title)
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .collect()
+}
+
+/// Fork: whether `a` and `b` are two copies of the same track: the same
+/// title (see [`copy_title`]), measured lengths within
+/// [`SAME_COPY_SECS`], and, when both carry them, the same disc and track
+/// number. A file with no title or no length is never anyone's copy.
+fn same_copy(a: &LandedFile, b: &LandedFile) -> bool {
+    let title = copy_title(a);
+    if title.is_empty() || title != copy_title(b) {
+        return false;
+    }
+    let (Some(left), Some(right)) = (a.header.duration_seconds, b.header.duration_seconds) else {
+        return false;
+    };
+    if (left - right).abs() > SAME_COPY_SECS {
+        return false;
+    }
+    let numbered = |file: &LandedFile| file.tag.track_number > 0;
+    if numbered(a) && numbered(b) {
+        a.tag.track_number == b.tag.track_number
+            && a.tag.disc_number.max(1) == b.tag.disc_number.max(1)
+    } else {
+        true
+    }
+}
+
+/// Fork: an album download that brought the same track more than once
+/// (two peers' folders, an MP3 and a FLAC of one rip) keeps the best copy
+/// of each track and sets the rest aside, so the copies left over never
+/// count as files the release does not account for. The best copy is one
+/// `allowed` (the quality recipe keeps it), then the higher tier, bit
+/// depth, bitrate and size, then the first by path. Answers the paths set
+/// aside, in path order.
+pub fn set_aside_copies(
+    landing: &mut Landing,
+    allowed: impl Fn(&LandedFile) -> bool,
+) -> Vec<std::path::PathBuf> {
+    use droppedneedle_kernel::runtime_config::sections::tier_rank;
+    let rank = |file: &LandedFile| {
+        (
+            allowed(file),
+            tier_rank(file.tier()).unwrap_or(0),
+            file.header.bit_depth.unwrap_or(0),
+            file.header.bitrate_kbps.unwrap_or(0),
+            file.size_bytes,
+        )
+    };
+    let mut set_aside: Vec<usize> = Vec::new();
+    for index in 0..landing.audio.len() {
+        if set_aside.contains(&index) {
+            continue;
+        }
+        let mut best = index;
+        for other in index + 1..landing.audio.len() {
+            if set_aside.contains(&other) || !same_copy(&landing.audio[best], &landing.audio[other])
+            {
+                continue;
+            }
+            if rank(&landing.audio[other]) > rank(&landing.audio[best]) {
+                set_aside.push(best);
+                best = other;
+            } else {
+                set_aside.push(other);
+            }
+        }
+    }
+    set_aside.sort_unstable();
+    let mut aside = Vec::with_capacity(set_aside.len());
+    for index in set_aside.into_iter().rev() {
+        aside.push(landing.audio.remove(index).path);
+    }
+    aside.reverse();
+    aside
+}
+
 #[cfg(test)]
 mod tests {
-    use super::position_in_name;
+    use super::{FoundRelease, position_in_name};
+    use crate::landing::specs::Target;
+    use droppedneedle_library::matching::score::TrackPair;
+    use droppedneedle_library::matching::{Distance, Release, ReleaseMatch, ReleaseTrack, Support};
+
+    /// Fork: a song asked for by recording id, landed from another release
+    /// of it (its own recording id, another position), is found by title.
+    #[test]
+    fn the_requested_track_falls_back_to_its_title() {
+        let track = |title: &str, recording: &str, position: u32| ReleaseTrack {
+            title: title.to_owned(),
+            recording_id: recording.to_owned(),
+            disc: 1,
+            position,
+            ..Default::default()
+        };
+        let pair = |index: usize| TrackPair {
+            local: index,
+            track: index,
+            distance: 0.1,
+            support: Support::EmbeddedId,
+        };
+        let found = FoundRelease {
+            release: Release {
+                id: "soundtrack".to_owned(),
+                tracks: vec![
+                    track("Intro", "r-intro", 1),
+                    track("Lazy River", "r-other", 8),
+                ],
+                ..Default::default()
+            },
+            scored: ReleaseMatch {
+                distance: Distance::default(),
+                pairs: vec![pair(0), pair(1)],
+                unmatched: Vec::new(),
+                missing: Vec::new(),
+                conflicts: Vec::new(),
+                names_agree: true,
+                disputed: Vec::new(),
+                overruled: Vec::new(),
+            },
+        };
+        let target = |title: &str| Target {
+            is_track: true,
+            recording_mbid: Some("r-wanted".to_owned()),
+            track_title: Some(title.to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            found.requested_pair(&target("Lazy River")).map(|p| p.track),
+            Some(1)
+        );
+        assert!(found.requested_pair(&target("Night Train")).is_none());
+    }
 
     #[test]
     fn positions_come_from_names_and_disc_folders() {
@@ -1029,5 +1181,117 @@ mod tests {
         assert_eq!(position_in_name("Album/cover.jpg"), None);
         assert_eq!(position_in_name("Album/101 Title.flac"), Some((1, 1)));
         assert_eq!(position_in_name("Album/214 - Title.flac"), Some((2, 14)));
+    }
+
+    /// Fork: an album download that brought the same tracks from two
+    /// peers keeps the best copy of each (allowed first, then the better
+    /// file) and sets the rest aside; an instrumental, another number or
+    /// another length is another track.
+    #[test]
+    fn copies_of_one_track_keep_the_best() {
+        use super::set_aside_copies;
+        use crate::landing::probe::{LandedFile, Landing};
+        use droppedneedle_library::tags::AudioFormat;
+        use droppedneedle_library::tags::read::{AudioTag, HeaderInfo};
+        let file =
+            |path: &str, format: AudioFormat, title: &str, number: u32, seconds: f64, kbps: u32| {
+                LandedFile {
+                    path: path.into(),
+                    format,
+                    tag: AudioTag {
+                        title: title.to_owned(),
+                        track_number: number,
+                        disc_number: 1,
+                        ..AudioTag::default()
+                    },
+                    header: HeaderInfo {
+                        duration_seconds: Some(seconds),
+                        bitrate_kbps: Some(kbps),
+                        ..HeaderInfo::default()
+                    },
+                    size_bytes: u64::from(kbps) * 1000,
+                }
+            };
+        let mut landing = Landing {
+            audio: vec![
+                file(
+                    "a/01.mp3",
+                    AudioFormat::Mp3,
+                    "Love/Paranoia",
+                    12,
+                    186.5,
+                    320,
+                ),
+                file(
+                    "b/01.flac",
+                    AudioFormat::Flac,
+                    "Love-Paranoia",
+                    12,
+                    186.4,
+                    900,
+                ),
+                file(
+                    "c/01.mp3",
+                    AudioFormat::Mp3,
+                    "Love Paranoia",
+                    12,
+                    186.6,
+                    192,
+                ),
+                file(
+                    "c/12i.mp3",
+                    AudioFormat::Mp3,
+                    "Love/Paranoia (Instrumental)",
+                    12,
+                    184.8,
+                    192,
+                ),
+                file(
+                    "c/14.mp3",
+                    AudioFormat::Mp3,
+                    "Let It Happen",
+                    14,
+                    321.2,
+                    320,
+                ),
+                file(
+                    "a/01b.mp3",
+                    AudioFormat::Mp3,
+                    "Let It Happen",
+                    1,
+                    467.0,
+                    320,
+                ),
+                file("d/untitled.mp3", AudioFormat::Mp3, "", 3, 100.0, 320),
+                file("e/untitled.mp3", AudioFormat::Mp3, "", 3, 100.0, 320),
+            ],
+            ..Landing::default()
+        };
+        let aside = set_aside_copies(&mut landing, |_| true);
+        assert_eq!(
+            aside,
+            vec![
+                std::path::PathBuf::from("a/01.mp3"),
+                std::path::PathBuf::from("c/01.mp3")
+            ]
+        );
+        assert_eq!(landing.audio.len(), 6);
+        assert!(
+            landing
+                .audio
+                .iter()
+                .any(|kept| kept.path.ends_with("b/01.flac"))
+        );
+
+        // A copy the recipe keeps beats a better one it does not.
+        let mut landing = Landing {
+            audio: vec![
+                file("a/01.flac", AudioFormat::Flac, "Nangs", 2, 108.0, 2000),
+                file("b/01.mp3", AudioFormat::Mp3, "Nangs", 2, 108.1, 320),
+            ],
+            ..Landing::default()
+        };
+        let aside = set_aside_copies(&mut landing, |kept| kept.format == AudioFormat::Mp3);
+        assert_eq!(aside, vec![std::path::PathBuf::from("a/01.flac")]);
     }
 }

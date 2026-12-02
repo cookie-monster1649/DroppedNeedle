@@ -37,6 +37,8 @@
 pub(crate) mod artist_convergence;
 pub(crate) mod artist_join;
 mod artists;
+/// Fork: same-folder albums merged without a person.
+mod auto_merge;
 pub mod continuation;
 pub(crate) mod copy_join;
 mod edition;
@@ -53,6 +55,7 @@ pub mod service;
 pub(crate) mod sql;
 
 pub use artist_convergence::{V2Fold, fold_v2_placeholder};
+pub(crate) use artists::retire_split_credit;
 pub use copy_join::CopyJoinBlock;
 pub(crate) use merge_basis::same_name_joins;
 pub use merge_basis::{V2PlaceholderFacts, V2PlaceholderKept};

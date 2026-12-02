@@ -384,7 +384,7 @@ impl Reason {
             Self::OwnedOnAlbum => "You now have this track on this album.",
             Self::NoAlbumMatch => "DroppedNeedle couldn't work out which album this is.",
             Self::AlbumNotFound => {
-                "MusicBrainz has no release of the album you picked that these files can be matched to."
+                "No release of the album you picked has tracks these files line up with by title, number and length."
             }
             Self::TagsDisagree => {
                 "These files are tagged with an album they don't match closely enough to import on their own."
@@ -452,7 +452,9 @@ impl Reason {
             Self::NotPinnedEdition => {
                 "The files' tags name a different release from the one this download is for."
             }
-            Self::WrongAlbum => "The files belong to a different album by the same artist.",
+            Self::WrongAlbum => {
+                "The files are a different album than the one asked for (another album by the artist, or mostly songs by other artists)."
+            }
             Self::QualityRejected => {
                 "The files are outside the quality range in your download settings."
             }
@@ -549,7 +551,9 @@ impl Reason {
                 "Discard it, or choose Import: it replaces yours only if it is better, and yours then goes to the recycle bin."
             }
             Self::NoAlbumMatch => "Pick the album by hand with Match, or discard the folder.",
-            Self::AlbumNotFound => "Check that you picked the right album, then try Match again.",
+            Self::AlbumNotFound => {
+                "Check that you picked the right album (a single is its own album), then try Match again."
+            }
             Self::TagsDisagree => "Pick the album by hand with Match, or discard the folder.",
             Self::NotChosenEdition => {
                 "Use Match to import them anyway, or change the album's edition in the library first."
@@ -868,6 +872,15 @@ pub fn library_folder_wait(folder: Option<&std::path::Path>, problem: FolderProb
     match folder {
         Some(folder) => format!("Waiting: library folder {} {problem}.", folder.display()),
         None => format!("Waiting: the library folder {problem}."),
+    }
+}
+
+/// Fork: the answer to a person's match that did not take: the reason,
+/// what it was about (`detail`, when known), and what to do.
+pub fn refusal(reason: Reason, detail: Option<&str>) -> String {
+    match detail.map(str::trim).filter(|detail| !detail.is_empty()) {
+        Some(detail) => format!("{} {detail} {}", reason.message(), reason.action()),
+        None => format!("{} {}", reason.message(), reason.action()),
     }
 }
 

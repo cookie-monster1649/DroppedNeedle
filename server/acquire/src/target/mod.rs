@@ -50,6 +50,9 @@ pub struct TrackWant {
     pub no_album: Option<TrackReason>,
 }
 
+/// Fork: how many other editions' tracklists a search reads at most.
+pub const OTHER_EDITIONS: usize = 5;
+
 /// What to search for and how to judge the results.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchTarget {
@@ -280,6 +283,63 @@ impl Targets {
                 (Vec::new(), None)
             }
         }
+    }
+
+    /// Fork: the other editions of a release group with their tracklists,
+    /// for showing which edition a found copy is. Official ones first,
+    /// then MusicBrainz's order; at most [`OTHER_EDITIONS`] tracklists
+    /// are read, one per distinct track count. Empty when MusicBrainz
+    /// cannot list them.
+    pub async fn other_editions(
+        &self,
+        release_group_mbid: &str,
+        pinned: &str,
+    ) -> Vec<crate::search_jobs::candidates::EditionTracklist> {
+        let mut listed = match self.lookup.group_editions(release_group_mbid).await {
+            Ok(listed) => listed,
+            Err(error) => {
+                tracing::warn!(release_group_mbid, %error, "other editions unavailable");
+                return Vec::new();
+            }
+        };
+        listed.retain(|edition| {
+            edition.track_count > 0 && !edition.release_mbid.eq_ignore_ascii_case(pinned)
+        });
+        listed.sort_by_key(|edition| {
+            !edition
+                .status
+                .as_deref()
+                .is_some_and(|status| status.eq_ignore_ascii_case("official"))
+        });
+        let mut counts = std::collections::HashSet::new();
+        let mut found = Vec::new();
+        for edition in listed {
+            if found.len() >= OTHER_EDITIONS || !counts.insert(edition.track_count) {
+                continue;
+            }
+            let tracks = match self.lookup.release(&edition.release_mbid).await {
+                Ok(Some(release)) => expected_tracks(&release),
+                _ => continue,
+            };
+            if tracks.is_empty() {
+                continue;
+            }
+            found.push(crate::search_jobs::candidates::EditionTracklist {
+                info: crate::search_jobs::candidates::OtherEdition {
+                    release_mbid: edition.release_mbid.to_ascii_lowercase(),
+                    title: edition.title,
+                    date: edition.date,
+                    country: edition.country,
+                    formats: edition.media_formats,
+                    track_count: tracks.len(),
+                    disambiguation: edition
+                        .disambiguation
+                        .filter(|text| !text.trim().is_empty()),
+                },
+                tracks,
+            });
+        }
+        found
     }
 
     /// Log that a track came from a lone-track share, and why.
@@ -524,6 +584,13 @@ impl Targets {
             .as_deref()
             .map(|mbid| mbid.trim().to_ascii_lowercase())
             .unwrap_or_default();
+        // Fork: a want's asked length, from the provider that named it, so
+        // a lone-track search can tell the song from a longer or shorter
+        // version.
+        let want_seconds = crate::requests::ledger::is_want_key(&recording)
+            .then(|| plan.expected_tracks.first())
+            .flatten()
+            .and_then(|track| track.duration_seconds);
         let lone = |reason: TrackReason| SearchTarget {
             artist: task.artist_name.clone(),
             album_title: String::new(),
@@ -532,7 +599,8 @@ impl Targets {
                 track_number: 0,
                 disc_number: 1,
                 duration_seconds: None,
-                recording_mbid: Some(recording.clone()),
+                recording_mbid: Some(recording.clone())
+                    .filter(|id| !crate::requests::ledger::is_want_key(id)),
                 title: Some(title.clone()),
                 release_track_mbid: None,
                 isrcs: Vec::new(),
@@ -544,7 +612,7 @@ impl Targets {
             track: Some(TrackWant {
                 artist: task.artist_name.clone(),
                 title: title.clone(),
-                duration_seconds: None,
+                duration_seconds: want_seconds,
                 no_album: Some(reason),
             }),
         };
@@ -552,6 +620,43 @@ impl Targets {
             tracing::warn!(task_id = %task.id, %error, "track album lookup failed");
             TargetError::Unavailable(TrackReason::AlbumLookupUnavailable)
         };
+        // Asked for by name (fork): no recording to look up, so the track
+        // is searched for on its own and its files wait in review.
+        if crate::requests::ledger::is_want_key(&recording) {
+            let key = recording.clone();
+            let duration = self
+                .journal
+                .read("downloads.target.want_duration", move |store| {
+                    store.want_duration(&key)
+                })
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(task_id = %task.id, %error, "asked length unreadable");
+                    None
+                });
+            let key = recording.clone();
+            let album = self
+                .journal
+                .read("downloads.target.want_album", move |store| {
+                    store.want_album(&key)
+                })
+                .await
+                .ok()
+                .flatten();
+            let mut target = lone(TrackReason::RecordingUnknown);
+            // Fork: the album the song was asked for on (Spotify's) goes
+            // in the first search, so a folder of that album turns up.
+            if let Some(album) = album.filter(|album| !album.eq_ignore_ascii_case(&title)) {
+                target.album_title = album;
+            }
+            if let Some(track) = target.track.as_mut() {
+                track.duration_seconds = duration;
+            }
+            if let Some(expected) = target.tracklist.first_mut() {
+                expected.duration_seconds = duration;
+            }
+            return Ok(target);
+        }
         let candidates = match lookup
             .recording_releases(&recording)
             .await

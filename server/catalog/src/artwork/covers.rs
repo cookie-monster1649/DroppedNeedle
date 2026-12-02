@@ -471,7 +471,9 @@ pub async fn artist_cover_credit(
 }
 
 /// An album's own art: the folder image or embedded picture the library
-/// scan found. Never reaches out to the network. Pass the album's
+/// scan found. Fork: an album with neither whose Deezer match a person
+/// accepted gets that match's cover, downloaded once and kept in the
+/// artwork cache. Nothing else reaches out to the network. Pass the album's
 /// `cover_version` as `v`: a matching version is cached for good, an older
 /// one revalidates.
 #[utoipa::path(
@@ -520,7 +522,9 @@ pub async fn album_artwork(
 /// A library artist's picture, a mosaic of the art of their own albums.
 ///
 /// For artists the library holds with no MusicBrainz link, which have no
-/// picture of their own. Never reaches out to the network. Albums under
+/// picture of their own. Fork: an artist whose Deezer artist was found
+/// shows that artist's picture instead, downloaded once and kept in the
+/// artwork cache; nothing else reaches out to the network. Albums under
 /// the artist's name with the newest release come first, studio albums
 /// before compilations. Four or more covers give a 2x2 of the first four,
 /// two or three the first two crosswise, and one that cover alone. A

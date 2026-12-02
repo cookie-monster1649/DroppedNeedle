@@ -37,6 +37,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+pub mod bulk_requests;
 pub mod client_error;
 pub mod clients;
 pub mod db;
@@ -56,6 +57,7 @@ pub mod intake;
 pub mod landing;
 pub mod library_ready;
 pub mod library_removal;
+pub mod playlist_import;
 pub mod playlist_requests;
 pub mod plugin_events;
 pub mod plugin_source;
@@ -69,7 +71,8 @@ pub mod settings;
 pub mod setup_folders;
 pub mod slskd;
 pub mod sources;
-pub mod spotify_sync;
+// Fork: stand-in albums linked to their MusicBrainz group.
+pub mod stand_ins;
 pub mod target;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

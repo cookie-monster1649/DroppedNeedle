@@ -71,7 +71,9 @@ impl ImportSink for PlaylistImportSink {
                         plex_rating_key: rating_key,
                         library_file_id: None,
                         recording_mbid: track.recording_mbid.as_deref().and_then(clean_recording),
+                        spotify_track_id: None,
                         isrc: None,
+                        spotify_album_id: None,
                     })
                 })
                 .collect::<Vec<_>>();

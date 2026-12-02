@@ -15,6 +15,7 @@ pub mod auth;
 pub mod batches;
 pub mod error;
 pub mod http;
+pub mod identities;
 pub mod intake;
 pub mod ledger;
 pub mod mix;
@@ -23,6 +24,8 @@ pub mod models;
 pub mod quota;
 pub mod service;
 pub mod settle;
+// Fork: a source album's leftovers asked for one by one.
+pub mod source_leftovers;
 pub(crate) mod sql;
 pub mod sqlite;
 pub mod state;
@@ -42,6 +45,7 @@ pub fn routes() -> Routes<RequestsState> {
     Routes::new()
         .user(routes!(request_album_handler))
         .user(routes!(request_track_handler))
+        .user(routes!(request_want_handler))
         .user(routes!(request_batch_handler))
         .user(routes!(cancel_batch_handler))
         .user(routes!(active_handler))

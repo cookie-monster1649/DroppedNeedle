@@ -676,12 +676,14 @@ pub async fn get_album(
         .album_page_state(&record.id)
         .await?
         .ok_or(LibraryFailure::NotFound)?;
+    let provider_match = deps.catalog.album_provider_match(&record.id).await?;
     let mut album = album_views(deps, user_id, vec![record])
         .await?
         .pop()
         .ok_or(LibraryFailure::NotFound)?;
     attach_copy_hints(deps, std::slice::from_mut(&mut album)).await?;
     Ok(AlbumDetailView {
+        provider_match: provider_match.map(Into::into),
         album,
         management_hold: hold.map(|hold| ManagementHoldView {
             kind: hold.kind,
@@ -692,6 +694,7 @@ pub async fn get_album(
         row_revision: state.row_revision,
         listing_revision: state.listing_revision,
         pending_review_id: state.pending_review_id,
+        spotify_album_id: state.spotify_album_id,
         can_forget: state.can_forget,
     })
 }
@@ -893,7 +896,15 @@ pub async fn get_artist(
     let art_missing = artists_missing_art(deps, std::slice::from_ref(&record))
         .await?
         .contains(&record.id);
-    Ok(ArtistView::from((record, favorite, art_missing)))
+    let provider = if record.artist_mbid.is_none() {
+        deps.catalog.artist_provider_page(&record.id).await?
+    } else {
+        None
+    };
+    Ok(ArtistView {
+        provider: provider.map(Into::into),
+        ..ArtistView::from((record, favorite, art_missing))
+    })
 }
 
 /// One page of albums led by the artist. Unknown artists are 404.

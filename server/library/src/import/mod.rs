@@ -74,6 +74,10 @@
 //! snapshot and no first-management baseline: the files' first library
 //! state is the one the import wrote.
 
+/// Fork: how a skip begins when the file at the destination is a library
+/// track, so the landing can settle the copy as owned.
+pub const LIBRARY_HAS_IT_AT: &str = "the library already has this track at ";
+
 pub mod naming;
 pub(crate) mod sql;
 
@@ -482,8 +486,9 @@ impl Imports {
         let mut placements = build_placements(&ctx, root.policy, prepared, dests)?;
 
         // The commit seals the match against this document and makes no
-        // outside call, so it is kept first. A local-only album has none.
-        if local.is_none() {
+        // outside call, so it is kept first. A local-only album has none,
+        // nor do files placed as tagged (fork: no release id).
+        if local.is_none() && !release.id.trim().is_empty() {
             self.identify_store
                 .save_release(release, Lane::Background)
                 .map_err(|error| match error {
@@ -994,7 +999,27 @@ impl Imports {
                     placement.dest_rel
                 ))
             } else if occupied {
-                Some(format!("a file already sits at {}", placement.dest_rel))
+                // Fork: a library track indexed at the destination means the
+                // library has this song; anything else there is a stray file.
+                let indexed = self
+                    .db
+                    .read_blocking("import.occupant", |conn| {
+                        use rusqlite::OptionalExtension as _;
+                        Ok::<_, PublishError>(
+                            conn.query_row(
+                                crate::import::sql::OCCUPANT_AVAILABILITY.text(),
+                                rusqlite::params![ctx.root.id, placement.dest_rel],
+                                |row| row.get::<_, Availability>(0),
+                            )
+                            .optional()?,
+                        )
+                    })
+                    .map_err(store_fault)?;
+                Some(if indexed == Some(Availability::Indexed) {
+                    format!("{LIBRARY_HAS_IT_AT}{}", placement.dest_rel)
+                } else {
+                    format!("a file already sits at {}", placement.dest_rel)
+                })
             } else {
                 match planned_id
                     .unwrap_or_else(|| Err("no free track id for an imported file".to_owned()))
@@ -1103,6 +1128,7 @@ impl Imports {
             ingest_source: ctx.import.origin.as_str().to_owned(),
             join: join.clone(),
             track: None,
+            links: Vec::new(),
             set_aside: false,
             copy_seal: None,
         };
@@ -1179,6 +1205,7 @@ impl Imports {
                         folder: placement.copy_folder.clone(),
                     }),
                     set_aside: placement.set_aside,
+                    links: track.links.clone(),
                     ..dest_policy(placement.policy)
                 }),
                 replaces: None,

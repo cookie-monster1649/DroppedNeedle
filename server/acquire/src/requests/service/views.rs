@@ -207,9 +207,8 @@ impl RequestsService {
             .len() as u32;
         let follows = self.follows.pending_units().await?;
         let mixes = self.mixes.pending_count().await?;
-        let syncs = crate::spotify_sync::store::pending_grant_count(self.library.db())
-            .await
-            .map_err(|error| crate::requests::sqlite::lane_error("spotify_sync.pending", error))?;
+        // Fork: no playlist-sync grants (the fork's Spotify sync has none).
+        let syncs: u32 = 0;
         Ok(ActiveCountResponse {
             count: asks
                 .saturating_add(cards)

@@ -30,6 +30,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 
 use super::client_error::ClientError;
+use super::dispatch::DispatchOrigin;
 use super::downloads::TrackPosition;
 use super::downloads::journal::Journal;
 use super::downloads::quarantine::Blocklist;
@@ -372,14 +373,17 @@ impl SlskdSource {
             let keep = |hit: &super::slskd::SearchResult| {
                 !blocked.blocks_file(&hit.username, &hit.filename) && !tried.contains(&hit.username)
             };
-            let choice = soulseek::choose(self.repo.as_ref(), &target, keep)
-                .await
-                .map_err(|miss| match miss {
-                    SoulseekMiss::Search(error) => client_error(error),
-                    SoulseekMiss::Nothing { reason, detail } => {
-                        SourceError::rejected(reason, detail)
-                    }
-                })?;
+            let choice = soulseek::choose(
+                self.repo.as_ref(),
+                &target,
+                task.origin == DispatchOrigin::Upgrade,
+                keep,
+            )
+            .await
+            .map_err(|miss| match miss {
+                SoulseekMiss::Search(error) => client_error(error),
+                SoulseekMiss::Nothing { reason, detail } => SourceError::rejected(reason, detail),
+            })?;
             if let Some(reason) = choice.lone_reason {
                 self.targets.record_lone_track(&task, reason);
             }
@@ -775,6 +779,7 @@ impl UsenetSource {
     async fn candidates(
         &self,
         query: &IndexerQuery<'_>,
+        policy: &UsenetPolicy,
     ) -> (Vec<IndexerResult>, Vec<IndexerResult>) {
         let names: Vec<&str> = match query {
             IndexerQuery::Album(target) => {
@@ -789,7 +794,7 @@ impl UsenetSource {
         self.listed(query, RequestPriority::BackgroundSync)
             .await
             .into_iter()
-            .partition(|hit| self.refusals(hit, &names).is_empty())
+            .partition(|hit| self.refusals(hit, &names, policy).is_empty())
     }
 
     /// Search every indexer and drop what cannot be fetched: an NZB URL is
@@ -830,14 +835,19 @@ impl UsenetSource {
     /// title that says the recipe does not list it, or a size over the cap.
     /// `names` is what was asked for, which the title's words never count
     /// against.
-    fn refusals(&self, hit: &IndexerResult, names: &[&str]) -> Vec<CandidateRefusal> {
+    fn refusals(
+        &self,
+        hit: &IndexerResult,
+        names: &[&str],
+        policy: &UsenetPolicy,
+    ) -> Vec<CandidateRefusal> {
         let mut refusal = Vec::new();
-        if !self.policy.accepts_categories(&hit.usenet.category_ids)
-            || !self.policy.accepts_title(&hit.usenet.title, names)
+        if !policy.accepts_categories(&hit.usenet.category_ids)
+            || !policy.accepts_title(&hit.usenet.title, names)
         {
             refusal.push(CandidateRefusal::QualityOutsideRange);
         }
-        if !self.policy.within_size_cap(hit.usenet.size_bytes) {
+        if !policy.within_size_cap(hit.usenet.size_bytes) {
             refusal.push(CandidateRefusal::OverSizeCap);
         }
         refusal
@@ -857,12 +867,14 @@ impl UsenetSource {
         blocked: &Blocklist,
         tried: &HashSet<String>,
     ) -> Result<Vec<IndexerResult>, Reason> {
+        // Fork: an upgrade is judged against the capped recipe and band.
+        let policy = self.policy.for_task(task.origin == DispatchOrigin::Upgrade);
         let usable = |hit: &IndexerResult| {
             let identity = usenet_identity(&hit.usenet.title, hit.usenet.size_bytes);
             !blocked.blocks(&identity) && !tried.contains(&identity)
         };
         let (albums, mut refused) = if target.has_album() {
-            self.candidates(&IndexerQuery::Album(target)).await
+            self.candidates(&IndexerQuery::Album(target), &policy).await
         } else {
             (Vec::new(), Vec::new())
         };
@@ -882,10 +894,13 @@ impl UsenetSource {
             return Err(miss(&refused));
         };
         let (found, more_refused) = self
-            .candidates(&IndexerQuery::Track {
-                artist: &track.artist,
-                title: &track.title,
-            })
+            .candidates(
+                &IndexerQuery::Track {
+                    artist: &track.artist,
+                    title: &track.title,
+                },
+                &policy,
+            )
             .await;
         refused.extend(more_refused);
         let found: Vec<IndexerResult> = found.into_iter().filter(usable).collect();
@@ -945,7 +960,7 @@ impl UsenetSource {
             .iter()
             .map(|hit| {
                 let names = [target.artist.as_str(), target.album_title.as_str()];
-                Candidate::from_release(hit, target, self.refusals(hit, &names))
+                Candidate::from_release(hit, target, self.refusals(hit, &names, &self.policy))
             })
             .partition(|candidate| !candidate.is_refused());
         listing.extend(refused);

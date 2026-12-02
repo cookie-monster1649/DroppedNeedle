@@ -48,10 +48,12 @@ mod loops;
 pub mod loudness;
 mod sql;
 pub use loops::{LEFTOVERS_JOB, LOOPS};
+pub mod artist_match;
 pub mod management;
 pub mod matching;
 pub mod policy;
 pub mod preview;
+pub mod provider_match;
 pub mod publish;
 pub mod reasons;
 pub mod reconcile;
@@ -66,7 +68,9 @@ pub mod scans;
 pub mod service;
 pub mod settings;
 pub mod settings_models;
+// Fork: metadata sources other than MusicBrainz (stand-in ids).
 pub mod sound;
+pub mod sources;
 pub mod tags;
 pub mod wiring;
 

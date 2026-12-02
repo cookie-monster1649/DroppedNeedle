@@ -57,9 +57,6 @@ use crate::search_jobs::SearchJobs;
 use crate::search_jobs::store::JobStore;
 use crate::settings::{ConfigLidarrSettings, ConfigSpotifySettings};
 use crate::setup_folders::SetupFolders;
-use crate::spotify_sync::job::SpotifySyncJobs;
-use crate::spotify_sync::store::SyncStore;
-use crate::spotify_sync::{SpotifySync, WalkPorts};
 use crate::target::Targets;
 use crate::target::lookup::AlbumLookup;
 use crate::usenet::indexer::{Indexer, PluginIndexers};
@@ -103,7 +100,11 @@ pub const ACQUIRE_LOOPS: &[&str] = &[
     crate::downloads::worker::DOWNLOAD_WORKER_JOB,
     crate::probes::PROBE_JOB,
     crate::readiness::SOURCE_WATCH_JOB,
-    crate::spotify_sync::due::DUE_JOB,
+    crate::imports::spotify_sync::SYNC_JOB,
+    // Fork: a source album's leftovers.
+    crate::requests::source_leftovers::LEFTOVER_JOB,
+    // Fork: stand-in albums linked to their MusicBrainz group.
+    crate::stand_ins::LINK_JOB,
 ];
 
 /// The sections the acquisition clients are built from.
@@ -255,6 +256,15 @@ pub struct AcquireSetup {
     pub import_folder: Arc<ImportFolders>,
     /// Runs the Spotify import jobs; registered on the jobs table.
     pub spotify_import_jobs: Arc<SpotifyImportJobs>,
+    /// Fork: keeps synced Spotify playlists in step with Spotify.
+    pub spotify_sync: Arc<crate::imports::spotify_sync::SpotifySync>,
+    /// Fork: the MusicBrainz, Deezer and catalogue lookups at background
+    /// priority: the stand-in backfill's check.
+    pub background_lookups: Arc<crate::imports::spotify_resolve::Live>,
+    /// Fork: the admin-run import of a folder of playlist folders.
+    pub playlist_import: Arc<crate::playlist_import::PlaylistImport>,
+    /// Fork: an admin's bulk request of a playlist's missing songs.
+    pub bulk_requests: Arc<crate::bulk_requests::BulkRequests>,
     /// Finds the albums of the songs a playlist file import kept;
     /// registered on the jobs table.
     pub playlist_identify_jobs: Arc<PlaylistIdentifyJobs>,
@@ -264,10 +274,6 @@ pub struct AcquireSetup {
     /// A playlist's Request missing, its song requests and what its
     /// missing songs wait for.
     pub playlist_requests: Arc<PlaylistRequests>,
-    /// Spotify sync: its switch, its state and its passes.
-    pub spotify_sync: Arc<SpotifySync>,
-    /// Runs the sync passes; registered on the jobs table.
-    pub spotify_sync_jobs: Arc<SpotifySyncJobs>,
     /// The setup guide's look at the mounted folders.
     pub setup_folders: Arc<SetupFolders>,
 }
@@ -830,6 +836,7 @@ impl AcquireSetup {
             platform.ids.clone(),
             platform.settings.clone(),
         );
+        let album_lookup = ports.album_lookup.clone();
         let staging_root = config.imports_dir();
         let quota = Arc::new(QuotaLedger::new(config_store.live(), db.clone()));
         let deemix = DeemixWiring::build(platform, ports.providers.previews.clone());
@@ -862,7 +869,14 @@ impl AcquireSetup {
         let collections = ports.collections;
         let health = ports.providers.health.clone();
         let resolver = Arc::new(AlbumResolver::new(&ports.providers, config_store.live()));
+        // Fork: upstream's file-album resolver for playlist identify; the
+        // fork's Spotify import keeps its own resolver above.
+        let file_resolver = Arc::new(crate::imports::file_albums::AlbumResolver::new(
+            &ports.providers,
+            config_store.live(),
+        ));
         let spotify_client = SpotifyClient::new(&ports.providers);
+        let previews = ports.providers.previews.clone();
         let core = core(
             &stores,
             ids.clone(),
@@ -880,6 +894,13 @@ impl AcquireSetup {
                     },
                     albums: ports.albums,
                     events: events.clone(),
+                    // Fork: a stand-in album is checked at MusicBrainz first.
+                    stand_ins: Arc::new(crate::imports::spotify_resolve::Live::new(
+                        resolver.clone(),
+                        previews.clone(),
+                        db.clone(),
+                        droppedneedle_providers::RequestPriority::UserInitiated,
+                    )),
                 },
                 release_poll: ports.release_poll,
                 targets: clients.targets().clone(),
@@ -905,46 +926,61 @@ impl AcquireSetup {
             collections.playlists.clone(),
             db.clone(),
         ));
-        let sync_store = SyncStore::new(platform.db.clone(), platform.clock.clone(), queue.clone());
         let spotify_service = Arc::new(SpotifyImportService::new(
             spotify_client.clone(),
             spotify_settings.clone(),
             spotify_links.clone(),
             spotify_playlists.clone(),
             resolver.clone(),
-            sync_store.clone(),
         ));
+        let spotify_syncs = crate::imports::spotify_sync::SpotifySyncs::new(db.clone());
+        // Fork: the Spotify library and link resolver.
+        let background_lookups = Arc::new(crate::imports::spotify_resolve::Live::new(
+            resolver.clone(),
+            previews,
+            db.clone(),
+            droppedneedle_providers::RequestPriority::BackgroundSync,
+        ));
+        let spotify_library = Arc::new(crate::imports::spotify_library::SpotifyLibrary::new(
+            spotify_service.clone(),
+            (*background_lookups).clone(),
+            db.clone(),
+            core.requests.follows.clone(),
+        ));
+        // Fork: the playlist-folder import's download hold, shared with the
+        // playlist sync.
+        let playlist_hold = Arc::new(crate::playlist_import::hold::PlaylistHold::at(
+            crate::playlist_import::reports_dir(&db).join("hold.json"),
+        ));
+        let spotify_sync = Arc::new(crate::imports::spotify_sync::SpotifySync::new(
+            spotify_service.clone(),
+            spotify_playlists.clone(),
+            spotify_syncs.clone(),
+            Arc::new(crate::imports::spotify_sync::RequestsSync::new(
+                core.requests.clone(),
+            )),
+            spotify_library.clone(),
+            playlist_hold.clone(),
+        ));
+        let playlist_spotify = crate::playlist_import::SpotifyParts {
+            service: spotify_service.clone(),
+            library: spotify_library.clone(),
+            sync: spotify_sync.clone(),
+            hold: playlist_hold,
+        };
         let spotify_import_jobs = Arc::new(SpotifyImportJobs::new(spotify_service, events.clone()));
         let playlist_identify_jobs = Arc::new(PlaylistIdentifyJobs::new(
             collections.playlists.clone(),
-            resolver.clone(),
+            file_resolver,
             config_store.live(),
         ));
         let spotify_imports = SpotifyImports::new(platform.db.clone(), queue.clone());
-        let spotify_sync = Arc::new(SpotifySync::new(
-            spotify_client.clone(),
-            spotify_settings.clone(),
-            spotify_links.clone(),
-            collections.playlists.clone(),
-            sync_store.clone(),
-            events.clone(),
-            WalkPorts {
-                requests: core.requests.clone(),
-                library: droppedneedle_catalog::metadata::library::LocalCatalog::new(
-                    core.requests.library.db().clone(),
-                ),
-                resolver: resolver.clone(),
-                catalog: ports.catalog.clone(),
-            },
-        ));
-        let spotify_sync_jobs = Arc::new(SpotifySyncJobs::new(spotify_sync.clone()));
         let playlist_requests = Arc::new(PlaylistRequests::new(
             core.requests.clone(),
             collections.playlists.clone(),
             ports.catalog,
             spotify_imports.clone(),
             queue,
-            sync_store.clone(),
         ));
         let probes = Arc::new(LiveProbes::new(probe_cache.clone()));
         let imports = ImportsDeps {
@@ -958,7 +994,9 @@ impl AcquireSetup {
             spotify_playlists,
             resolver,
             spotify_imports,
-            syncs: sync_store,
+            spotify_syncs,
+            spotify_library,
+            spotify_sync: spotify_sync.clone(),
             probes: Arc::new(LiveProbes::bundle(&probes)),
             ids: ids.clone(),
             base_path: config.base_path.clone(),
@@ -1040,6 +1078,20 @@ impl AcquireSetup {
             landing.library().clone(),
         ));
 
+        let playlist_import = Arc::new(crate::playlist_import::PlaylistImport::new(
+            db.clone(),
+            background_lookups.clone(),
+            landing.library().clone(),
+            playlist_spotify,
+        ));
+
+        let bulk_requests = Arc::new(crate::bulk_requests::BulkRequests::new(
+            db.clone(),
+            core.requests.clone(),
+            core.journal.clone(),
+            album_lookup,
+        ));
+
         Ok(Self {
             db,
             requests: core.requests,
@@ -1066,9 +1118,11 @@ impl AcquireSetup {
             spotify_import_jobs,
             playlist_identify_jobs,
             deemix: deemix_checks,
-            spotify_sync,
-            spotify_sync_jobs,
             setup_folders,
+            spotify_sync,
+            background_lookups,
+            playlist_import,
+            bulk_requests,
         })
     }
 
@@ -1147,7 +1201,23 @@ impl AcquireSetup {
         crate::downloads::worker::spawn_download_worker(self.worker.clone(), supervisor)?;
         crate::held::spawn_held_prune(supervisor, self.held.clone())?;
         crate::import_folder::spawn_import_folder(supervisor, self.import_folder.clone())?;
-        crate::spotify_sync::due::spawn_due(supervisor, self.spotify_sync.clone())?;
+        crate::imports::spotify_sync::spawn_spotify_sync(supervisor, self.spotify_sync.clone())?;
+        // Fork: the playlist import's provider links, over its saved state.
+        crate::playlist_import::spawn_link_loop(supervisor, self.playlist_import.clone())?;
+        // Fork: bulk playlist requests, sent at their rate.
+        crate::bulk_requests::spawn_bulk_requests(supervisor, self.bulk_requests.clone())?;
+        // Fork: a source album's leftovers asked for one by one.
+        crate::requests::source_leftovers::spawn_source_leftovers(
+            supervisor,
+            self.requests.clone(),
+        )?;
+        // Fork: stand-in albums linked to their MusicBrainz group.
+        crate::stand_ins::spawn_stand_in_links(
+            supervisor,
+            self.requests.library.clone(),
+            self.flows.ticks.clone(),
+            self.background_lookups.clone(),
+        )?;
         crate::probes::spawn_probe_loop(
             supervisor,
             self.probe_cache.clone(),

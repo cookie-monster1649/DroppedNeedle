@@ -113,6 +113,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v3/acquire/playlists/{playlist_id}/rows": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Fork: where each entry of one of the caller's playlists stands (in the
+         *     library, missing, requested, fetching, held, failed), for the playlist
+         *     page's per-row status.
+         */
+        get: operations["get_playlist_rows"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v3/acquire/sabnzbd/status": {
         parameters: {
             query?: never;
@@ -188,7 +209,83 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v3/acquire/spotify/liked-songs/import": {
+    "/api/v3/acquire/spotify/imports/{playlist_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Fork: where the newest Spotify import into one of the caller's
+         *     playlists stands: the playlist page shows a loading state while it runs
+         *     and the error, with a retry, when it failed.
+         */
+        get: operations["get_spotify_import_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/acquire/spotify/library": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Fork: the caller's Spotify library sync: toggles, Spotify's counts,
+         *     and whether the link needs reconnecting for library access.
+         */
+        get: operations["get_spotify_library"];
+        /** Fork: turn the followed-artist and saved-album syncs on or off. */
+        put: operations["put_spotify_library"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/acquire/spotify/library/albums": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fork: the albums saved at Spotify, matched here, for the review. */
+        get: operations["list_spotify_saved_albums"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/acquire/spotify/library/albums/reviewed": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Fork: confirm the saved-album review: no album shows as new any more. */
+        post: operations["review_spotify_saved_albums"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/acquire/spotify/library/albums/scan": {
         parameters: {
             query?: never;
             header?: never;
@@ -198,32 +295,30 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Import the caller's Liked Songs as a playlist named "Liked Songs":
-         *     ensure the record, queue the import unless one is queued or running,
-         *     and answer the id at once. A link made before Liked Songs could be read
-         *     is refused until the caller reconnects.
+         * Fork: read the saved albums again now, in the background. Nothing is
+         *     requested.
          */
-        post: operations["import_liked_songs"];
+        post: operations["scan_spotify_saved_albums"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/v3/acquire/spotify/link": {
+    "/api/v3/acquire/spotify/library/artists/sync": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /**
-         * The caller's own Spotify link: whether there is one, and whether it may
-         *     read Liked Songs. Asks Spotify nothing.
-         */
-        get: operations["get_spotify_link"];
+        get?: never;
         put?: never;
-        post?: never;
+        /**
+         * Fork: follow the artists followed at Spotify now, in the background.
+         *     Follows only: auto-download stays off and nothing is downloaded.
+         */
+        post: operations["sync_spotify_artists"];
         delete?: never;
         options?: never;
         head?: never;
@@ -239,7 +334,8 @@ export interface paths {
         };
         /**
          * The caller's owned Spotify playlists. Unlinked reads as a 400,
-         *     upstream failures as a 502.
+         *     upstream failures as a 502. Fork: served from the last listing; Spotify
+         *     is read only with `refresh=true` (or when nothing was listed yet).
          */
         get: operations["list_spotify_playlists"];
         put?: never;
@@ -302,6 +398,51 @@ export interface paths {
          *     one; a non-absolute redirect origin is a 400.
          */
         put: operations["put_spotify_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/acquire/spotify/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Fork: "Sync all now": check the user's synced playlists and Liked Songs
+         *     now, in the background. At most once per five minutes, and never while
+         *     Spotify's wait runs; the 409 carries the sentence to show.
+         */
+        post: operations["sync_all_spotify"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/acquire/spotify/synced/{playlist_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Fork: whether one of the caller's playlists imported from Spotify is
+         *     kept in step with Spotify.
+         */
+        get: operations["get_spotify_sync"];
+        /**
+         * Fork: turn sync with Spotify on or off for one of the caller's
+         *     playlists imported from Spotify.
+         */
+        put: operations["put_spotify_sync"];
         post?: never;
         delete?: never;
         options?: never;
@@ -372,6 +513,70 @@ export interface paths {
         get: operations["restore_report"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/admin/bulk-requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The latest bulk requests, newest first.
+         *     `GET /api/v3/admin/bulk-requests`.
+         */
+        get: operations["bulk_runs_handler"];
+        put?: never;
+        /**
+         * Estimate, or start, a bulk request of a playlist's missing songs.
+         *     `POST /api/v3/admin/bulk-requests`.
+         */
+        post: operations["bulk_start_handler"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/admin/bulk-requests/{run_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * One bulk request with each song and what became of it.
+         *     `GET /api/v3/admin/bulk-requests/{run_id}`.
+         */
+        get: operations["bulk_status_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/admin/bulk-requests/{run_id}/state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Pause, resume or cancel a bulk request.
+         *     `POST /api/v3/admin/bulk-requests/{run_id}/state`.
+         */
+        post: operations["bulk_state_handler"];
         delete?: never;
         options?: never;
         head?: never;
@@ -486,6 +691,132 @@ export interface paths {
         get: operations["admin_import_list_plex"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/admin/playlist-import/dry-run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start a dry run: tags read, songs resolved, a report written; the
+         *     library is left as it is.
+         *     `POST /api/v3/admin/playlist-import/dry-run`.
+         */
+        post: operations["playlist_import_dry_run_handler"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/admin/playlist-import/link-ids": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Fork: link the files an earlier import put in (or found) to their
+         *     Spotify ids and ISRCs again, over the saved state, with no re-import;
+         *     the import report is written again with the section. The link loop does
+         *     the same on its own.
+         *     `POST /api/v3/admin/playlist-import/link-ids`.
+         */
+        post: operations["playlist_import_link_ids_handler"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/admin/playlist-import/release-hold": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Fork: release the download hold now: synced playlists the import
+         *     covers ask for their songs again, and the songs held back are asked for.
+         *     `POST /api/v3/admin/playlist-import/release-hold`.
+         */
+        post: operations["playlist_import_release_hold_handler"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/admin/playlist-import/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start the import itself; a run stopped early goes on where it was.
+         *     `POST /api/v3/admin/playlist-import/run`.
+         */
+        post: operations["playlist_import_run_handler"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/admin/playlist-import/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What the playlist import is doing, and how its last run ended.
+         *     `GET /api/v3/admin/playlist-import/status`.
+         */
+        get: operations["playlist_import_status_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/admin/playlist-import/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Fork: stop a running import gracefully: it ends after the file it is
+         *     on, and what it did is kept for the next run.
+         *     `POST /api/v3/admin/playlist-import/stop`.
+         */
+        post: operations["playlist_import_stop_handler"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2452,6 +2783,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v3/downloads/manual-import/fetches/{fetch_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * How a fetch from a link is going.
+         *     `GET /api/v3/downloads/manual-import/fetches/{fetch_id}`.
+         */
+        get: operations["manual_fetch_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v3/downloads/quarantine": {
         parameters: {
             query?: never;
@@ -2800,6 +3151,69 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v3/downloads/{task_id}/manual-import/link": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Fetch a still-hunting song's audio from a YouTube or SoundCloud link
+         *     and import it. Answers the fetch at once; follow it with
+         *     `GET /api/v3/downloads/manual-import/fetches/{fetch_id}`.
+         *     `POST /api/v3/downloads/{task_id}/manual-import/link`.
+         */
+        post: operations["manual_link_handler"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/downloads/{task_id}/manual-import/links": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * YouTube links the app already knows for a still-hunting song.
+         *     `GET /api/v3/downloads/{task_id}/manual-import/links`.
+         */
+        get: operations["manual_links_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/downloads/{task_id}/manual-import/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import one uploaded audio file as a still-hunting song: it goes in at
+         *     the song's place, and the download is settled.
+         *     `POST /api/v3/downloads/{task_id}/manual-import/upload`.
+         */
+        post: operations["manual_upload_handler"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v3/events/stream": {
         parameters: {
             query?: never;
@@ -3127,6 +3541,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v3/held/{entry_id}/match-spotify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Fork: import a held entry's files as a song from the owner's Spotify
+         *     playlists, tagged from Spotify's metadata with its Spotify id and ISRC.
+         *     `POST /api/v3/held/{entry_id}/match-spotify`.
+         */
+        post: operations["match_spotify_handler"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v3/held/{entry_id}/recheck": {
         parameters: {
             query?: never;
@@ -3142,6 +3577,27 @@ export interface paths {
          *     `POST /api/v3/held/{entry_id}/recheck`.
          */
         post: operations["recheck_handler"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/held/{entry_id}/spotify-candidates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Fork: songs from the owner's playlists imported from Spotify that a held
+         *     entry's files could be matched to.
+         *     `GET /api/v3/held/{entry_id}/spotify-candidates`.
+         */
+        get: operations["spotify_candidates_handler"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3814,6 +4270,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v3/library/albums/{album_id}/provider-match": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Fork: accept an album's best guess from another catalogue ("Use this"),
+         *     or turn it down ("Not it"). Accepting gives the album the guess's
+         *     cover, year, label, genres and track list, and links the album and the
+         *     files the track list accounts for to it.
+         */
+        put: operations["decide_provider_match"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v3/library/albums/{album_id}/reidentification/releases": {
         parameters: {
             query?: never;
@@ -4010,7 +4488,9 @@ export interface paths {
         };
         /**
          * An album's own art: the folder image or embedded picture the library
-         *     scan found. Never reaches out to the network. Pass the album's
+         *     scan found. Fork: an album with neither whose Deezer match a person
+         *     accepted gets that match's cover, downloaded once and kept in the
+         *     artwork cache. Nothing else reaches out to the network. Pass the album's
          *     `cover_version` as `v`: a matching version is cached for good, an older
          *     one revalidates.
          */
@@ -4131,6 +4611,52 @@ export interface paths {
          *     back, and the cleanup leaves it on them.
          */
         post: operations["undo_artist_repair"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/library/artist-suggestions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Fork: artists with no MusicBrainz link, each with a library artist that
+         *     is plainly the same to merge into or the MusicBrainz artist of the same
+         *     name to link. Taking one goes through the artist merge or the
+         *     MusicBrainz link routes.
+         */
+        get: operations["list_artist_suggestions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/library/artist-suggestions/exact-name": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Fork: how many open best guesses are exact-name and the only
+         *     MusicBrainz artist of their name. Ambiguous names are never counted.
+         */
+        get: operations["count_exact_guesses"];
+        put?: never;
+        /**
+         * Fork: link every exact-name best guess that is the only MusicBrainz
+         *     artist of its name, as the calling admin.
+         */
+        post: operations["accept_exact_guesses"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4367,7 +4893,9 @@ export interface paths {
         /**
          * A library artist's picture, a mosaic of the art of their own albums.
          * @description For artists the library holds with no MusicBrainz link, which have no
-         *     picture of their own. Never reaches out to the network. Albums under
+         *     picture of their own. Fork: an artist whose Deezer artist was found
+         *     shows that artist's picture instead, downloaded once and kept in the
+         *     artwork cache; nothing else reaches out to the network. Albums under
          *     the artist's name with the newest release come first, studio albums
          *     before compilations. Four or more covers give a 2x2 of the first four,
          *     two or three the first two crosswise, and one that cover alone. A
@@ -4406,6 +4934,26 @@ export interface paths {
          *     of its name.
          */
         delete: operations["clear_artist_link"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/library/artists/{id}/suggestion": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Fork: an artist's suggestion is not them ("Not it"). It is not offered
+         *     again.
+         */
+        delete: operations["decline_artist_suggestion"];
         options?: never;
         head?: never;
         patch?: never;
@@ -4668,6 +5216,27 @@ export interface paths {
         get: operations["list_duplicate_albums"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/library/duplicates/tidy-plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Fork: what "Tidy up" does to one group of the Duplicates page: the
+         *     album to keep and the surplus copies. Changes nothing; the page merges
+         *     and recycles through the usual routes.
+         */
+        post: operations["tidy_duplicates_plan"];
         delete?: never;
         options?: never;
         head?: never;
@@ -6277,7 +6846,10 @@ export interface paths {
         };
         /**
          * Albums whose match is a best guess waiting for a look (or, with
-         *     `state=unmatched`, albums nothing fits). Newest first.
+         *     `state=unmatched`, albums nothing fits). Newest first. Fork: an album
+         *     nothing on MusicBrainz fits whose best guess is strong (0.85 or more on
+         *     the common 0-to-1 scale, from MusicBrainz or Deezer) is on the best
+         *     guess list, with its own state still `unmatched`.
          */
         get: operations["list_unconfirmed"];
         put?: never;
@@ -7138,30 +7710,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v3/playlists/{playlist_id}/sync": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * A playlist's Spotify sync: whether it is on, whether its songs are
-         *     requested by themselves, and how far it has got.
-         */
-        get: operations["get_sync_handler"];
-        /**
-         * Turn a playlist's Spotify sync on or off, for its owner. Turning it on
-         *     as a plain user asks an admin to approve its requests.
-         */
-        put: operations["put_sync_handler"];
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v3/playlists/{playlist_id}/tracks": {
         parameters: {
             query?: never;
@@ -7242,28 +7790,6 @@ export interface paths {
         put?: never;
         /** Ask for one entry's song alone, on its album. */
         post: operations["request_song_handler"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v3/playlists/{playlist_id}/tracks/{track_id}/spotify-album": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Keep a song the sync moved to the artist's own album on the album
-         *     Spotify lists it on, for the playlist's owner. The sync's waiting
-         *     request for the moved album is cancelled, and the next pass asks for
-         *     the song on Spotify's album.
-         */
-        post: operations["keep_spotify_album_handler"];
         delete?: never;
         options?: never;
         head?: never;
@@ -8570,80 +9096,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v3/requests/playlist-sync-approvals": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * The synced playlists of plain users waiting for an admin to approve
-         *     their requests, and the approvals that stand.
-         */
-        get: operations["sync_approvals_handler"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v3/requests/playlist-sync-approvals/{playlist_id}/approve": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Approve a synced playlist's requests: its songs are then requested by
-         *     themselves, inside the owner's quota.
-         */
-        post: operations["approve_sync_handler"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v3/requests/playlist-sync-approvals/{playlist_id}/reject": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Turn down a synced playlist's requests. Its new songs are still added. */
-        post: operations["reject_sync_handler"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v3/requests/playlist-sync-approvals/{playlist_id}/revoke": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Take back a synced playlist's approval. Its new songs are still added. */
-        post: operations["revoke_sync_handler"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v3/requests/retry/{musicbrainz_id}": {
         parameters: {
             query?: never;
@@ -8820,6 +9272,48 @@ export interface paths {
         put?: never;
         /** Pause one wanted watch. `POST /api/v3/requests/wanted/{musicbrainz_id}/stop`. */
         post: operations["wanted_stop_handler"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/requests/wants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask for one track by name, with no MusicBrainz id.
+         *     `POST /api/v3/requests/wants`. Same approval gate as tracks. Answers 202
+         *     with the request key.
+         */
+        post: operations["request_want_handler"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/resolve/spotify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Fork: the album, song or artist here a pasted Spotify link names.
+         *     Never a guess: no confident match answers `found: false` with the
+         *     Spotify name.
+         */
+        get: operations["resolve_spotify_link"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -9832,6 +10326,27 @@ export interface paths {
          */
         get: operations["import_folder_status_handler"];
         put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/settings/library/playlist-folders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read the live playlist folders setting. */
+        get: operations["get_playlist_folders"];
+        /**
+         * Save the live playlist folders root. Each user's playlists are
+         *     kept there as folders of hardlinks to the library files.
+         */
+        put: operations["put_playlist_folders"];
         post?: never;
         delete?: never;
         options?: never;
@@ -11253,6 +11768,12 @@ export interface components {
              */
             audiodb_name_search_fallback: boolean;
             /**
+             * @description Fork: search Deezer beside MusicBrainz, adding the albums and
+             *     artists MusicBrainz does not have.
+             * @default true
+             */
+            deezer_search_enabled: boolean;
+            /**
              * @description Direct remote images.
              * @default true
              */
@@ -11347,11 +11868,21 @@ export interface components {
             /** @description The album's pending identification review, if any. */
             pending_review_id?: string | null;
             /**
+             * @description Fork: the album's accepted match from another catalogue (Deezer),
+             *     for an album MusicBrainz does not know.
+             */
+            provider_match?: null | components["schemas"]["AlbumProviderMatchView"];
+            /**
              * Format: int64
              * @description The album row's revision, which a change to its grouping and its
              *     removal echo.
              */
             row_revision: number;
+            /**
+             * @description Fork: the Spotify album its tracks came from, for "Add to
+             *     MusicBrainz" and "Match to MusicBrainz" from Spotify's data.
+             */
+            spotify_album_id?: string | null;
         };
         /** @description One edition (MusicBrainz release) of an album. */
         AlbumEditionItem: {
@@ -11557,6 +12088,28 @@ export interface components {
             /** @description Sampled tracks: in album order, or in the audition's play order. */
             tracks?: components["schemas"]["PreviewTrackItem"][];
         };
+        /** @description Fork: an album's accepted match from another catalogue. */
+        AlbumProviderMatchView: {
+            artist_name: string;
+            artist_picture_url?: string | null;
+            genres: string[];
+            label?: string | null;
+            /** @description `deezer`. */
+            provider: string;
+            provider_album_id: string;
+            provider_artist_id?: string | null;
+            /** @description `album`, `ep`, `single` or `compile`. */
+            record_type?: string | null;
+            /** @description `YYYY-MM-DD`. */
+            release_date?: string | null;
+            title: string;
+            /** @description The provider's track list, in album order. */
+            tracks: components["schemas"]["ProviderTrackView"][];
+            /** @description The barcode. */
+            upc?: string | null;
+            /** @description The album's page on the provider. */
+            url: string;
+        };
         /**
          * @description One album as a row in a list: discover shelves, charts and the
          *     catalog's discovery rows share it. Absent means unknown.
@@ -11750,7 +12303,7 @@ export interface components {
             guess_contradicted: boolean;
             /** @description Local album id. */
             id: string;
-            /** @description `local_only` or `linked`. */
+            /** @description `linked` (MusicBrainz), `deezer` (fork) or `local_only`. */
             identity_state: string;
             /** @description True for compilations and various-artists sets. */
             is_compilation: boolean;
@@ -12522,6 +13075,24 @@ export interface components {
              */
             total: number;
         };
+        /** @description Fork: what other catalogues know of an artist with no MusicBrainz link. */
+        ArtistProviderView: {
+            /**
+             * Format: int64
+             * @description Fans there.
+             */
+            fans?: number | null;
+            /**
+             * @description The genres of the artist's albums' accepted matches, most albums
+             *     first.
+             */
+            genres: string[];
+            /** @description `deezer`. */
+            provider: string;
+            provider_artist_id?: string | null;
+            /** @description The artist's page there. */
+            url?: string | null;
+        };
         /**
          * @description `GET /artists/{artist_mbid}/purchase-options`: the artist's own store
          *     pages (Bandcamp, merch shop).
@@ -12649,6 +13220,49 @@ export interface components {
          * @enum {string}
          */
         ArtistStandardization: "credited" | "canonical";
+        /** @description Fork: an artist with no MusicBrainz link, and what to do about it. */
+        ArtistSuggestionView: {
+            /**
+             * Format: int64
+             * @description Albums the artist leads.
+             */
+            album_count: number;
+            artist_id: string;
+            /**
+             * Format: int64
+             * @description The revision a link or merge names.
+             */
+            artist_revision: number;
+            /** @description The artist's page on Deezer, whose picture the artist shows. */
+            deezer_url?: string | null;
+            /**
+             * Format: int64
+             * @description Deezer fans, a hint of who this is.
+             */
+            fans?: number | null;
+            /** @description Merge the artist into this one. */
+            merge?: null | components["schemas"]["SuggestedMergeView"];
+            /**
+             * @description Link the artist to this MusicBrainz artist; null when a merge is
+             *     suggested instead.
+             */
+            musicbrainz?: null | components["schemas"]["SuggestedMusicBrainzArtistView"];
+            name: string;
+            /**
+             * @description Why nothing settled it yet, one short line (fork: the evidence
+             *     ladder); null until the ladder checked it.
+             */
+            open_reason?: string | null;
+            /**
+             * Format: int64
+             * @description Indexed tracks crediting the artist.
+             */
+            track_count: number;
+        };
+        /** @description Fork: every open artist suggestion. */
+        ArtistSuggestionsView: {
+            items: components["schemas"]["ArtistSuggestionView"][];
+        };
         /** @description One catalog artist. */
         ArtistView: {
             /**
@@ -12689,7 +13303,7 @@ export interface components {
             favorite: boolean;
             /** @description Local artist id. */
             id: string;
-            /** @description `local_only` or `linked`. */
+            /** @description `linked` (MusicBrainz), `deezer` (fork) or `local_only`. */
             identity_state: string;
             /**
              * Format: int64
@@ -12699,6 +13313,12 @@ export interface components {
             led_track_count: number;
             /** @description Display name. */
             name: string;
+            /**
+             * @description Fork: for an artist with no MusicBrainz link, what other catalogues
+             *     (Deezer) know: its page there and the genres of its albums'
+             *     accepted matches. Set on the artist's own read only.
+             */
+            provider?: null | components["schemas"]["ArtistProviderView"];
             /**
              * Format: int64
              * @description Streamable tracks credited to this artist.
@@ -13234,6 +13854,32 @@ export interface components {
          * @enum {string}
          */
         BulkAction: "keep_tagged" | "exclude" | "accept";
+        /** @description Start a bulk request of a playlist's missing songs. */
+        BulkStartRequest: {
+            /** @description Only estimate what would be sent; nothing is started. */
+            dry_run?: boolean;
+            /**
+             * Format: int64
+             * @description Songs sent per hour at most (default 60).
+             */
+            per_hour?: number | null;
+            /**
+             * Format: int64
+             * @description Stop after this many songs for a look (default 0: no pilot).
+             */
+            pilot?: number | null;
+            playlist_id: string;
+        };
+        /** @description The estimate, and the run when one started. */
+        BulkStartResponse: {
+            estimate: components["schemas"]["Estimate"];
+            status?: null | components["schemas"]["RunStatus"];
+        };
+        /** @description Change a bulk request's state. */
+        BulkStateRequest: {
+            /** @description `running` (resume, also past a pilot), `paused` or `cancelled`. */
+            state: components["schemas"]["RunState"];
+        };
         /** @description How much the server holds. */
         BundleCounts: {
             /**
@@ -13635,7 +14281,7 @@ export interface components {
          * @description The stable code of a [`CandidateNote`].
          * @enum {string}
          */
-        CandidateNoteCode: "complete" | "incomplete" | "title_conflict" | "lengths" | "quality" | "no_tracklist" | "names_album" | "title_unclear" | "strong" | "weak" | "turned_down_before";
+        CandidateNoteCode: "complete" | "incomplete" | "title_conflict" | "lengths" | "quality" | "no_tracklist" | "names_album" | "title_unclear" | "strong" | "weak" | "turned_down_before" | "other_edition";
         /**
          * @description Why a candidate is outside the download settings. Declared in the order
          *     the page names them: the first that applies is shown.
@@ -15149,6 +15795,11 @@ export interface components {
             landed_release_group_mbids: string[];
             /**
              * Format: int64
+             * @description Fork: tasks waiting to start, however many the list pages hold.
+             */
+            queued_count: number;
+            /**
+             * Format: int64
              * @description Moves whenever the viewer's queue changes structurally (not on
              *     byte progress). Refetch the list when it moves.
              */
@@ -15316,6 +15967,12 @@ export interface components {
              */
             upgrade_allowed: boolean;
             /**
+             * @description Best tier an upgrade download may take; recipe entries above it are
+             *     skipped for upgrades. Requests keep the full recipe.
+             * @default lossless
+             */
+            upgrade_quality_max: string;
+            /**
              * Format: int64
              * @description Usenet retention in days (0 unknown).
              * @default 0
@@ -15474,6 +16131,11 @@ export interface components {
              */
             held_for_review: boolean;
             id: string;
+            /**
+             * @description Fork: the library album this task's files landed in, so a task with
+             *     no release group (a want) still links to its album.
+             */
+            library_album_id?: string | null;
             /**
              * @description A library album whose edition is a guess of this album, though its
              *     files name another: "You may have this".
@@ -16235,10 +16897,17 @@ export interface components {
         EditionTagsBody: {
             /**
              * Format: int64
-             * @description The `identity_revision` the edition status showed.
+             * @description The `identity_revision` the edition status showed; 0 for a
+             *     `deezer:` edition.
              */
             expected_identity_revision: number;
-            /** @description The album's edition, as the edition status showed it. */
+            /**
+             * @description The album's edition, as the edition status showed it. Fork: for an
+             *     album with an accepted Deezer match and no MusicBrainz link,
+             *     `deezer:` and the match's `provider_album_id`, which writes the
+             *     match's album, album artist, artist, title, track number, date,
+             *     ISRC and label, and no MusicBrainz id.
+             */
             release_mbid: string;
         };
         /** @description A tag write as the edition sheet shows it. */
@@ -16447,6 +17116,19 @@ export interface components {
             /** @description The single error payload. */
             error: components["schemas"]["ErrorBody"];
         };
+        /** @description What a run of a playlist would send, read before anything is sent. */
+        Estimate: {
+            /** @description Albums with two or more of them, each one album download. */
+            album_groups: number;
+            /** @description Songs asked for on their own, by name (no recording known). */
+            by_name: number;
+            /** @description Songs asked for on their own, by recording. */
+            by_recording: number;
+            /** @description Songs in those albums. */
+            grouped_songs: number;
+            /** @description Songs the library does not play. */
+            missing: number;
+        };
         /** @description The caller's saved cities, in picker order. */
         EventCitiesResponse: {
             /** @description Cities in order. */
@@ -16592,6 +17274,13 @@ export interface components {
          * @enum {string}
          */
         EvidenceSource: "listenbrainz" | "lastfm" | "musicbrainz";
+        /** @description Fork: what "Accept all exact-name best guesses" covers or did. */
+        ExactGuessesView: {
+            /** @description Guesses it covers (GET), or linked (POST). */
+            count: number;
+            /** @description Guesses left because another record holds the artist (POST only). */
+            left: number;
+        };
         /**
          * @description The built-in example albums a script is shown against: one disc, two
          *     discs with an edition note, and an album artist whose name another
@@ -17245,6 +17934,11 @@ export interface components {
              */
             next_retry_at?: number | null;
             origin: components["schemas"]["EntryOrigin"];
+            /**
+             * @description Fork: each reason the entry's files are held for, once, said for
+             *     all of them (the artists they claim, the quality they are).
+             */
+            reasons: components["schemas"]["HeldReasonSummary"][];
             /** @description The song, for a track download. */
             recording_mbid?: string | null;
             release_group_mbid?: string | null;
@@ -17299,6 +17993,13 @@ export interface components {
             recording_mbid?: string | null;
             release_mbid?: string | null;
             release_track_mbid?: string | null;
+            /**
+             * Format: double
+             * @description Fork: that song's length.
+             */
+            requested_duration_seconds?: number | null;
+            /** @description Fork: the song the track download asked for, when it was one. */
+            requested_title?: string | null;
             /** @description `soulseek`, `usenet`, `plugin:<key>`, `upload` or `import_folder`. */
             source: string;
             source_task_id?: string | null;
@@ -17318,6 +18019,16 @@ export interface components {
         HeldMatchRequest: {
             file_ids?: number[] | null;
             release_group_mbid: string;
+        };
+        /** @description One reason an entry holds files for, said once for all of them. */
+        HeldReasonSummary: {
+            /** @description What the person can do about it. */
+            action: string;
+            /** @description How many of the entry's files it holds. */
+            count: number;
+            reason: components["schemas"]["Reason"];
+            /** @description What is wrong, for all of them. */
+            text: string;
         };
         /** @description Bulk re-check: these entries, in order, or every entry. */
         HeldRecheckAllRequest: {
@@ -17385,6 +18096,12 @@ export interface components {
         HeldScopesResponse: {
             held_scopes: components["schemas"]["HeldScopeView"][];
             policy_revision: string;
+        };
+        /** @description Fork: the Spotify song picked, and the files it takes (all when left out). */
+        HeldSpotifyMatchRequest: {
+            /** @description The playlist entry the song was read from. */
+            entry_id: string;
+            file_ids?: number[] | null;
         };
         /**
          * @description How much of one release group the library holds, over every album that
@@ -17476,6 +18193,15 @@ export interface components {
              * @description Total pages (at least 1).
              */
             total_pages: number;
+        };
+        /** @description The hold's state, for the status. */
+        HoldStatus: {
+            /** @description Songs held back, waiting to be asked for. */
+            deferred_songs: number;
+            /** @description Spotify playlists the hold covers. */
+            playlists: number;
+            /** @description `off` (no playlists known), `holding`, `released` or `finished`. */
+            state: string;
         };
         /**
          * @description Home: its sections, in page order, plus the page-level fields. A
@@ -17622,11 +18348,6 @@ export interface components {
             /** @description The reason as a plain sentence. */
             reason_text?: string | null;
         };
-        /**
-         * @description Why an import failed, read from the job's code.
-         * @enum {string}
-         */
-        ImportFailureReason: "not_linked" | "unavailable" | "forbidden" | "rate_limited" | "save_failed" | "other";
         /**
          * @description The folder on the server DroppedNeedle imports music from by itself and
          *     empties as it goes. An empty path turns it off.
@@ -17923,6 +18644,14 @@ export interface components {
          * @enum {string}
          */
         KeptWhy: "changed" | "not_in_bin" | "not_plain_file" | "unreadable";
+        /** @description A YouTube link the app already knows for a song. */
+        KnownLink: {
+            album_name: string;
+            artist_name: string;
+            title: string;
+            url: string;
+            video_id: string;
+        };
         /** @description `GET /albums/{album_id}/lastfm`. */
         LastFmAlbumEnrichment: {
             /**
@@ -19173,11 +19902,6 @@ export interface components {
             ended?: boolean | null;
         };
         /**
-         * @description Whether a Spotify link may read Liked Songs.
-         * @enum {string}
-         */
-        LikedSongsAccess: "ready" | "needs_reconnect";
-        /**
          * @description One account the caller linked, on any service. Never carries the
          *     stored secret.
          */
@@ -20101,6 +20825,38 @@ export interface components {
             expected_operation_row_revision: number;
             idempotency_key: string;
         };
+        /** @description One fetch from a link, as the person's tab follows it. */
+        ManualFetch: {
+            id: string;
+            /** @description What went wrong, or what became of the file. */
+            message?: string | null;
+            /**
+             * Format: double
+             * @description Downloaded so far, 0 to 100, while fetching.
+             */
+            percent?: number | null;
+            state: components["schemas"]["ManualFetchState"];
+            task_id: string;
+        };
+        /**
+         * @description How a fetch from a link is going.
+         * @enum {string}
+         */
+        ManualFetchState: "fetching" | "importing" | "done" | "failed";
+        /** @description A link to fetch the song from. */
+        ManualLinkRequest: {
+            /** @description A youtube.com, youtu.be, music.youtube.com or soundcloud.com page. */
+            url: string;
+        };
+        /** @description YouTube links the app already knows for the song. */
+        ManualLinksResponse: {
+            links: components["schemas"]["KnownLink"][];
+        };
+        /** @description The upload form: one `file` part, an audio file. */
+        ManualUploadForm: {
+            /** Format: binary */
+            file: string;
+        };
         /** @description Match a file by hand. */
         MatchFileBody: {
             /**
@@ -20308,6 +21064,11 @@ export interface components {
          * @enum {string}
          */
         MixTrackKind: "artist" | "sound" | "new";
+        /**
+         * @description Which run.
+         * @enum {string}
+         */
+        Mode: "dry_run" | "import" | "link_ids";
         /** @description `GET /albums/{album_id}/more-by-artist`. */
         MoreByArtistResponse: {
             /** @description Other release groups by the artist, in MusicBrainz browse order. */
@@ -21094,6 +21855,21 @@ export interface components {
              */
             sidecar_patterns: string[];
         };
+        /** @description Fork: another edition of the asked album, as the downloads page shows it. */
+        OtherEdition: {
+            country?: string | null;
+            /** @description Release date as MusicBrainz gives it. */
+            date?: string | null;
+            /** @description MusicBrainz's note telling it apart ("deluxe edition"). */
+            disambiguation?: string | null;
+            /** @description Media formats ("CD", "Digital Media"). */
+            formats: string[];
+            /** @description Release MBID, lowercase. */
+            release_mbid: string;
+            title: string;
+            /** @description Audio tracks on it. */
+            track_count: number;
+        };
         /** @description One of the person's own albums on their shelves. */
         OwnShelfAlbum: {
             /** @description The album, with its library id. */
@@ -21839,6 +22615,7 @@ export interface components {
                  * @description How many people marked the match "Looks wrong".
                  */
                 looks_wrong_count: number;
+                provider_guess?: null | components["schemas"]["ProviderGuessView"];
                 reason: components["schemas"]["ReasonView"];
                 release_group_mbid?: string | null;
                 release_mbid?: string | null;
@@ -22109,6 +22886,11 @@ export interface components {
              *     `refusal` is not empty). Without it such a pick answers 409.
              */
             confirm_policy_break?: boolean;
+            /**
+             * @description Fork: take the copy as the other edition it holds (its
+             *     `other_edition.release_mbid`); the request switches to it.
+             */
+            edition?: string | null;
         };
         /** @description The download a pick started. */
         PickResponse: {
@@ -22367,13 +23149,34 @@ export interface components {
          * @enum {string}
          */
         PlaylistEntryState: "requestable" | "no_album_yet" | "finding_album" | "awaiting_approval" | "downloading" | "awaiting_review" | "album_in_library" | "rejected" | "queued";
+        /**
+         * @description The folder each user's playlists are mirrored into as hardlinks to the
+         *     library files. An empty path turns it off.
+         */
+        PlaylistFolders: {
+            /**
+             * @description Optional explicit Nextcloud user per DroppedNeedle username, written
+             *     into the folders' `.users.json` for the host helper; it wins over
+             *     matching by email or SSO identity.
+             * @default {}
+             */
+            nextcloud_users: {
+                [key: string]: string;
+            };
+            /**
+             * @description An absolute folder path as the server sees it, on the same mount as
+             *     the library, or empty for off.
+             * @default
+             */
+            path: string;
+        };
         /** @description Where the Spotify import of a playlist stands, while it is not done. */
         PlaylistImportState: {
             /** @enum {string} */
             state: "running";
         } | {
-            /** @description Why. */
-            reason: components["schemas"]["ImportFailureReason"];
+            /** @description What went wrong, user-safe (fork: the import's message). */
+            message: string;
             /** @enum {string} */
             state: "failed";
         };
@@ -22490,6 +23293,20 @@ export interface components {
              */
             requestable_albums: number;
         };
+        /**
+         * @description Where one playlist entry stands.
+         * @enum {string}
+         */
+        PlaylistRowState: "owned" | "missing" | "requested" | "fetching" | "held" | "failed" | "imported" | "removed";
+        /** @description One entry's state. */
+        PlaylistRowStatus: {
+            state: components["schemas"]["PlaylistRowState"];
+            track_id: string;
+        };
+        /** @description Every entry's state, in playlist order. */
+        PlaylistRowsResponse: {
+            rows: components["schemas"]["PlaylistRowStatus"][];
+        };
         /** @description Body requesting playlist suggestions. */
         PlaylistSuggestionsRequest: {
             /**
@@ -22570,77 +23387,6 @@ export interface components {
              * @description Last mutation time, epoch seconds.
              */
             updated_at: number;
-        };
-        /** @description A playlist's sync, as its owner or an editor sees it. */
-        PlaylistSync: {
-            /**
-             * Format: int64
-             * @description When the last pass finished, epoch seconds.
-             */
-            checked_at?: number | null;
-            /** @description Sync is on. */
-            enabled: boolean;
-            /** @description Why the last pass failed, when it did. */
-            failure?: null | components["schemas"]["SyncFailure"];
-            /** @description Whether the songs are requested by themselves. */
-            grant: components["schemas"]["SyncGrant"];
-            /** @description Why requests wait, when they do. */
-            hold?: null | components["schemas"]["SyncHold"];
-            /** @description How far the sync has got. */
-            progress: components["schemas"]["SyncProgress"];
-            /**
-             * Format: int32
-             * @description Songs the sync still has to request or look an album up for.
-             */
-            songs_left: number;
-            /** @description Spotify is turned off on this server. */
-            spotify_off: boolean;
-            /** @description The playlist came from Spotify (a playlist or Liked Songs). */
-            syncable: boolean;
-            /** @description New songs are asked for as whole albums. */
-            whole_albums: boolean;
-        };
-        /** @description One playlist's sync asking for, or holding, an admin's approval. */
-        PlaylistSyncApprovalItem: {
-            /** @description The synced playlist. */
-            playlist_id: string;
-            /** @description Its name. */
-            playlist_name: string;
-            /**
-             * Format: int64
-             * @description When the owner turned sync on, epoch seconds.
-             */
-            requested_at: number;
-            /**
-             * Format: int32
-             * @description Songs on the playlist.
-             */
-            song_count: number;
-            /** @description Its owner. */
-            user_id: string;
-            /** @description The owner's display name. */
-            user_name: string;
-            /** @description New songs are asked for as whole albums. */
-            whole_albums: boolean;
-        };
-        /** @description The sync asks waiting for an admin, and the approvals that stand. */
-        PlaylistSyncApprovalsResponse: {
-            /**
-             * Format: int32
-             * @description How many wait.
-             */
-            count: number;
-            /** @description The approvals that stand. */
-            granted: components["schemas"]["PlaylistSyncApprovalItem"][];
-            /** @description The asks that wait, oldest first. */
-            items: components["schemas"]["PlaylistSyncApprovalItem"][];
-        };
-        /** @description Turn a playlist's sync on or off. */
-        PlaylistSyncBody: {
-            /** @description Sync on. */
-            enabled: boolean;
-            /** @description Ask for new songs' whole albums. */
-            whole_albums?: boolean;
         };
         /**
          * @description `playlist_sync_changed`: a synced playlist took new songs from Spotify
@@ -22747,6 +23493,8 @@ export interface components {
             format?: string | null;
             /** @description Track row id. */
             id: string;
+            /** @description Fork: the track's ISRC, when the provider gave one. */
+            isrc?: string | null;
             /** @description Local library file id, when the track resolved locally. */
             library_file_id?: string | null;
             /** @description Plex rating key, when the track came from Plex. */
@@ -22760,6 +23508,8 @@ export interface components {
             recording_mbid?: string | null;
             /** @description Preferred source type, empty when unresolved. */
             source_type: string;
+            /** @description Fork: the Spotify track id, when the entry came from Spotify. */
+            spotify_track_id?: string | null;
             /** @description Track title. */
             track_name: string;
             /**
@@ -23327,6 +24077,43 @@ export interface components {
          *     to the connections and library routes.
          */
         ProfileResponse: components["schemas"]["UserResponse"];
+        /** @description What the import is doing. */
+        Progress: {
+            /** @description Whether a source folder is set. */
+            configured: boolean;
+            done: number;
+            /** @description Fork: the download hold on synced playlists the import covers. */
+            hold: components["schemas"]["HoldStatus"];
+            /** @description How the last run ended. */
+            last?: string | null;
+            mode?: null | components["schemas"]["Mode"];
+            /**
+             * @description Fork: what the step is waiting on, when it waits (Spotify's rate
+             *     limit).
+             */
+            note?: string | null;
+            /**
+             * @description Fork: the playlist CSV folder, when set (it takes the Spotify API's
+             *     place).
+             */
+            playlist_csvs?: string | null;
+            /** @description Where the reports are written. */
+            reports: string;
+            /** @description A run is going. */
+            running: boolean;
+            /**
+             * @description Fork: whether the public playlist match is set (the Spotify API or
+             *     the playlist CSV folder).
+             */
+            spotify_match: boolean;
+            /**
+             * @description `walking`, `reading`, `resolving`, `spotify`, `matching`,
+             *     `importing`, `tags` (fork: the import by tags), `linking` (fork: the
+             *     provider links), `done`, `stopped`, `failed`.
+             */
+            step: string;
+            total: number;
+        };
         /**
          * @description A service a connect-a-service card points at.
          * @enum {string}
@@ -23375,6 +24162,37 @@ export interface components {
          * @enum {string}
          */
         ProviderDataSource: "musicbrainz" | "listenbrainz" | "lastfm" | "audiodb" | "wikidata" | "purchase" | "plugins" | "youtube" | "lrclib" | "previews" | "song_links";
+        /** @description Fork: an album's best guess from another catalogue. */
+        ProviderGuessView: {
+            artist_name: string;
+            /** @description The provider's cover, to show beside the guess. */
+            cover_url?: string | null;
+            /**
+             * Format: int32
+             * @description The album's files its track list accounts for.
+             */
+            matched_files: number;
+            /** @description `deezer`. */
+            provider: string;
+            provider_album_id: string;
+            /** @description `album`, `ep`, `single` or `compile`. */
+            record_type?: string | null;
+            /**
+             * Format: double
+             * @description 0 to 1.
+             */
+            score: number;
+            title: string;
+            /**
+             * Format: int32
+             * @description Tracks on the provider's album.
+             */
+            track_count: number;
+            /** @description The album's page on the provider. */
+            url: string;
+            /** Format: int32 */
+            year?: number | null;
+        };
         /** @description One provider's limiter posture. */
         ProviderLimiterView: {
             /**
@@ -23394,6 +24212,18 @@ export interface components {
             remaining: number;
             /** @description Provider name, e.g. `musicbrainz`. */
             source: string;
+        };
+        /** @description Fork: a person's answer to an album's best guess from another catalogue. */
+        ProviderMatchDecisionBody: {
+            /** @description True for "Use this", false for "Not it". */
+            accept: boolean;
+        };
+        /** @description Fork: an album's match from another catalogue, once decided. */
+        ProviderMatchDecisionView: {
+            album_id: string;
+            guess: components["schemas"]["ProviderGuessView"];
+            /** @description `confirmed` or `declined`. */
+            state: string;
         };
         /** @description What one provider holds in the cache file. */
         ProviderSourceStats: {
@@ -23416,6 +24246,20 @@ export interface components {
             calls: components["schemas"]["ProviderCallsView"][];
             /** @description Limiter posture per rate row, in name order. */
             limiters: components["schemas"]["ProviderLimiterView"][];
+        };
+        /** @description Fork: one track of a provider's album, and the file that is it. */
+        ProviderTrackView: {
+            /** Format: int64 */
+            disc: number;
+            /** Format: double */
+            duration_seconds?: number | null;
+            isrc?: string | null;
+            /** Format: int64 */
+            position: number;
+            provider_track_id: string;
+            title: string;
+            /** @description The album's file that is this track; none when the album lacks it. */
+            track_id?: string | null;
         };
         /** @description Single Prowlarr connection (Prowlarr multiplexes its own indexers). */
         ProwlarrConnection: {
@@ -25385,6 +26229,31 @@ export interface components {
             /** @description True turns them on. */
             enabled: boolean;
         };
+        /** @description One run as stored. */
+        Run: {
+            /**
+             * Format: int64
+             * @description Epoch milliseconds.
+             */
+            created_at: number;
+            id: string;
+            /**
+             * Format: int64
+             * @description Songs sent per hour at most.
+             */
+            per_hour: number;
+            /**
+             * Format: int64
+             * @description Songs in the pilot; 0 for none.
+             */
+            pilot: number;
+            playlist_id: string;
+            state: components["schemas"]["RunState"];
+            /** Format: int64 */
+            updated_at: number;
+            /** @description The playlist's owner, whom the songs are asked for. */
+            user_id: string;
+        };
         /** @description Run detail: the run, its scopes, and its discovered files. */
         RunDetailResponse: {
             /** @description Discovered files (bounded to the latest 500). */
@@ -25393,6 +26262,25 @@ export interface components {
             run: components["schemas"]["ScanRunView"];
             /** @description Scopes in the run. */
             scopes: components["schemas"]["ScanScopeView"][];
+        };
+        /**
+         * @description A run's state.
+         * @enum {string}
+         */
+        RunState: "running" | "pilot_done" | "paused" | "done" | "cancelled";
+        /** @description A run with its songs and their counts. */
+        RunStatus: {
+            done: number;
+            failed: number;
+            in_progress: number;
+            queued: number;
+            /** @description Songs in review or failed, by reason. */
+            reasons: {
+                [key: string]: number;
+            };
+            review: number;
+            run: components["schemas"]["Run"];
+            songs: components["schemas"]["Song"][];
         };
         /**
          * @description SABnzbd connection. The key is the full key (the add-only nzbkey cannot
@@ -25902,6 +26790,12 @@ export interface components {
             length_misses?: number | null;
             /** @description Why, in one sentence. */
             note: components["schemas"]["CandidateNote"];
+            /**
+             * @description Fork: Soulseek: the folder misses the edition asked for but holds
+             *     the whole of this other edition of the album. Picking it with this
+             *     edition switches the request to it.
+             */
+            other_edition?: null | components["schemas"]["OtherEdition"];
             /**
              * Format: double
              * @description Usenet: when it was posted (unix seconds).
@@ -26796,6 +27690,29 @@ export interface components {
             /** @description slskd version, when the probe reached it. */
             version?: string | null;
         };
+        /** @description One song of a run, with what became of it. */
+        Song: {
+            /** @description Sent within one album download for several songs. */
+            album_group: boolean;
+            album_title: string;
+            artist_name: string;
+            /** Format: int64 */
+            id: number;
+            /** Format: int64 */
+            position: number;
+            /**
+             * @description Why, for a song in review or failed: the outcome code, else what
+             *     the request said.
+             */
+            reason?: string | null;
+            state: components["schemas"]["SongState"];
+            track_title: string;
+        };
+        /**
+         * @description What became of one song.
+         * @enum {string}
+         */
+        SongState: "queued" | "in_progress" | "done" | "review" | "failed";
         /**
          * @description Sound analysis: the library's own files read once in the background to
          *     find songs that sound alike. Off by default.
@@ -26946,20 +27863,27 @@ export interface components {
          * @enum {string}
          */
         SourceStatus: "degraded" | "error";
-        /** @description A song put back on the album Spotify lists it on. */
-        SpotifyAlbumKept: {
-            /**
-             * @description The release group Spotify's album is, when something proves one;
-             *     none shows "No album found yet" until a look finds it.
-             */
-            album_id?: string | null;
-            /** @description The sync's request for the moved album was cancelled. */
-            cancelled: boolean;
-        };
         /** @description Authorize URL for the caller's Spotify link flow. */
         SpotifyAuthUrlResponse: {
             /** @description `accounts.spotify.com/authorize` URL with state. */
             auth_url: string;
+        };
+        /** @description A song from the owner's Spotify playlists a held file can be matched to. */
+        SpotifyCandidate: {
+            album?: string | null;
+            artist: string;
+            cover_url?: string | null;
+            /** Format: double */
+            duration_seconds?: number | null;
+            /** @description The playlist entry it was read from (what a match names). */
+            entry_id: string;
+            isrc?: string | null;
+            spotify_track_id?: string | null;
+            title: string;
+        };
+        /** @description Fork: Spotify songs a held entry's files could be matched to. */
+        SpotifyCandidatesResponse: {
+            candidates: components["schemas"]["SpotifyCandidate"][];
         };
         /** @description Import start. */
         SpotifyImportRequest: {
@@ -26974,28 +27898,68 @@ export interface components {
             /** @description Internal playlist id. */
             playlist_id: string;
         };
-        /** @description The caller's Liked Songs, as the Import page lists them. */
-        SpotifyLikedSongs: {
-            /** @description Whether the link may read them. */
-            access: components["schemas"]["LikedSongsAccess"];
-            /** @description Internal playlist id when already imported, else null. */
-            imported_playlist_id?: string | null;
-            /** @description The imported playlist is kept in sync. */
-            synced: boolean;
+        /**
+         * @description Fork: where the newest Spotify import into one of the caller's
+         *     playlists stands, so its page can wait for the tracklist.
+         */
+        SpotifyImportStatus: {
+            /** @description Why it failed, user-safe; only on `failed`. */
+            message?: string | null;
+            /**
+             * @description `running` (queued or fetching), `done`, `failed`, or `none` (never
+             *     imported through the job queue, or not from Spotify).
+             */
+            state: string;
+        };
+        /** @description Fork: the caller's Spotify library sync (Profile, Spotify card). */
+        SpotifyLibraryState: {
+            /**
+             * @description Saved albums are read again every 2 hours; new ones are flagged
+             *     for review, never requested by themselves.
+             */
+            album_sync: boolean;
             /**
              * Format: int64
-             * @description How many there are, when the link may read them.
+             * @description Epoch milliseconds of the last saved-album check.
              */
-            track_count?: number | null;
+            albums_checked_at?: number | null;
+            /** @description A saved-album scan is running. */
+            albums_scanning: boolean;
+            /**
+             * Format: int64
+             * @description Epoch milliseconds of the last followed-artist check.
+             */
+            artists_checked_at?: number | null;
+            /** @description A followed-artist sync is running. */
+            artists_syncing: boolean;
+            /** @description Followed artists at Spotify are followed here (never auto-download). */
+            follow_sync: boolean;
+            /**
+             * Format: int64
+             * @description Artists the caller follows at Spotify, when Spotify answered.
+             */
+            followed_artists?: number | null;
+            /** @description Why the last check failed. */
+            last_error?: string | null;
+            /** @description The link lacks the library scopes: reconnect Spotify first. */
+            needs_reconnect: boolean;
+            /**
+             * Format: int64
+             * @description Saved albums flagged new since the last review.
+             */
+            new_albums: number;
+            /**
+             * Format: int64
+             * @description Albums the caller saved at Spotify, when Spotify answered.
+             */
+            saved_albums?: number | null;
         };
-        /** @description The caller's own Spotify link. */
-        SpotifyLink: {
-            /** @description Whether the link may read Liked Songs; null when not linked. */
-            liked_songs?: null | components["schemas"]["LikedSongsAccess"];
-            /** @description A link is stored. */
-            linked: boolean;
-            /** @description The Spotify account's display name, when linked. */
-            username?: string | null;
+        /** @description Fork: turn the Spotify library syncs on or off. */
+        SpotifyLibraryUpdate: {
+            /** @description Keep the saved albums in step. */
+            album_sync: boolean;
+            /** @description Follow the artists followed at Spotify. */
+            follow_sync: boolean;
         };
         /** @description One owned Spotify playlist. */
         SpotifyPlaylistItem: {
@@ -27011,8 +27975,6 @@ export interface components {
             name: string;
             /** @description Owner display name. */
             owner: string;
-            /** @description The imported playlist is kept in sync. */
-            synced: boolean;
             /**
              * Format: int64
              * @description Track total from the `items`/`tracks` dict quirk.
@@ -27021,8 +27983,24 @@ export interface components {
         };
         /** @description Owned playlists. */
         SpotifyPlaylistListResponse: {
-            /** @description The caller's Liked Songs. */
-            liked_songs: components["schemas"]["SpotifyLikedSongs"];
+            /**
+             * @description Fork: the caller's Liked Songs as a playlist (id `liked`), when the
+             *     link may read them.
+             */
+            liked_songs?: null | components["schemas"]["SpotifyPlaylistItem"];
+            /**
+             * Format: int64
+             * @description Fork: when the list was read at Spotify (epoch milliseconds). The
+             *     page shows what was last read; it reads Spotify again only when
+             *     asked to refresh.
+             */
+            listed_at?: number | null;
+            /**
+             * @description Fork: the link predates the library scopes: connect Spotify again to
+             *     read Liked Songs, saved albums and followed artists. Imported
+             *     playlists stay.
+             */
+            needs_reconnect?: boolean;
             /** @description Playlists owned by the caller's Spotify account. */
             playlists: components["schemas"]["SpotifyPlaylistItem"][];
         };
@@ -27030,6 +28008,61 @@ export interface components {
         SpotifyRedirectUri: {
             /** @description Byte-exact URI registered in the Spotify dashboard. */
             redirect_uri: string;
+        };
+        /** @description Fork: what a pasted Spotify link resolved to. */
+        SpotifyResolution: {
+            /** @description The album to open (a track's album too). */
+            album_id?: string | null;
+            /** @description The credited artist, when known. */
+            artist?: string | null;
+            /** @description The artist to open. */
+            artist_id?: string | null;
+            /** @description A confident match was found. */
+            found: boolean;
+            /** @description `track`, `album` or `artist`. */
+            kind: string;
+            /** @description The name Spotify gives it. */
+            name: string;
+            /** @description A track's recording on that album, to highlight. */
+            recording_id?: string | null;
+            /** @description `musicbrainz` or `deezer`. */
+            source?: string | null;
+            /** @description What proved it: isrc, link, barcode, name. */
+            via?: string | null;
+        };
+        /** @description Fork: one album saved at Spotify, as the review shows it. */
+        SpotifySavedAlbum: {
+            artist_name: string;
+            cover_url?: string | null;
+            /** @description The library holds a copy. */
+            held: boolean;
+            /** @description Saved since the last review; never requested by itself. */
+            is_new: boolean;
+            /** @description How it matched: barcode, link, deezer_barcode, name, deezer_name. */
+            matched_by?: string | null;
+            /**
+             * @description The album here (MusicBrainz release group or Deezer stand-in);
+             *     `None` when nothing matched: not found.
+             */
+            release_group?: string | null;
+            /** @description A request for it is open or done. */
+            requested: boolean;
+            /** @description Spotify album id. */
+            spotify_album_id: string;
+            title: string;
+            /** Format: int64 */
+            year?: number | null;
+        };
+        /** @description Fork: the saved-album review. */
+        SpotifySavedAlbumList: {
+            albums: components["schemas"]["SpotifySavedAlbum"][];
+            /**
+             * Format: int64
+             * @description Epoch milliseconds of the last finished scan.
+             */
+            checked_at?: number | null;
+            /** @description A scan is running; read again shortly. */
+            scanning: boolean;
         };
         /** @description Admin Spotify app settings (issue #298). */
         SpotifySettings: {
@@ -27041,6 +28074,33 @@ export interface components {
             enabled: boolean;
             /** @description Optional absolute origin the OAuth redirect URI is built from. */
             spotify_redirect_origin: string;
+        };
+        /** @description Fork: a Spotify playlist's sync with Spotify. */
+        SpotifySyncState: {
+            /**
+             * @description Songs added at Spotify are requested (as the owner, under their
+             *     approval and quota).
+             */
+            auto_request: boolean;
+            /**
+             * Format: int64
+             * @description Epoch milliseconds of the last check.
+             */
+            checked_at?: number | null;
+            /**
+             * @description The playlist is checked against Spotify every 2 hours and
+             *     imported again when it changed there.
+             */
+            enabled: boolean;
+            /** @description Why the last check failed. */
+            last_error?: string | null;
+        };
+        /** @description Fork: turn a Spotify playlist's sync on or off. */
+        SpotifySyncUpdate: {
+            /** @description Request songs added at Spotify (default on). */
+            auto_request?: boolean;
+            /** @description Keep the playlist in step with Spotify. */
+            enabled: boolean;
         };
         /** @description One artist the caller named as one they love. */
         StatedArtist: {
@@ -27127,7 +28187,8 @@ export interface components {
             last_scan_at?: number | null;
             /**
              * Format: int64
-             * @description Albums with streamable tracks and no MusicBrainz identity.
+             * @description Albums with streamable tracks, no MusicBrainz identity and no
+             *     accepted Deezer match.
              */
             local_only_count: number;
             /**
@@ -27355,6 +28416,25 @@ export interface components {
             /** Format: int32 */
             track_count: number;
         };
+        /** @description Fork: the library artist an artist suggestion merges into. */
+        SuggestedMergeView: {
+            artist_id: string;
+            /**
+             * Format: int64
+             * @description The revision the merge names.
+             */
+            artist_revision: number;
+            /** @description Its MusicBrainz link, which the merge keeps. */
+            musicbrainz_artist_id?: string | null;
+            name: string;
+        };
+        /** @description Fork: the MusicBrainz artist an artist suggestion links. */
+        SuggestedMusicBrainzArtistView: {
+            /** @description MusicBrainz's short note on who this is. */
+            disambiguation?: string | null;
+            musicbrainz_artist_id: string;
+            name: string;
+        };
         /**
          * @description Why a track was suggested: the pool it came from.
          * @enum {string}
@@ -27448,28 +28528,6 @@ export interface components {
             /** @description The server's version. */
             version: string;
         };
-        /**
-         * @description Why the last pass did not reach Spotify or could not save: the values
-         *     of `acquire_playlist_syncs.failure`. The web UI words each one; the
-         *     cause goes to the log only.
-         * @enum {string}
-         */
-        SyncFailure: "not_linked" | "needs_reconnect" | "playlist_gone" | "unavailable" | "rate_limited" | "save_failed";
-        /**
-         * @description Whether a synced playlist's songs are requested by themselves.
-         * @enum {string}
-         */
-        SyncGrant: "not_needed" | "waiting" | "approved" | "rejected" | "revoked";
-        /**
-         * @description Why a sync's requests wait: the values of `acquire_playlist_syncs.hold`.
-         * @enum {string}
-         */
-        SyncHold: "quota" | "storage";
-        /**
-         * @description How far a sync has got.
-         * @enum {string}
-         */
-        SyncProgress: "off" | "starting" | "catching_up" | "caught_up";
         /**
          * @description Degraded services, empty when everything is healthy (v2
          *     `SystemHealthResponse`).
@@ -27623,6 +28681,69 @@ export interface components {
          * @enum {string}
          */
         ThemeChoice: "system" | "light" | "dark" | "midnight";
+        /** @description Fork: one album to tidy. */
+        TidyAlbumView: {
+            album_id: string;
+            artist_name: string;
+            /** @description The album's MusicBrainz release group, when it is matched. */
+            release_group_mbid?: string | null;
+            /**
+             * Format: int64
+             * @description Echoed by the merge routes.
+             */
+            row_revision: number;
+            title: string;
+            tracks: components["schemas"]["TidyTrackView"][];
+        };
+        /** @description Fork: what tidying one Duplicates group does. */
+        TidyGroupView: {
+            /** @description The kept album first. */
+            albums: components["schemas"]["TidyAlbumView"][];
+            /**
+             * @description The album the others merge into: a MusicBrainz match first, then
+             *     the most files, then the better files.
+             */
+            keep_album_id: string;
+            kind: components["schemas"]["TidyKindView"];
+            /**
+             * @description Every copy of a song held more than once but its best one, to send
+             *     to the recycle bin.
+             */
+            surplus_track_ids: string[];
+        };
+        /**
+         * @description Fork: whether merging adds songs the kept album lacks.
+         * @enum {string}
+         */
+        TidyKindView: "same_album" | "same_songs";
+        /** @description Fork: the albums of one Duplicates group. */
+        TidyPlanBody: {
+            album_ids: string[];
+        };
+        /** @description Fork: the plan, or none when fewer than two of the albums hold files. */
+        TidyPlanView: {
+            plan?: null | components["schemas"]["TidyGroupView"];
+        };
+        /** @description Fork: one file of an album to tidy. */
+        TidyTrackView: {
+            /** Format: int64 */
+            bit_depth?: number | null;
+            /**
+             * Format: int64
+             * @description Bits per second.
+             */
+            bit_rate?: number | null;
+            /** Format: double */
+            duration_seconds?: number | null;
+            file_format?: string | null;
+            /**
+             * Format: int64
+             * @description Echoed by the removal route.
+             */
+            row_revision: number;
+            title: string;
+            track_id: string;
+        };
         /** @description `GET /artists/{artist_mbid}/top-albums`. */
         TopAlbumsResponse: {
             /** @description Albums, most played first. */
@@ -28594,7 +29715,10 @@ export interface components {
              * @description Indexed files the album holds.
              */
             file_count: number;
-            /** @description What "That's right" confirms, for a best guess. */
+            /**
+             * @description What "That's right" confirms, for a best guess. For an album
+             *     nothing fits (`unmatched`), its closest candidate, to suggest.
+             */
             guess?: null | components["schemas"]["WaitingGuessView"];
             /**
              * Format: int64
@@ -28607,6 +29731,11 @@ export interface components {
              * @description How many people marked the match "Looks wrong".
              */
             looks_wrong_count: number;
+            /**
+             * @description Fork: for an album nothing on MusicBrainz fits, the best guess from
+             *     another catalogue (Deezer), when one was found.
+             */
+            provider_guess?: null | components["schemas"]["ProviderGuessView"];
             reason: components["schemas"]["ReasonView"];
             release_group_mbid?: string | null;
             release_mbid?: string | null;
@@ -28631,6 +29760,12 @@ export interface components {
             matched_files: number;
             release_group_mbid: string;
             release_mbid?: string | null;
+            /**
+             * Format: double
+             * @description Fork: how close the guess is, 0 to 1 (`1 - distance`). On the same
+             *     scale as a provider guess's score, so the stronger of the two leads.
+             */
+            score: number;
             title: string;
         };
         /**
@@ -28638,6 +29773,50 @@ export interface components {
          * @enum {string}
          */
         WaitingReason: "no_download_source" | "request_quota_full" | "storage_full" | "waiting_to_start";
+        /**
+         * @description Track-by-name intake body: no MusicBrainz ids. The download searches
+         *     by artist and title, and its files wait in review to be placed.
+         */
+        WantIntake: {
+            /** @description Album title, when known. */
+            album_title?: string | null;
+            /** @description Artist name. */
+            artist_name: string;
+            /**
+             * Format: int64
+             * @description Fork: the disc of `track_number` (1 when absent).
+             */
+            disc_number?: number | null;
+            /**
+             * Format: int64
+             * @description Track length in seconds, when known.
+             */
+            duration_seconds?: number | null;
+            /** @description The recording's ISRC, when known (hyphens and case aside). */
+            isrc?: string | null;
+            /** @description The Spotify track: its id, `spotify:track:` URI or link. */
+            spotify_track_id?: string | null;
+            /**
+             * Format: int64
+             * @description Fork: the track number on `album_title`, when the ask comes from a
+             *     provider's album; a file with no number of its own is filed there.
+             */
+            track_number?: number | null;
+            /** @description Track title, version words included ("Halo (Live)"). */
+            track_title: string;
+        };
+        /** @description Track-by-name intake response. */
+        WantIntakeResponse: {
+            /**
+             * @description The request key (`want-` and 32 hex digits); use it where track
+             *     request routes take a MusicBrainz id.
+             */
+            key: string;
+            /** @description `queued` or `awaiting_approval`. */
+            status: components["schemas"]["RequestStatus"];
+            /** @description Linked download task, when dispatched. */
+            task_id?: string | null;
+        };
         /** @description Wanted mutation outcome. */
         WantedActionResponse: {
             /** @description Watch state after this call. */
@@ -29811,6 +30990,38 @@ export interface operations {
             };
         };
     };
+    get_playlist_rows: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Internal playlist id */
+                playlist_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Entry states */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlaylistRowsResponse"];
+                };
+            };
+            /** @description Not the caller's playlist */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     get_sabnzbd_status: {
         parameters: {
             query?: never;
@@ -29905,7 +31116,39 @@ export interface operations {
             };
         };
     };
-    import_liked_songs: {
+    get_spotify_import_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Internal playlist id */
+                playlist_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Import status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpotifyImportStatus"];
+                };
+            };
+            /** @description Not the caller's playlist */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_spotify_library: {
         parameters: {
             query?: never;
             header?: never;
@@ -29914,16 +31157,16 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Import acknowledgement */
+            /** @description Library sync state */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["SpotifyImportResponse"];
+                    "application/json": components["schemas"]["SpotifyLibraryState"];
                 };
             };
-            /** @description Spotify is not linked (IMPORT_NOT_CONFIGURED) */
+            /** @description Spotify not linked */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -29932,17 +31175,32 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description Not authenticated */
-            401: {
+        };
+    };
+    put_spotify_library: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpotifyLibraryUpdate"];
+            };
+        };
+        responses: {
+            /** @description Library sync state */
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
+                    "application/json": components["schemas"]["SpotifyLibraryState"];
                 };
             };
-            /** @description The link cannot read Liked Songs (SPOTIFY_RECONNECT_NEEDED) */
-            409: {
+            /** @description Spotify not linked */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -29952,7 +31210,7 @@ export interface operations {
             };
         };
     };
-    get_spotify_link: {
+    list_spotify_saved_albums: {
         parameters: {
             query?: never;
             header?: never;
@@ -29961,29 +31219,77 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The caller's link */
+            /** @description Saved albums */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["SpotifyLink"];
+                    "application/json": components["schemas"]["SpotifySavedAlbumList"];
                 };
             };
-            /** @description Not authenticated */
-            401: {
+        };
+    };
+    review_spotify_saved_albums: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Reviewed */
+            204: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
+                content?: never;
+            };
+        };
+    };
+    scan_spotify_saved_albums: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Started (or already running) */
+            202: {
+                headers: {
+                    [name: string]: unknown;
                 };
+                content?: never;
+            };
+        };
+    };
+    sync_spotify_artists: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Started (or already running) */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
     list_spotify_playlists: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Read the list at Spotify now instead of showing the last one. */
+                refresh?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -30110,6 +31416,110 @@ export interface operations {
             };
         };
     };
+    sync_all_spotify: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Started */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Refused: too soon, or Spotify asked to wait */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_spotify_sync: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Internal playlist id */
+                playlist_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sync setting */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpotifySyncState"];
+                };
+            };
+            /** @description Not the caller's playlist */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put_spotify_sync: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Internal playlist id */
+                playlist_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpotifySyncUpdate"];
+            };
+        };
+        responses: {
+            /** @description Sync setting */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpotifySyncState"];
+                };
+            };
+            /** @description Not the caller's playlist */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Sync asked for on a playlist not from Spotify */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     admin_list_app_passwords: {
         parameters: {
             query?: never;
@@ -30219,6 +31629,96 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RestoreReport"];
+                };
+            };
+        };
+    };
+    bulk_runs_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Run"][];
+                };
+            };
+        };
+    };
+    bulk_start_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkStartRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkStartResponse"];
+                };
+            };
+        };
+    };
+    bulk_status_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Bulk request id */
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunStatus"];
+                };
+            };
+        };
+    };
+    bulk_state_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Bulk request id */
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkStateRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunStatus"];
                 };
             };
         };
@@ -30383,6 +31883,120 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    playlist_import_dry_run_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Progress"];
+                };
+            };
+        };
+    };
+    playlist_import_link_ids_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Progress"];
+                };
+            };
+        };
+    };
+    playlist_import_release_hold_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Progress"];
+                };
+            };
+        };
+    };
+    playlist_import_run_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Progress"];
+                };
+            };
+        };
+    };
+    playlist_import_status_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Progress"];
+                };
+            };
+        };
+    };
+    playlist_import_stop_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Progress"];
                 };
             };
         };
@@ -35191,6 +36805,28 @@ export interface operations {
             };
         };
     };
+    manual_fetch_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Fetch id */
+                fetch_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ManualFetch"];
+                };
+            };
+        };
+    };
     list_quarantine_handler: {
         parameters: {
             query?: {
@@ -35571,6 +37207,80 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UpgradeRequestResponse"];
+                };
+            };
+        };
+    };
+    manual_link_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Download task id */
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ManualLinkRequest"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ManualFetch"];
+                };
+            };
+        };
+    };
+    manual_links_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Download task id */
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ManualLinksResponse"];
+                };
+            };
+        };
+    };
+    manual_upload_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Download task id */
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["ManualUploadForm"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HeldActionResponse"];
                 };
             };
         };
@@ -36166,6 +37876,32 @@ export interface operations {
             };
         };
     };
+    match_spotify_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Held entry id */
+                entry_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HeldSpotifyMatchRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HeldActionResponse"];
+                };
+            };
+        };
+    };
     recheck_handler: {
         parameters: {
             query?: never;
@@ -36188,6 +37924,31 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HeldActionResponse"];
+                };
+            };
+        };
+    };
+    spotify_candidates_handler: {
+        parameters: {
+            query?: {
+                /** @description Words of the title or artist; the held file's title when left out. */
+                q?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Held entry id */
+                entry_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpotifyCandidatesResponse"];
                 };
             };
         };
@@ -38404,6 +40165,69 @@ export interface operations {
             };
         };
     };
+    decide_provider_match: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Local album id */
+                album_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProviderMatchDecisionBody"];
+            };
+        };
+        responses: {
+            /** @description The decided match */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderMatchDecisionView"];
+                };
+            };
+            /** @description No `accept` given */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Curator role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The album has no suggestion (NO_PROVIDER_MATCH) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     search_reidentification_releases: {
         parameters: {
             query?: {
@@ -39566,6 +41390,120 @@ export interface operations {
             };
         };
     };
+    list_artist_suggestions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Every open suggestion */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArtistSuggestionsView"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Curator role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    count_exact_guesses: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Guesses the bulk accept covers */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExactGuessesView"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Admin role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    accept_exact_guesses: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Guesses linked */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExactGuessesView"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Admin role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     list_artists: {
         parameters: {
             query?: {
@@ -40524,6 +42462,54 @@ export interface operations {
             };
         };
     };
+    decline_artist_suggestion: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Local artist id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Turned down */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Curator role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The artist has no open suggestion (NO_ARTIST_SUGGESTION) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     musicbrainz_callback: {
         parameters: {
             query?: {
@@ -41430,6 +43416,48 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Curator role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    tidy_duplicates_plan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TidyPlanBody"];
+            };
+        };
+        responses: {
+            /** @description The plan, if any */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TidyPlanView"];
                 };
             };
             /** @description Not authenticated */
@@ -49176,101 +51204,6 @@ export interface operations {
             };
         };
     };
-    get_sync_handler: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Playlist id */
-                playlist_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The playlist's sync */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["PlaylistSync"];
-                };
-            };
-            /** @description Not authenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description No such playlist the caller may edit */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    put_sync_handler: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Playlist id */
-                playlist_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["PlaylistSyncBody"];
-            };
-        };
-        responses: {
-            /** @description The playlist's sync */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["PlaylistSync"];
-                };
-            };
-            /** @description Not authenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description No such playlist the caller owns */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not a Spotify playlist (PLAYLIST_NOT_SYNCABLE), Spotify not connected (SPOTIFY_NOT_LINKED), Liked Songs needs a reconnect (SPOTIFY_RECONNECT_NEEDED) or Spotify is off (SPOTIFY_OFF) */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
     add_tracks_handler: {
         parameters: {
             query?: never;
@@ -49638,58 +51571,6 @@ export interface operations {
             };
             /** @description Request quota spent (QUOTA_EXCEEDED) */
             429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    keep_spotify_album_handler: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Playlist id */
-                playlist_id: string;
-                /** @description Playlist entry id */
-                track_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The song is on Spotify's album */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SpotifyAlbumKept"];
-                };
-            };
-            /** @description Not authenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description No such playlist the caller owns */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description The song was not moved (ALBUM_NOT_MOVED), or plays now or is on another album (ENTRY_CHANGED) */
-            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -52122,167 +54003,6 @@ export interface operations {
             };
         };
     };
-    sync_approvals_handler: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Sync asks and approvals */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["PlaylistSyncApprovalsResponse"];
-                };
-            };
-            /** @description Not authenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not an admin */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    approve_sync_handler: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Playlist id */
-                playlist_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The decision */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ActionResponse"];
-                };
-            };
-            /** @description Not authenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not an admin */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    reject_sync_handler: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Playlist id */
-                playlist_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The decision */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ActionResponse"];
-                };
-            };
-            /** @description Not authenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not an admin */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    revoke_sync_handler: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Playlist id */
-                playlist_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The decision */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ActionResponse"];
-                };
-            };
-            /** @description Not authenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not an admin */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
     retry_one_handler: {
         parameters: {
             query?: {
@@ -52520,6 +54240,70 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["WantedActionResponse"];
+                };
+            };
+        };
+    };
+    request_want_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WantIntake"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WantIntakeResponse"];
+                };
+            };
+        };
+    };
+    resolve_spotify_link: {
+        parameters: {
+            query: {
+                /** @description An open.spotify.com link or spotify: URI. */
+                url: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Resolution */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpotifyResolution"];
+                };
+            };
+            /** @description Not a Spotify track, album or artist link */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Spotify, MusicBrainz or Deezer failed */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };
@@ -54654,6 +56438,50 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ImportFolderStatusResponse"];
+                };
+            };
+        };
+    };
+    get_playlist_folders: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Playlist folders */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlaylistFolders"];
+                };
+            };
+        };
+    };
+    put_playlist_folders: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PlaylistFolders"];
+            };
+        };
+        responses: {
+            /** @description Saved playlist folders */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlaylistFolders"];
                 };
             };
         };

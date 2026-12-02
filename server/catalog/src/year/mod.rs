@@ -388,6 +388,7 @@ fn artist_record(id: &str, artist: &PlayedArtist) -> ArtistRecord {
         name: artist.tally.name.clone(),
         artist_mbid: artist.mbid.clone(),
         linked: artist.mbid.is_some(),
+        provider_linked: false,
         album_count: 0,
         track_count: 0,
         led_track_count: 0,

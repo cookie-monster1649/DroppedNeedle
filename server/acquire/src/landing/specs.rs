@@ -25,16 +25,18 @@ use serde::Serialize;
 use super::matching::{
     FoundRelease, MatchState, MatchSummary, album_tag, file_name_parts, is_various,
 };
-use super::probe::Landing;
+use super::probe::{LandedFile, Landing};
 use super::quality::{RecipeFit, names_format, recipe_fit};
 use crate::downloads::quarantine::QuarantineReason;
 use crate::reason::Reason;
 use droppedneedle_kernel::runtime_config::sections::{QualityRecipeEntry, recipe_for_range};
 use droppedneedle_library::matching::decide::{ACCEPT_ALBUM, ACCEPT_TRACK};
 use droppedneedle_library::matching::model::credit_text;
-use droppedneedle_library::matching::score::{NAME_GATE, SAME_MASTER_SECS, Support, TrackPair};
+use droppedneedle_library::matching::score::{
+    NAME_GATE, SAME_MASTER_SECS, Support, TrackPair, release_artist_dist, release_artist_subset,
+};
 use droppedneedle_library::matching::strings::{
-    artist_subset, basic_dist, fold, string_dist, strip_edition_words,
+    artist_subset, basic_dist, fold, string_dist, strip_edition_words, undecorated,
 };
 
 /// What a rejection means for retry and failover.
@@ -143,6 +145,9 @@ pub struct Target {
     /// song on an album of that name by the artist). Without it the file
     /// is a weak match and the next source is tried.
     pub album_copy_proven: bool,
+    /// Fork: a playlist song; its album's copy may stand for it on proof
+    /// ([`proven_album_copy`]).
+    pub playlist_song: bool,
     /// For a track download: the album release acquisition resolved the
     /// track to and the track's (disc, track) position on it.
     pub album_positions: Option<(String, Vec<crate::downloads::TrackPosition>)>,
@@ -161,6 +166,10 @@ pub struct Target {
     /// A person confirmed this attempt's candidate outside the quality
     /// band: its files are kept whatever their quality.
     pub quality_waived: bool,
+    /// Fork: for a want (asked for by name), the asked length in seconds,
+    /// from the provider that named the track. A file agreeing with the
+    /// ask by name and this length lands by itself (`landing::want`).
+    pub want_seconds: Option<f64>,
 }
 
 impl Target {
@@ -182,6 +191,34 @@ pub struct QualityPolicy {
     /// For an upgrade: the tier the library holds, which the download
     /// must strictly beat.
     pub held_tier: Option<String>,
+}
+
+impl QualityPolicy {
+    /// Fork: drop every recipe entry above `cap` and lower the band's
+    /// ceiling to match. Left as is when the cap is not below the ceiling or
+    /// would leave no entry (warned).
+    pub fn cap_for_upgrade(&mut self, cap: &str) {
+        use droppedneedle_kernel::runtime_config::sections::{recipe_within, tier_rank};
+        let (Some(cap_rank), Some(max_rank)) = (tier_rank(cap), tier_rank(&self.quality_max))
+        else {
+            return;
+        };
+        if cap_rank >= max_rank {
+            return;
+        }
+        let Some(recipe) = recipe_within(&self.quality_recipe, cap) else {
+            tracing::warn!(
+                cap,
+                "upgrade_quality_max leaves no recipe entry; using the full recipe"
+            );
+            return;
+        };
+        self.quality_recipe = recipe;
+        cap.clone_into(&mut self.quality_max);
+        if tier_rank(&self.quality_min).is_some_and(|min| min > cap_rank) {
+            cap.clone_into(&mut self.quality_min);
+        }
+    }
 }
 
 impl Default for QualityPolicy {
@@ -233,6 +270,7 @@ pub fn match_specs() -> Vec<Box<dyn ImportSpec>> {
         Box::new(ReleaseFound),
         Box::new(PinnedEdition),
         Box::new(IdsAgree),
+        Box::new(ForeignArtists),
         Box::new(CloseAlbumMatch),
         Box::new(ArtistEvidence),
         Box::new(OwnArtist),
@@ -717,7 +755,13 @@ impl ImportSpec for RecipeListed {
             if !names_format(recipe, format) {
                 return Verdict::hold(
                     Reason::FormatNotListed,
-                    format!("{} isn't in your quality settings", format.to_uppercase()),
+                    super::quality_words::not_listed_sentence(
+                        recipe,
+                        format,
+                        file.header.bitrate_kbps,
+                        file.header.bit_depth,
+                        file.header.sample_rate,
+                    ),
                 );
             }
             let fit = recipe_fit(
@@ -734,9 +778,12 @@ impl ImportSpec for RecipeListed {
             if fit == RecipeFit::Outside {
                 return Verdict::hold(
                     Reason::FormatNotListed,
-                    format!(
-                        "{} at this quality isn't in your quality settings",
-                        format.to_uppercase()
+                    super::quality_words::not_listed_sentence(
+                        recipe,
+                        format,
+                        file.header.bitrate_kbps,
+                        file.header.bit_depth,
+                        file.header.sample_rate,
                     ),
                 );
             }
@@ -780,6 +827,18 @@ impl ImportSpec for UpgradeFloor {
 // Match checks.
 // ---------------------------------------------------------------------------
 
+/// Fork: why every landed file of a want is plainly another song, when
+/// each one is (`want::plainly_other`).
+fn want_other(subject: &Subject<'_>) -> Option<String> {
+    super::want::want_key(subject.target)?;
+    let mut why = None;
+    for file in &subject.landing.audio {
+        let other = super::want::plainly_other(subject.target, file)?;
+        why.get_or_insert(other);
+    }
+    why
+}
+
 /// A release of the requested group must be found to check against.
 struct ReleaseFound;
 
@@ -791,10 +850,17 @@ impl ImportSpec for ReleaseFound {
     fn check(&self, subject: &Subject<'_>) -> Verdict {
         match subject.matched.map(|matched| &matched.state) {
             None | Some(MatchState::Matched) | Some(MatchState::Contradictory) => Verdict::accept(),
-            Some(MatchState::NoCandidate) => Verdict::hold(
-                Reason::NoRelease,
-                "MusicBrainz has no release of the requested album to check the files against",
-            ),
+            // Fork: a want whose every file is plainly another song is no
+            // decision for a person: the next source is tried.
+            Some(MatchState::NoCandidate) => match want_other(subject) {
+                Some(detail) => {
+                    Verdict::reject(Reason::WrongTrack, Disposition::Permanent, None, detail)
+                }
+                None => Verdict::hold(
+                    Reason::NoRelease,
+                    "MusicBrainz has no release of the requested album to check the files against",
+                ),
+            },
             Some(MatchState::Unavailable(detail)) => Verdict::reject(
                 Reason::MusicbrainzUnavailable,
                 Disposition::Temporary,
@@ -849,6 +915,8 @@ impl ImportSpec for PinnedEdition {
         };
         // The album copy of a single the person chose to take from its
         // album names the album's release, not another edition.
+        // Fork: so does a sibling edition's copy set aside to pair with the
+        // pin (`matching::take_sibling_copies`); the album gates judge it.
         let album_copy = |index: &usize| {
             subject.matched.is_some_and(|matched| {
                 matched.album_copies.contains_key(index) || matched.set_aside.contains_key(index)
@@ -922,6 +990,61 @@ impl ImportSpec for IdsAgree {
     }
 }
 
+/// Fork: an album download that is mostly songs by other artists, none of
+/// them a track of the release (a mixed compilation), is the wrong release:
+/// the source is skipped and another tried, instead of holding another
+/// artist's songs under the album ([`super::foreign`]).
+struct ForeignArtists;
+
+impl ImportSpec for ForeignArtists {
+    fn name(&self) -> &'static str {
+        "foreign_artists"
+    }
+
+    fn check(&self, subject: &Subject<'_>) -> Verdict {
+        if subject.target.is_track {
+            return Verdict::accept();
+        }
+        let Some(found) = subject.matched.and_then(MatchSummary::best) else {
+            return Verdict::accept();
+        };
+        let total = subject.landing.audio.len();
+        let foreign =
+            super::foreign::foreign_files(subject.target, subject.landing, &found.release);
+        if foreign.is_empty() {
+            return Verdict::accept();
+        }
+        let named = super::foreign::foreign_artists(subject.landing, &foreign)
+            .iter()
+            .take(3)
+            .map(|(name, count)| format!("{name} ({count})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let artist = if subject.target.artist_name.trim().is_empty() {
+            found.release.artist_text()
+        } else {
+            subject.target.artist_name.clone()
+        };
+        if total >= 2 && foreign.len() * 2 > total {
+            return Verdict::reject(
+                Reason::WrongAlbum,
+                Disposition::Permanent,
+                Some(QuarantineReason::VerifyFailed),
+                format!(
+                    "{} of the {total} files are songs by other artists ({named}), not {artist}, \
+                     and none of them is a track of '{}'",
+                    foreign.len(),
+                    found.release.title
+                ),
+            );
+        }
+        Verdict::note(format!(
+            "{} file(s) by other artists ({named}) are not part of the album and were left out",
+            foreign.len()
+        ))
+    }
+}
+
 /// Lidarr's `CloseAlbumMatch`: the album as a whole must be close, and
 /// its title and artist must agree with the release. A single found only
 /// as its album's track, shown to be that album's copy, is held with its
@@ -952,13 +1075,36 @@ impl ImportSpec for CloseAlbumMatch {
         } else {
             return Verdict::accept();
         };
+        // Fork: a song asked for, found at its length and named as it: by
+        // AcoustID hearing the requested recording, or by its own title and
+        // track artist tags. The album names (a label in the album artist
+        // tag, another release's title) are no reason to hold it.
+        if let Some(why) = the_song_itself(subject, found) {
+            return Verdict::note(why);
+        }
         // A single whose only copy is its album's track waits for the
         // person, who can choose to take it from the album. An album tag
         // alone ("Singles 2020") does not show that: the next source is
         // tried.
         if let Some(album) = album_version(subject.target, subject.landing, found) {
+            // Fork: AcoustID heard the requested recording itself: the song
+            // asked for, from another release of it (another edition of the
+            // soundtrack, a compilation).
+            if heard_requested(subject, found) {
+                return Verdict::note(format!(
+                    "AcoustID heard the requested recording, from '{album}'"
+                ));
+            }
             if subject.target.album_version {
                 return Verdict::note(format!("the track from '{album}', taken as this song"));
+            }
+            // Fork: the album's copy shown to be the song asked for: its
+            // own recording tag names it, or it plays within a few seconds
+            // of the requested track (title and artist already agree).
+            if subject.target.playlist_song
+                && let Some(why) = proven_album_copy(subject, found)
+            {
+                return Verdict::note(format!("the track from '{album}': {why}"));
             }
             if subject.target.album_copy_proven {
                 return Verdict::hold(
@@ -969,6 +1115,165 @@ impl ImportSpec for CloseAlbumMatch {
         }
         Verdict::hold(Reason::WeakMatch, weak)
     }
+}
+
+/// Fork: why the file paired with the requested song of a track download
+/// is that song, whatever album it says it comes from: at the track's
+/// length ([`wrong_track`] finds nothing), and AcoustID heard the requested
+/// recording, or its album tag names the release and its title tag (else
+/// file name) and track artist tag agree with the track and the release's
+/// artist.
+fn the_song_itself(subject: &Subject<'_>, found: &FoundRelease) -> Option<String> {
+    if !subject.target.is_track {
+        return None;
+    }
+    let pair = found.requested_pair(subject.target)?;
+    if pair.distance > ACCEPT_TRACK || wrong_track(found, pair, subject.landing).is_some() {
+        return None;
+    }
+    if heard_requested(subject, found) {
+        return Some("AcoustID heard the requested recording".to_owned());
+    }
+    let file = subject.landing.audio.get(pair.local)?;
+    let track = found.release.tracks.get(pair.track)?;
+    let title = match file.tag.title.trim() {
+        "" => file_name_parts(file).2,
+        tagged => tagged.to_owned(),
+    };
+    let artist = file.tag.artist.trim();
+    // The album tag must name this release: a copy from another album
+    // (the album's version of a single) is the person's call
+    // ([`album_version`]).
+    let same_album = string_dist(
+        &strip_edition_words(album_tag(file)),
+        &strip_edition_words(&found.release.title),
+    ) <= NAME_GATE;
+    let same_title = string_dist(&title, &track.title) <= NAME_GATE
+        || string_dist(&undecorated(&title), &undecorated(&track.title)) <= NAME_GATE;
+    let same_artist = !artist.is_empty()
+        && (release_artist_dist(artist, &found.release) <= NAME_GATE
+            || release_artist_subset(artist, &found.release));
+    if !(same_title && same_artist) {
+        return None;
+    }
+    if same_album {
+        return Some(format!(
+            "the song '{}' by {artist}, at its length",
+            track.title
+        ));
+    }
+    // Fork: from another release (a compilation, a DJ mix, a label
+    // sampler), at the requested length within a few seconds: title, track
+    // artist and length together name the song. The artist's own album
+    // copy, shown to be the song's album, stays the person's call
+    // ([`album_version`]).
+    if subject.target.album_copy_proven
+        && album_version(subject.target, subject.landing, found).is_some()
+    {
+        return None;
+    }
+    let (Some(length_ms), Some(seconds)) = (track.length_ms, file.header.duration_seconds) else {
+        return None;
+    };
+    let expected = length_ms as f64 / 1000.0;
+    ((seconds - expected).abs() <= ALBUM_COPY_DRIFT_SECS).then(|| {
+        format!(
+            "the song '{}' by {artist}, {seconds:.0}s against the requested {expected:.0}s",
+            track.title
+        )
+    })
+}
+
+/// Fork: the title a landed file names itself by: its title tag, else its
+/// file name.
+fn own_title(file: &LandedFile) -> String {
+    match file.tag.title.trim() {
+        "" => file_name_parts(file).2,
+        tagged => tagged.to_owned(),
+    }
+}
+
+/// Fork: why the file paired with the requested track of a track download
+/// is plainly another song: its title (tag, else file name) neither agrees
+/// with the requested title nor contains it, and nothing else names it as
+/// the song (AcoustID, its recording tag). Such a file is no decision for
+/// a person: the next source is tried.
+fn another_song(subject: &Subject<'_>, found: &FoundRelease, pair: &TrackPair) -> Option<String> {
+    let file = subject.landing.audio.get(pair.local)?;
+    let track = found.release.tracks.get(pair.track)?;
+    let wanted = subject
+        .target
+        .track_title
+        .as_deref()
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or(&track.title);
+    let title = own_title(file);
+    let (have, want) = (undecorated(&title), undecorated(wanted));
+    if have.is_empty() || want.is_empty() {
+        return None;
+    }
+    if string_dist(&title, wanted) <= NAME_GATE
+        || string_dist(&have, &want) <= NAME_GATE
+        || fold(&have).contains(&fold(&want))
+        || fold(&want).contains(&fold(&have))
+    {
+        return None;
+    }
+    if heard_requested(subject, found) {
+        return None;
+    }
+    if let (Some(tagged), Some(asked)) = (
+        file.tag.musicbrainz_recording_id.as_deref(),
+        subject.target.recording_mbid.as_deref(),
+    ) && tagged.trim().eq_ignore_ascii_case(asked)
+    {
+        return None;
+    }
+    Some(format!(
+        "the file is '{title}', not the requested '{wanted}'"
+    ))
+}
+
+/// Fork: how close a file's length must be to the requested track for its
+/// album's copy to stand for the song.
+pub const ALBUM_COPY_DRIFT_SECS: f64 = 3.0;
+
+/// Fork: why the file paired with the requested track is the requested
+/// song though it comes from another album: its MusicBrainz recording tag
+/// is the requested recording, or its length is within
+/// [`ALBUM_COPY_DRIFT_SECS`] of the track's.
+fn proven_album_copy(subject: &Subject<'_>, found: &FoundRelease) -> Option<String> {
+    let pair = found.requested_pair(subject.target)?;
+    let file = subject.landing.audio.get(pair.local)?;
+    if let (Some(tagged), Some(wanted)) = (
+        file.tag.musicbrainz_recording_id.as_deref(),
+        subject.target.recording_mbid.as_deref(),
+    ) && tagged.trim().eq_ignore_ascii_case(wanted)
+    {
+        return Some("its recording tag is the requested recording".to_owned());
+    }
+    let track = found.release.tracks.get(pair.track)?;
+    let (Some(length_ms), Some(seconds)) = (track.length_ms, file.header.duration_seconds) else {
+        return None;
+    };
+    let expected = length_ms as f64 / 1000.0;
+    ((seconds - expected).abs() <= ALBUM_COPY_DRIFT_SECS)
+        .then(|| format!("{seconds:.0}s against the requested {expected:.0}s"))
+}
+
+/// Fork: whether AcoustID heard the requested recording in the file paired
+/// with the requested track.
+pub fn heard_requested(subject: &Subject<'_>, found: &FoundRelease) -> bool {
+    let (Some(heard), Some(wanted)) = (subject.heard, subject.target.recording_mbid.as_deref())
+    else {
+        return false;
+    };
+    let Some(pair) = found.requested_pair(subject.target) else {
+        return false;
+    };
+    heard
+        .get(&pair.local.to_string())
+        .is_some_and(|ids| ids.iter().any(|id| id.eq_ignore_ascii_case(wanted)))
 }
 
 /// For a track download whose files miss the release only because they
@@ -1017,10 +1322,9 @@ pub fn album_version(target: &Target, landing: &Landing, found: &FoundRelease) -
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .unwrap_or(tag.artist.trim());
-    let release_artist = found.release.artist_text();
     let same_artist = !artist.is_empty()
-        && (string_dist(artist, &release_artist) <= NAME_GATE
-            || artist_subset(artist, &release_artist));
+        && (release_artist_dist(artist, &found.release) <= NAME_GATE
+            || release_artist_subset(artist, &found.release));
     same_artist.then(|| album.to_owned())
 }
 
@@ -1510,7 +1814,9 @@ impl ImportSpec for RightTrack {
         let Some(pair) = found.requested_pair(target) else {
             return wrong("no landed file is the requested track".to_owned());
         };
-        match wrong_track(found, pair, subject.landing) {
+        match wrong_track(found, pair, subject.landing)
+            .or_else(|| another_song(subject, found, pair))
+        {
             Some(detail) => wrong(detail),
             None => Verdict::accept(),
         }
@@ -1790,5 +2096,27 @@ mod tests {
                 "{name} in {folder}/{stem}"
             );
         }
+    }
+
+    /// Fork: the landing check an upgrade runs against no longer lists
+    /// FLAC once upgrade_quality_max is mp3_320; a request's still does.
+    #[test]
+    fn upgrade_landing_policy_drops_flac_under_the_cap() {
+        let saved = recipe_for_range("mp3_320", "lossless", &[]);
+        let request = QualityPolicy {
+            quality_min: "mp3_320".to_owned(),
+            quality_max: "lossless".to_owned(),
+            quality_recipe: saved.clone(),
+            held_tier: None,
+        };
+        let mut upgrade = request.clone();
+        upgrade.cap_for_upgrade("mp3_320");
+        assert!(names_format(&request.quality_recipe, "flac"));
+        assert!(!names_format(&upgrade.quality_recipe, "flac"));
+        assert!(names_format(&upgrade.quality_recipe, "mp3"));
+        assert_eq!(upgrade.quality_max, "mp3_320");
+        let mut open = request.clone();
+        open.cap_for_upgrade("lossless");
+        assert_eq!(open.quality_recipe, saved);
     }
 }

@@ -288,7 +288,8 @@ export const EFFECTS = {
 	],
 	/** The caller's Spotify playlists. */
 	spotifyPlaylistsChanged: (userId: UserId): Sweep[] => [
-		{ key: SpotifyQueryKeyFactory.playlists(userId) }
+		{ key: SpotifyQueryKeyFactory.playlists(userId) },
+		{ key: SpotifyQueryKeyFactory.importStatusRoot(userId) }
 	],
 	/** One playlist's Spotify sync, and what its missing songs wait for. */
 	playlistSyncChanged: (userId: UserId, playlistId: string): Sweep[] => [

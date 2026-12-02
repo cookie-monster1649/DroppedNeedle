@@ -11,7 +11,9 @@ use crate::requests::auth::auto_approves;
 use crate::requests::batches::models::{BatchSource, CardDecisionResult};
 use crate::requests::batches::store::BatchStore;
 use crate::requests::error::RequestsError;
-use crate::requests::ledger::{CancelDecision, RequestRecord, RequestStatus, validate_mbid};
+use crate::requests::ledger::{
+    CancelDecision, RequestRecord, RequestStatus, validate_mbid, validate_request_key,
+};
 use crate::requests::models::{ClearHistoryResponse, RequestKind};
 use droppedneedle_auth::{Admin, Principal};
 use droppedneedle_kernel::events::{RequestsDecided, UserNotice, new_event_id};
@@ -186,7 +188,7 @@ impl RequestsService {
             if !seen.insert(raw.clone()) {
                 continue;
             }
-            let Ok(mbid) = validate_mbid(raw) else {
+            let Ok(mbid) = validate_request_key(raw, kind) else {
                 failed = failed.saturating_add(1);
                 continue;
             };
@@ -219,7 +221,7 @@ impl RequestsService {
         mbid: &str,
         kind: RequestKind,
     ) -> Result<Decided, RequestsError> {
-        let mbid = validate_mbid(mbid)?;
+        let mbid = validate_request_key(mbid, kind)?;
         let now = self.now_epoch();
         let Some(record) = self.store.get(kind, &mbid).await? else {
             return Ok(Decided::NotFound);
@@ -419,7 +421,7 @@ impl RequestsService {
         mbid: &str,
         kind: RequestKind,
     ) -> Result<Decided, RequestsError> {
-        let mbid = validate_mbid(mbid)?;
+        let mbid = validate_request_key(mbid, kind)?;
         let now = self.now_epoch();
         let Some(record) = self.store.get(kind, &mbid).await? else {
             return Ok(Decided::NotFound);
@@ -461,7 +463,7 @@ impl RequestsService {
         mbid: &str,
         kind: RequestKind,
     ) -> Result<Decided, RequestsError> {
-        let mbid = validate_mbid(mbid)?;
+        let mbid = validate_request_key(mbid, kind)?;
         self.require_member(principal, kind, &mbid).await?;
         let now = self.now_epoch();
         let Some(record) = self.store.get(kind, &mbid).await? else {
@@ -504,39 +506,6 @@ impl RequestsService {
                 },
             },
         )
-    }
-
-    /// Withdraw `principal`'s own ask for `mbid`, whatever their role,
-    /// while nobody else asked for it too: a request someone else also
-    /// waits for is left standing. Work done for a person, such as a synced
-    /// playlist taking back what it filed, cancels this way and never as an
-    /// admin.
-    pub(crate) async fn withdraw_ask(
-        &self,
-        principal: &Principal,
-        mbid: &str,
-        kind: RequestKind,
-    ) -> Result<Decided, RequestsError> {
-        let mbid = validate_mbid(mbid)?;
-        let Some(record) = self.store.get(kind, &mbid).await? else {
-            return Err(RequestsError::NotFound);
-        };
-        if !self
-            .store
-            .is_requester(kind, &mbid, principal.user_id())
-            .await?
-        {
-            return Err(RequestsError::NotFound);
-        }
-        // Decided in the cancel's own write: a request that started, or
-        // that someone else joined, meanwhile is left standing.
-        match self
-            .requester_cancel(kind, &mbid, principal.user_id(), self.now_epoch(), true)
-            .await?
-        {
-            RequesterCancel::Denied(_) => Ok(Decided::Changed),
-            outcome => requester_decided(outcome, &record),
-        }
     }
 
     /// After an admin stopped a row's download, make the row read
@@ -583,7 +552,7 @@ impl RequestsService {
         mbid: &str,
         kind: RequestKind,
     ) -> Result<Decided, RequestsError> {
-        let mbid = validate_mbid(mbid)?;
+        let mbid = validate_request_key(mbid, kind)?;
         self.require_member(principal, kind, &mbid).await?;
         self.retry_with(principal, &mbid, kind, false).await
     }
@@ -757,7 +726,7 @@ impl RequestsService {
         mbid: &str,
         kind: RequestKind,
     ) -> Result<ClearHistoryResponse, RequestsError> {
-        let mbid = validate_mbid(mbid)?;
+        let mbid = validate_request_key(mbid, kind)?;
         self.require_member(principal, kind, &mbid).await?;
         let Some(record) = self.store.get(kind, &mbid).await? else {
             return Err(RequestsError::NotFound);

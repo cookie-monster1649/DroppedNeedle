@@ -173,6 +173,7 @@ pub(crate) fn release(id: &str, group: &str, titles: &[&str], lengths: &[Option<
             .map(|(index, (title, length))| ReleaseTrack {
                 isrcs: Vec::new(),
                 genres: Vec::new(),
+                links: Vec::new(),
                 id: format!("{}{:x}", &id[..id.len() - 1], 8 + index),
                 recording_id: format!("{}{:x}", &group[..group.len() - 1], 8 + index),
                 title: (*title).to_owned(),
@@ -3092,6 +3093,360 @@ async fn a_bonus_file_the_recipe_does_not_list_is_left_out() {
     );
 }
 
+/// Fork: an album download that brought every track twice (two peers'
+/// folders mixed into one job) imports the album complete, one copy of
+/// each track, instead of holding it as a weak match for the copies left
+/// over.
+#[tokio::test]
+async fn an_album_landed_twice_over_imports_one_copy_of_each_track() {
+    let db = AcquireDb::scratch().expect("scratch db");
+    db.add_user("u-ada", "Ada", "user").await.expect("user");
+    let dir = db.path().parent().expect("scratch dir").to_path_buf();
+    let config = Arc::new(
+        ConfigStore::scratch(&dir, Crypto::from_key_bytes(&[7u8; 32]).expect("key"))
+            .expect("config"),
+    );
+    let platform = TestPlatform::on(db.db(), &dir)
+        .settings(config)
+        .build()
+        .await;
+    let (library, _) = library_at(&platform);
+    let music = dir.join("music");
+    std::fs::create_dir_all(&music).expect("music root");
+    library
+        .scans
+        .add_root(
+            Some("music".to_owned()),
+            music.to_string_lossy().into_owned(),
+            EffectivePolicy::Automatic,
+        )
+        .expect("root adds");
+    let job = dir.join("downloads").join("job");
+    let copies: Vec<PathBuf> = ["peer-one", "peer-two", "peer-three"]
+        .iter()
+        .flat_map(|peer| {
+            TITLES
+                .iter()
+                .zip(FIXTURES)
+                .zip(1u32..)
+                .map(|((title, fixture), number)| {
+                    land_file(
+                        &job.join(peer),
+                        &format!("{number:02} - {title}.flac"),
+                        fixture,
+                        title,
+                        number,
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let lengths: Vec<_> = copies[..TITLES.len()]
+        .iter()
+        .map(|track| length_ms(track))
+        .collect();
+    let releases: Arc<dyn ReleaseSource> = Arc::new(Releases(vec![release(
+        GOOD_RELEASE,
+        GOOD_GROUP,
+        &TITLES[..],
+        &lengths,
+    )]));
+    let acquire = acquire_over(
+        &platform,
+        &library,
+        Arc::new(LibraryLanding::new(&library, every_priority(releases))),
+    );
+    acquire
+        .journal
+        .run("test.seed", |store| {
+            store.insert_task(&new_task("t-twice", GOOD_GROUP), 1.0)
+        })
+        .await
+        .expect("task");
+    let task = acquire.journal.read_task("t-twice").await.unwrap().unwrap();
+    let report = acquire
+        .landing
+        .land(
+            &task,
+            None,
+            Landed {
+                mounts: vec![dir.join("downloads").into()],
+                files: copies.into_iter().map(Reported::path).collect(),
+            },
+            false,
+        )
+        .await;
+    assert!(
+        matches!(report.result, LandingResult::Imported { complete: true }),
+        "{:?}",
+        report.result
+    );
+    assert_eq!(files_under(&music, "flac").len(), TITLES.len());
+}
+
+/// Fork: an album download held as a weak match only for the copies
+/// left over (held before the landing kept one copy of each track) is
+/// matched by the held list itself: the best copy of each track imports
+/// and the other copies stay held. A held set with no copies is left for
+/// its person.
+#[tokio::test]
+async fn a_held_album_with_copies_is_matched_by_the_held_list_itself() {
+    for doubled in [true, false] {
+        let db = AcquireDb::scratch().expect("scratch db");
+        db.add_user("u-ada", "Ada", "user").await.expect("user");
+        let dir = db.path().parent().expect("scratch dir").to_path_buf();
+        let config = Arc::new(
+            ConfigStore::scratch(&dir, Crypto::from_key_bytes(&[7u8; 32]).expect("key"))
+                .expect("config"),
+        );
+        let platform = TestPlatform::on(db.db(), &dir)
+            .settings(config)
+            .build()
+            .await;
+        let (library, _) = library_at(&platform);
+        let music = dir.join("music");
+        std::fs::create_dir_all(&music).expect("music root");
+        library
+            .scans
+            .add_root(
+                Some("music".to_owned()),
+                music.to_string_lossy().into_owned(),
+                EffectivePolicy::Automatic,
+            )
+            .expect("root adds");
+        let staging = dir.join("staging");
+        let peers: &[&str] = if doubled {
+            &["peer-one", "peer-two"]
+        } else {
+            &["peer-one"]
+        };
+        let copies: Vec<PathBuf> = peers
+            .iter()
+            .flat_map(|peer| {
+                TITLES
+                    .iter()
+                    .zip(FIXTURES)
+                    .zip(1u32..)
+                    .map(|((title, fixture), number)| {
+                        let file = land_file(
+                            &staging.join(peer),
+                            &format!("{number:02} - {title}.flac"),
+                            fixture,
+                            title,
+                            number,
+                        );
+                        // The tracks name their release, as a scene release's do.
+                        save_tags(
+                            &file,
+                            &[TagEdit::new(
+                                TagField::MusicBrainzReleaseId,
+                                vec![GOOD_RELEASE.to_owned()],
+                            )],
+                        )
+                        .expect("release id");
+                        file
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let lengths: Vec<_> = copies[..TITLES.len()]
+            .iter()
+            .map(|track| length_ms(track))
+            .collect();
+        let releases: Arc<dyn ReleaseSource> = Arc::new(Releases(vec![release(
+            GOOD_RELEASE,
+            GOOD_GROUP,
+            &TITLES[..],
+            &lengths,
+        )]));
+        let acquire = acquire_over(
+            &platform,
+            &library,
+            Arc::new(LibraryLanding::new(&library, every_priority(releases))),
+        );
+        acquire
+            .journal
+            .run("test.seed", |store| {
+                store.insert_task(&new_task("t-held", GOOD_GROUP), 1.0)
+            })
+            .await
+            .expect("task");
+        let held_dir = acquire.held.folders().held.clone();
+        std::fs::create_dir_all(&held_dir).expect("held folder");
+        let mut rows = Vec::new();
+        for (index, copy) in copies.iter().enumerate() {
+            let name = format!("{index}_{}", copy.file_name().unwrap().to_string_lossy());
+            std::fs::copy(copy, held_dir.join(&name)).expect("held copy");
+            let title = TITLES[index % TITLES.len()].to_owned();
+            let seconds = length_ms(copy).map(|ms| ms as f64 / 1000.0);
+            rows.push((name, title, seconds));
+        }
+        acquire
+            .db
+            .write("test.held", move |tx| {
+                tx.execute(
+                    "INSERT INTO acquire_held_entries (id, user_id, origin, group_key, \
+                     release_group_mbid, artist_name, album_title, state, created_at, \
+                     expires_at) VALUES (1, 'u-ada', 'download', ?1, ?2, 'Portishead', \
+                     'Dummy', 'held', 1, 9999999999999)",
+                    rusqlite::params![format!("album:{GOOD_GROUP}"), GOOD_GROUP],
+                )?;
+                for (name, title, seconds) in &rows {
+                    tx.execute(
+                        "INSERT INTO acquire_held_files (entry_id, root, path, original_name, \
+                         track_title, duration_seconds, reason, reason_detail, source, \
+                         source_task_id, state, created_at) VALUES (1, 'held', ?1, ?1, ?2, ?3, \
+                         'weak_match', 'album distance 0.26 is above 0.20', 'soulseek', \
+                         't-held', 'held', 1)",
+                        rusqlite::params![name, title, seconds],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("held rows");
+        acquire.held.tend().await;
+        let states: Vec<String> = acquire
+            .db
+            .db()
+            .column("SELECT state FROM acquire_held_files ORDER BY id", []);
+        if doubled {
+            assert_eq!(files_under(&music, "flac").len(), TITLES.len());
+            assert_eq!(
+                states.iter().filter(|state| *state == "imported").count(),
+                TITLES.len(),
+                "{states:?}"
+            );
+        } else {
+            assert!(files_under(&music, "flac").is_empty());
+            assert!(states.iter().all(|state| state == "held"), "{states:?}");
+        }
+    }
+}
+
+/// Fork: a stand-in album download held as `no_release` (the landing
+/// once had no release to check it against) is checked against the
+/// stand-in's Deezer tracklist by the held loop and imported when the
+/// files agree with it; files of other songs stay held.
+#[tokio::test]
+async fn a_stand_in_album_held_for_no_release_files_itself_when_it_agrees() {
+    use droppedneedle_providers::virtual_ids::{self, Kind};
+    let group = virtual_ids::mint("deezer", Kind::ReleaseGroup, "777");
+    let edition = virtual_ids::mint("deezer", Kind::Release, "777");
+    for agrees in [true, false] {
+        let db = AcquireDb::scratch().expect("scratch db");
+        db.add_user("u-ada", "Ada", "user").await.expect("user");
+        let dir = db.path().parent().expect("scratch dir").to_path_buf();
+        let config = Arc::new(
+            ConfigStore::scratch(&dir, Crypto::from_key_bytes(&[7u8; 32]).expect("key"))
+                .expect("config"),
+        );
+        let platform = TestPlatform::on(db.db(), &dir)
+            .settings(config)
+            .build()
+            .await;
+        let (library, _) = library_at(&platform);
+        let music = dir.join("music");
+        std::fs::create_dir_all(&music).expect("music root");
+        library
+            .scans
+            .add_root(
+                Some("music".to_owned()),
+                music.to_string_lossy().into_owned(),
+                EffectivePolicy::Automatic,
+            )
+            .expect("root adds");
+        let staging = dir.join("staging");
+        let copies: Vec<PathBuf> = TITLES
+            .iter()
+            .zip(FIXTURES)
+            .zip(1u32..)
+            .map(|((title, fixture), number)| {
+                land_file(
+                    &staging,
+                    &format!("{number:02} - {title}.flac"),
+                    fixture,
+                    title,
+                    number,
+                )
+            })
+            .collect();
+        let lengths: Vec<_> = copies.iter().map(|track| length_ms(track)).collect();
+        let listed: &[&str] = if agrees {
+            &TITLES
+        } else {
+            &["Glory Box", "Roads"]
+        };
+        let releases: Arc<dyn ReleaseSource> =
+            Arc::new(Releases(vec![release(&edition, &group, listed, &lengths)]));
+        let acquire = acquire_over(
+            &platform,
+            &library,
+            Arc::new(LibraryLanding::new(&library, every_priority(releases))),
+        );
+        acquire
+            .journal
+            .run("test.seed", {
+                let group = group.clone();
+                move |store| store.insert_task(&new_task("t-held", &group), 1.0)
+            })
+            .await
+            .expect("task");
+        let held_dir = acquire.held.folders().held.clone();
+        std::fs::create_dir_all(&held_dir).expect("held folder");
+        let mut rows = Vec::new();
+        for (index, copy) in copies.iter().enumerate() {
+            let name = copy.file_name().unwrap().to_string_lossy().into_owned();
+            std::fs::copy(copy, held_dir.join(&name)).expect("held copy");
+            let seconds = length_ms(copy).map(|ms| ms as f64 / 1000.0);
+            rows.push((name, TITLES[index].to_owned(), seconds));
+        }
+        let seed_group = group.clone();
+        acquire
+            .db
+            .write("test.held", move |tx| {
+                tx.execute(
+                    "INSERT INTO source_identities (uuid, provider, kind, provider_id, \
+                     provider_album_id, created_at) \
+                     VALUES (?1, 'deezer', 'release_group', '777', '777', 1)",
+                    rusqlite::params![seed_group],
+                )?;
+                tx.execute(
+                    "INSERT INTO acquire_held_entries (id, user_id, origin, group_key, \
+                     release_group_mbid, artist_name, album_title, state, created_at, \
+                     expires_at) VALUES (1, 'u-ada', 'download', ?1, ?2, 'Portishead', \
+                     'Dummy', 'held', 1, 9999999999999)",
+                    rusqlite::params![format!("album:{seed_group}"), seed_group],
+                )?;
+                for (name, title, seconds) in &rows {
+                    tx.execute(
+                        "INSERT INTO acquire_held_files (entry_id, root, path, original_name, \
+                         track_title, duration_seconds, reason, reason_detail, source, \
+                         source_task_id, state, created_at) VALUES (1, 'held', ?1, ?1, ?2, ?3, \
+                         'no_release', 'MusicBrainz has no release', 'soulseek', \
+                         't-held', 'held', 1)",
+                        rusqlite::params![name, title, seconds],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("held rows");
+        acquire.held.tend().await;
+        let states: Vec<String> = acquire
+            .db
+            .db()
+            .column("SELECT state FROM acquire_held_files ORDER BY id", []);
+        if agrees {
+            assert_eq!(files_under(&music, "flac").len(), TITLES.len());
+            assert!(states.iter().all(|state| state == "imported"), "{states:?}");
+        } else {
+            assert!(files_under(&music, "flac").is_empty());
+            assert!(states.iter().all(|state| state == "held"), "{states:?}");
+        }
+    }
+}
+
 /// A person confirmed a pick outside the quality band: the attempt that
 /// fetched exactly that pick imports its files, while the same files from
 /// any other attempt of the task (a failover) are refused on quality.
@@ -4102,6 +4457,7 @@ fn edition(
                 position: at as u32 + 1,
                 absolute_position: tracks.len() as u32 + 1,
                 length_ms: lengths[index],
+                links: Vec::new(),
             });
         }
     }
@@ -6962,6 +7318,10 @@ struct SingleCase {
     release_track_tag: Option<&'static str>,
     /// A release group tag alone.
     group_tag: Option<&'static str>,
+    /// Fork: an album artist tag (a label, as some shares tag it).
+    album_artist: Option<&'static str>,
+    /// Fork: a playlist song, whose album copy imports on proof.
+    playlist_song: bool,
 }
 
 impl SingleCase {
@@ -6975,6 +7335,8 @@ impl SingleCase {
             recording_tag: None,
             release_track_tag: None,
             group_tag: None,
+            album_artist: None,
+            playlist_song: false,
         }
     }
 }
@@ -7078,6 +7440,12 @@ impl SingleRig {
                 vec![id.to_owned()],
             ));
         }
+        if let Some(name) = case.album_artist {
+            edits.push(TagEdit::verbatim(
+                TagField::AlbumArtist,
+                vec![name.to_owned()],
+            ));
+        }
         save_tags(&song, &edits).expect("tags save");
         let task = NewTask {
             album_title: "Love Me".to_owned(),
@@ -7092,6 +7460,7 @@ impl SingleRig {
                     &id,
                     &TaskPlan {
                         album_version: case.from_album,
+                        playlist_song: case.playlist_song,
                         ..TaskPlan::default()
                     },
                     1.0,
@@ -7155,19 +7524,27 @@ async fn a_single_lands_as_the_song_only_on_proof() {
                     SingleCase::titled("Love Me", "Unknown Album"),
                     imported(),
                 ),
+                // Fork: from another album nobody showed to be the song's
+                // own, at the single's length and named as it: the song.
                 (
                     "t-singles",
                     SingleCase::titled("Love Me", "Singles 2020"),
-                    held_as("weak_match"),
+                    imported(),
                 ),
-                // A malformed group tag proves nothing.
                 (
                     "t-malformed",
                     SingleCase {
                         group_tag: Some("not-a-release-group"),
                         ..SingleCase::titled("Love Me", "Singles 2020")
                     },
-                    held_as("weak_match"),
+                    imported(),
+                ),
+                // Fork: plainly another song is no decision for a person:
+                // the next source is tried.
+                (
+                    "t-other-song",
+                    SingleCase::titled("Glory Box", "Love Me"),
+                    vec![("rejected".to_owned(), Some("wrong_track".to_owned()))],
                 ),
                 (
                     "t-love-me-do",
@@ -7178,6 +7555,16 @@ async fn a_single_lands_as_the_song_only_on_proof() {
                     "t-dummy",
                     SingleCase::titled("Love Me", "Dummy"),
                     held_as("album_version_only"),
+                ),
+                // Fork: the song from its own release, its album artist tag
+                // a label: the song, at its length, named as it.
+                (
+                    "t-label",
+                    SingleCase {
+                        album_artist: Some("Ninja Tune"),
+                        ..SingleCase::titled("Love Me", "Love Me")
+                    },
+                    imported(),
                 ),
             ],
         ),
@@ -7193,6 +7580,53 @@ async fn a_single_lands_as_the_song_only_on_proof() {
                     whole_album: true,
                     ..SingleCase::titled("Love Me", "Dummy")
                 },
+                imported(),
+            )],
+        ),
+        // Fork: a playlist song's album copy at the single's length is the
+        // song; a few seconds off, it is not proven and still waits.
+        (
+            0,
+            None,
+            vec![
+                (
+                    "t-playlist-album",
+                    SingleCase {
+                        playlist_song: true,
+                        ..SingleCase::titled("Love Me", "Dummy")
+                    },
+                    imported(),
+                ),
+                (
+                    "t-playlist-singles",
+                    SingleCase {
+                        playlist_song: true,
+                        ..SingleCase::titled("Love Me", "Singles 2020")
+                    },
+                    imported(),
+                ),
+            ],
+        ),
+        (
+            5_000,
+            None,
+            vec![(
+                "t-playlist-off",
+                SingleCase {
+                    playlist_song: true,
+                    ..SingleCase::titled("Love Me", "Dummy")
+                },
+                held_as("album_version_only"),
+            )],
+        ),
+        // Fork: AcoustID hears the single itself in a copy from another
+        // release: the requested recording imports.
+        (
+            0,
+            Some(SINGLE_RECORDING),
+            vec![(
+                "t-heard",
+                SingleCase::titled("Love Me", "Singles 2020"),
                 imported(),
             )],
         ),
@@ -9325,6 +9759,7 @@ fn a_preference_gives_way_to_the_edition_the_files_complete() {
                 position: index as u32 + 1,
                 absolute_position: index as u32 + 1,
                 length_ms: Some(200_000 + 20_000 * index as u64),
+                links: Vec::new(),
             })
             .collect(),
         ..Release::default()
@@ -9435,6 +9870,974 @@ async fn untagged_files_that_make_up_the_preferred_edition_read_no_listing() {
         rig.listed.load(std::sync::atomic::Ordering::SeqCst),
         0,
         "no listing or search is read"
+    );
+}
+
+/// Fork: songs of one album asked for separately by name land as one
+/// album: filed under the asked (Spotify) album and artist spelling, in the
+/// order of the files' own track numbers.
+#[tokio::test]
+async fn wants_from_one_album_land_as_one_album() {
+    use droppedneedle_acquire::downloads::store::TaskDetails;
+    let wants = [
+        (
+            "want-0123456789abcdef0123456789abcd01",
+            "t-roads",
+            "Roads",
+            5u32,
+            1i64,
+        ),
+        (
+            "want-0123456789abcdef0123456789abcd02",
+            "t-glory",
+            "Glory Box",
+            11u32,
+            2i64,
+        ),
+    ];
+    let db = AcquireDb::scratch().expect("scratch db");
+    db.add_user("u-ada", "Ada", "user").await.expect("user");
+    let dir = db.path().parent().expect("scratch dir").to_path_buf();
+    let config = Arc::new(
+        ConfigStore::scratch(&dir, Crypto::from_key_bytes(&[7u8; 32]).expect("key"))
+            .expect("config"),
+    );
+    let platform = TestPlatform::on(db.db(), &dir)
+        .settings(config)
+        .build()
+        .await;
+    let (library, _) = library_at(&platform);
+    let music = dir.join("music");
+    std::fs::create_dir_all(&music).expect("music root");
+    library
+        .scans
+        .add_root(
+            Some("music".to_owned()),
+            music.to_string_lossy().into_owned(),
+            EffectivePolicy::Automatic,
+        )
+        .expect("root adds");
+    let releases: Arc<dyn ReleaseSource> = Arc::new(Releases(Vec::new()));
+    let (acquire, _fixed) = acquire_serving(
+        &platform,
+        &library,
+        Arc::new(LibraryLanding::new(&library, every_priority(releases))),
+    );
+    let held_dir = acquire.held.folders().held.clone();
+    let ada = &test_principal("u-ada", Role::User, "sess-ada", SessionKind::Standard);
+    for (want, task_id, title, track, entry) in wants {
+        acquire
+            .journal
+            .run("test.seed", move |store| {
+                let task = NewTask {
+                    artist_name: "Portishead".to_owned(),
+                    album_title: title.to_owned(),
+                    ..new_task(task_id, "")
+                };
+                store.insert_track_task(&task, want, 1.0)?;
+                store.set_task_details(
+                    task_id,
+                    &TaskDetails {
+                        track_title: Some(title.to_owned()),
+                        ..TaskDetails::default()
+                    },
+                    1.0,
+                )
+            })
+            .await
+            .expect("task");
+        let path = land_file(
+            &held_dir,
+            &format!("{task_id}.flac"),
+            "flac_full_01.flac",
+            title,
+            track,
+        );
+        // Another spelling of the artist in the file's own tags; the
+        // second song has no year, and still joins the first's folder.
+        let mut edits = vec![TagEdit::new(
+            TagField::AlbumArtist,
+            vec!["PORTISHEAD".to_owned()],
+        )];
+        if entry == 2 {
+            edits.push(TagEdit::new(TagField::Date, Vec::new()));
+            edits.push(TagEdit::new(TagField::OriginalDate, Vec::new()));
+        }
+        save_tags(&path, &edits).expect("retag");
+        let held = path
+            .file_name()
+            .expect("name")
+            .to_string_lossy()
+            .into_owned();
+        let file: i64 = acquire
+            .db
+            .write("test.held", move |tx| {
+                tx.execute(
+                    "INSERT INTO request_history (musicbrainz_id_lower, musicbrainz_id, \
+                     artist_name, album_title, track_title, requested_at, status, user_id, \
+                     download_task_id, request_kind) VALUES (?1, ?2, 'Portishead', 'Dummy', \
+                     ?3, 1700000000000, 'downloading', 'u-ada', ?4, 'track')",
+                    rusqlite::params![format!("track:{want}"), want, title, task_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO acquire_held_entries (id, user_id, origin, group_key, \
+                     recording_mbid, artist_name, album_title, state, created_at, expires_at) \
+                     VALUES (?1, 'u-ada', 'download', ?2, ?3, 'Portishead', ?4, 'held', 1, 2)",
+                    rusqlite::params![entry, format!("track:{want}"), want, title],
+                )?;
+                tx.execute(
+                    "INSERT INTO acquire_held_files (entry_id, root, path, original_name, \
+                     recording_mbid, track_number, disc_number, reason, source, \
+                     source_task_id, state, created_at) VALUES (?1, 'held', ?2, ?2, ?3, 1, 1, \
+                     'no_release', 'soulseek', ?4, 'held', 1)",
+                    rusqlite::params![entry, held, want, task_id],
+                )?;
+                Ok(tx.last_insert_rowid())
+            })
+            .await
+            .expect("held rows");
+        let (status, body) = held_call(
+            &acquire,
+            "POST",
+            &format!("/api/v3/held/{entry}/import"),
+            Some(serde_json::json!({ "file_ids": [file] })),
+            ada,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["imported"], 1, "{body}");
+    }
+    let mut placed = files_under(&music, "flac");
+    placed.sort();
+    assert_eq!(placed.len(), 2, "{placed:?}");
+    let folders: Vec<_> = placed
+        .iter()
+        .map(|path| path.parent().map(Path::to_path_buf))
+        .collect();
+    assert_eq!(folders[0], folders[1], "one album folder: {placed:?}");
+    let shown: Vec<String> = placed
+        .iter()
+        .map(|path| {
+            path.strip_prefix(&music)
+                .expect("under root")
+                .display()
+                .to_string()
+        })
+        .collect();
+    assert!(
+        shown
+            .iter()
+            .all(|path| path.starts_with("Portishead/Dummy (1997)/")),
+        "filed under the asked artist and album: {shown:?}"
+    );
+    let albums: Vec<String> = acquire.db.db().column(
+        "SELECT DISTINCT local_album_id || ' ' || album_title FROM local_tracks \
+         WHERE availability = 'indexed'",
+        [],
+    );
+    assert_eq!(albums.len(), 1, "one library album: {albums:?}");
+    let order: Vec<String> = acquire.db.db().column(
+        "SELECT track_number || ' ' || title FROM local_tracks \
+         WHERE availability = 'indexed' ORDER BY disc_number, track_number",
+        [],
+    );
+    assert_eq!(order, vec!["5 Roads".to_owned(), "11 Glory Box".to_owned()]);
+}
+
+/// Fork (Slice B3): a want's file agreeing with the ask by title, artist
+/// and length is held paired to the ask, the task stops fetching, and the
+/// held loop files it by itself. A file of another version stays for a
+/// person.
+#[tokio::test]
+async fn a_want_file_agreeing_with_the_ask_files_itself() {
+    use droppedneedle_acquire::downloads::plan::ExpectedTrack;
+    use droppedneedle_acquire::downloads::store::TaskDetails;
+    const WANT: &str = "want-0123456789abcdef0123456789abcdef";
+    const OTHER: &str = "want-fedcba9876543210fedcba9876543210";
+    let db = AcquireDb::scratch().expect("scratch db");
+    db.add_user("u-ada", "Ada", "user").await.expect("user");
+    let dir = db.path().parent().expect("scratch dir").to_path_buf();
+    let config = Arc::new(
+        ConfigStore::scratch(&dir, Crypto::from_key_bytes(&[7u8; 32]).expect("key"))
+            .expect("config"),
+    );
+    let platform = TestPlatform::on(db.db(), &dir)
+        .settings(config)
+        .build()
+        .await;
+    let (library, _) = library_at(&platform);
+    let music = dir.join("music");
+    std::fs::create_dir_all(&music).expect("music root");
+    library
+        .scans
+        .add_root(
+            Some("music".to_owned()),
+            music.to_string_lossy().into_owned(),
+            EffectivePolicy::Automatic,
+        )
+        .expect("root adds");
+    let releases: Arc<dyn ReleaseSource> = Arc::new(Releases(Vec::new()));
+    let (acquire, _fixed) = acquire_serving(
+        &platform,
+        &library,
+        Arc::new(LibraryLanding::new(&library, every_priority(releases))),
+    );
+    let mount = dir.join("downloads");
+    let right = land_file(
+        &mount.join("a"),
+        "sour.flac",
+        "flac_full_01.flac",
+        "Sour Times",
+        1,
+    );
+    let wrong = land_file(
+        &mount.join("b"),
+        "glory.flac",
+        "flac_full_01.flac",
+        "Glory Box",
+        1,
+    );
+    let seconds = length_ms(&right).expect("length") as f64 / 1000.0;
+    // Fork: the other ask is the same song name at another length (another
+    // version): not plainly another song, so it waits for a person.
+    for (id, key, title, drift) in [
+        ("t-right", WANT, "Sour Times", 3.0),
+        ("t-wrong", OTHER, "Glory Box", 60.0),
+    ] {
+        acquire
+            .journal
+            .run("test.seed", move |store| {
+                let task = NewTask {
+                    artist_name: "Portishead".to_owned(),
+                    album_title: String::new(),
+                    ..new_task(id, "")
+                };
+                store.insert_track_task(&task, key, 1.0)?;
+                store.set_task_details(
+                    id,
+                    &TaskDetails {
+                        track_title: Some(title.to_owned()),
+                        ..TaskDetails::default()
+                    },
+                    1.0,
+                )?;
+                store.set_task_plan(
+                    id,
+                    &TaskPlan {
+                        expected_tracks: vec![ExpectedTrack {
+                            track_number: 0,
+                            disc_number: 1,
+                            duration_seconds: Some(seconds + drift),
+                            recording_mbid: None,
+                            title: Some(title.to_owned()),
+                            release_track_mbid: None,
+                            isrcs: Vec::new(),
+                        }],
+                        ..TaskPlan::default()
+                    },
+                    1.0,
+                )
+            })
+            .await
+            .expect("task");
+    }
+    let land = |id: &'static str, file: PathBuf| {
+        let acquire = &acquire;
+        let mount = mount.clone();
+        async move {
+            let task = acquire
+                .journal
+                .read_task(id)
+                .await
+                .expect("task reads")
+                .expect("task");
+            let landed = Landed {
+                mounts: vec![mount.into()],
+                files: vec![Reported::path(file)],
+            };
+            acquire.landing.land(&task, None, landed, false).await
+        }
+    };
+    let again = land_file(
+        &mount.join("c"),
+        "sour-again.flac",
+        "flac_full_01.flac",
+        "Sour Times",
+        1,
+    );
+    let report = land("t-right", right).await;
+    assert!(
+        matches!(
+            report.result,
+            LandingResult::Held {
+                code: Reason::NoRelease,
+                ..
+            }
+        ),
+        "{:?}",
+        report.result
+    );
+    assert!(report.whole_copy, "an agreeing file stops the task");
+    let report = land("t-wrong", wrong).await;
+    assert!(
+        matches!(report.result, LandingResult::Held { .. }),
+        "{:?}",
+        report.result
+    );
+    assert!(
+        !report.whole_copy,
+        "another version: the next source is tried"
+    );
+    let paired: Vec<String> = acquire.db.db().column(
+        "SELECT source_task_id || ' ' || COALESCE(recording_mbid, '-') || ' ' || \
+         COALESCE(release_mbid, '-') FROM acquire_held_files ORDER BY source_task_id",
+        [],
+    );
+    assert_eq!(
+        paired,
+        vec![format!("t-right {WANT} -"), "t-wrong - -".to_owned()]
+    );
+
+    // Another peer's copy of the same song lands on the same entry.
+    land("t-right", again).await;
+    // Held before the landing compared wants with the ask: nothing paired.
+    // The held loop checks it against the ask and pairs it.
+    acquire
+        .db
+        .write("test.unpair", |tx| {
+            tx.execute(
+                "UPDATE acquire_held_files SET recording_mbid = NULL, track_title = NULL",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("unpair");
+
+    acquire.held.tend().await;
+    let placed = files_under(&music, "flac");
+    assert_eq!(
+        placed.len(),
+        1,
+        "the agreeing file filed itself: {placed:?}"
+    );
+    let titles: Vec<String> = acquire.db.db().column(
+        "SELECT title FROM local_tracks WHERE availability = 'indexed'",
+        [],
+    );
+    assert_eq!(titles, vec!["Sour Times".to_owned()]);
+    let waiting: Vec<String> = acquire.db.db().column(
+        "SELECT source_task_id FROM acquire_held_files WHERE state = 'held'",
+        [],
+    );
+    assert_eq!(
+        waiting,
+        vec!["t-wrong".to_owned()],
+        "the other version waits; the second copy of the filed song is discarded"
+    );
+    let discarded: Vec<String> = acquire.db.db().column(
+        "SELECT source_task_id FROM acquire_held_files WHERE state = 'discarded'",
+        [],
+    );
+    assert_eq!(discarded, vec!["t-right".to_owned()]);
+
+    // Fork: a retry for the same want brings yet another copy on a task of
+    // its own. The library holds the song, so the loop settles it as owned
+    // instead of filing a second copy.
+    let seed_seconds = seconds;
+    acquire
+        .journal
+        .run("test.seed_retry", move |store| {
+            let task = NewTask {
+                artist_name: "Portishead".to_owned(),
+                album_title: String::new(),
+                ..new_task("t-retry", "")
+            };
+            store.insert_track_task(&task, WANT, 1.0)?;
+            store.set_task_details(
+                "t-retry",
+                &TaskDetails {
+                    track_title: Some("Sour Times".to_owned()),
+                    ..TaskDetails::default()
+                },
+                1.0,
+            )?;
+            store.set_task_plan(
+                "t-retry",
+                &TaskPlan {
+                    expected_tracks: vec![ExpectedTrack {
+                        track_number: 0,
+                        disc_number: 1,
+                        duration_seconds: Some(seed_seconds + 3.0),
+                        recording_mbid: None,
+                        title: Some("Sour Times".to_owned()),
+                        release_track_mbid: None,
+                        isrcs: Vec::new(),
+                    }],
+                    ..TaskPlan::default()
+                },
+                1.0,
+            )
+        })
+        .await
+        .expect("retry task");
+    let retry = land_file(
+        &mount.join("d"),
+        "sour-retry.flac",
+        "flac_full_01.flac",
+        "Sour Times",
+        1,
+    );
+    land("t-retry", retry).await;
+    acquire.held.tend().await;
+    assert_eq!(
+        files_under(&music, "flac").len(),
+        1,
+        "the retry's copy is not filed a second time"
+    );
+    let retried: Vec<String> = acquire.db.db().column(
+        "SELECT state FROM acquire_held_files WHERE source_task_id = 't-retry'",
+        [],
+    );
+    assert_eq!(retried, vec!["already_owned".to_owned()]);
+
+    // Fork: the person matches the other song to a song of their Spotify
+    // playlist; it goes in tagged from Spotify, with its Spotify id.
+    acquire
+        .db
+        .write("test.spotify_playlist", |tx| {
+            tx.execute(
+                "INSERT INTO catalog_playlists (id, name, created_at, updated_at, source_ref, \
+                 user_id) VALUES ('pl-1', 'Trip', 1, 1, 'spotify:playlist:abc', 'u-ada')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO catalog_playlist_tracks (id, playlist_id, position, track_name, \
+                 artist_name, album_name, source_type, duration_ms, created_at) \
+                 VALUES ('e-1', 'pl-1', 0, 'Glory Box', 'Portishead', 'Dummy', '', 300000, 1)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO catalog_playlist_entry_identities (entry_id, spotify_track_id) \
+                 VALUES ('e-1', '3Ty7OTBNSigGEpeW2PqcsC')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("playlist");
+    let viewer = droppedneedle_acquire::downloads::queue_rows::Viewer {
+        user_id: "u-ada".to_owned(),
+        admin: false,
+    };
+    let entry_id: i64 = acquire.db.db().one(
+        "SELECT entry_id FROM acquire_held_files WHERE source_task_id = 't-wrong'",
+        [],
+    );
+    let found = acquire
+        .held
+        .spotify_candidates(&viewer, entry_id, Some("glory".to_owned()))
+        .await
+        .expect("candidates");
+    assert_eq!(
+        found
+            .iter()
+            .map(|song| song.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["e-1"]
+    );
+    let acted = acquire
+        .held
+        .match_spotify(&viewer, entry_id, "e-1", None, "u-ada")
+        .await
+        .expect("matched");
+    assert_eq!(acted.imported, 1);
+    let mut titles: Vec<String> = acquire.db.db().column(
+        "SELECT title FROM local_tracks WHERE availability = 'indexed'",
+        [],
+    );
+    titles.sort();
+    assert_eq!(
+        titles,
+        vec!["Glory Box".to_owned(), "Sour Times".to_owned()]
+    );
+    let links: Vec<String> = acquire.db.db().column(
+        "SELECT external_id FROM local_entity_source_links WHERE provider = 'spotify'",
+        [],
+    );
+    assert_eq!(links, vec!["3Ty7OTBNSigGEpeW2PqcsC".to_owned()]);
+}
+
+/// Fork: a want asked with no length takes Deezer's from an accepted album
+/// match holding the song, so its agreeing file still files itself.
+#[tokio::test]
+async fn a_want_with_no_length_is_checked_against_an_accepted_deezer_match() {
+    use droppedneedle_acquire::downloads::store::TaskDetails;
+    const WANT: &str = "want-0123456789abcdef0123456789abcdef";
+    let db = AcquireDb::scratch().expect("scratch db");
+    db.add_user("u-ada", "Ada", "user").await.expect("user");
+    let dir = db.path().parent().expect("scratch dir").to_path_buf();
+    let config = Arc::new(
+        ConfigStore::scratch(&dir, Crypto::from_key_bytes(&[7u8; 32]).expect("key"))
+            .expect("config"),
+    );
+    let platform = TestPlatform::on(db.db(), &dir)
+        .settings(config)
+        .build()
+        .await;
+    let (library, _) = library_at(&platform);
+    let music = dir.join("music");
+    std::fs::create_dir_all(&music).expect("music root");
+    library
+        .scans
+        .add_root(
+            Some("music".to_owned()),
+            music.to_string_lossy().into_owned(),
+            EffectivePolicy::Automatic,
+        )
+        .expect("root adds");
+    let releases: Arc<dyn ReleaseSource> = Arc::new(Releases(Vec::new()));
+    let (acquire, _fixed) = acquire_serving(
+        &platform,
+        &library,
+        Arc::new(LibraryLanding::new(&library, every_priority(releases))),
+    );
+    let mount = dir.join("downloads");
+    let file = land_file(
+        &mount.join("a"),
+        "sour.flac",
+        "flac_full_01.flac",
+        "Sour Times",
+        1,
+    );
+    let seconds = length_ms(&file).expect("length") as f64 / 1000.0;
+    let tracks = serde_json::json!([{
+        "provider_track_id": "1",
+        "title": "Sour Times",
+        "duration_seconds": seconds + 2.0,
+        "disc": 1,
+        "position": 1,
+        "isrc": null
+    }])
+    .to_string();
+    db.write("test.seed_match", move |tx| {
+        tx.execute_batch(
+            "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at)
+               VALUES ('ar1', 'Portishead', 'portishead', 'group', 0, 0);
+             INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded,
+               album_artist_id, album_artist_name, grouping_source, created_at, updated_at)
+               VALUES ('al1', 'r1', 'g', 'Dummy', 'dummy', 'ar1', 'Portishead',
+                 'automatic', 0, 0);",
+        )?;
+        tx.execute(
+            "INSERT INTO library_album_provider_matches (local_album_id, provider, \
+             provider_album_id, title, artist_name, tracks_json, score, match_state, \
+             created_at, updated_at) \
+             VALUES ('al1', 'deezer', '42', 'Dummy', 'Portishead', ?1, 0.95, 'confirmed', 0, 0)",
+            [tracks],
+        )?;
+        Ok(())
+    })
+    .await
+    .expect("match");
+    acquire
+        .journal
+        .run("test.seed", move |store| {
+            let task = NewTask {
+                artist_name: "Portishead".to_owned(),
+                album_title: String::new(),
+                ..new_task("t-want", "")
+            };
+            store.insert_track_task(&task, WANT, 1.0)?;
+            store.set_task_details(
+                "t-want",
+                &TaskDetails {
+                    track_title: Some("Sour Times".to_owned()),
+                    ..TaskDetails::default()
+                },
+                1.0,
+            )
+        })
+        .await
+        .expect("task");
+    let task = acquire
+        .journal
+        .read_task("t-want")
+        .await
+        .expect("task reads")
+        .expect("task");
+    let landed = Landed {
+        mounts: vec![mount.into()],
+        files: vec![Reported::path(file)],
+    };
+    let report = acquire.landing.land(&task, None, landed, false).await;
+    assert!(report.whole_copy, "{:?}", report.result);
+    let paired: Vec<String> = acquire.db.db().column(
+        "SELECT COALESCE(recording_mbid, '-') FROM acquire_held_files",
+        [],
+    );
+    assert_eq!(paired, vec![WANT.to_owned()]);
+}
+
+/// Fork: a want's file that is plainly another song is no decision for a
+/// person: the landing rejects it as the wrong track, so the next source
+/// is tried, and nothing is held.
+#[tokio::test]
+async fn a_wants_file_of_another_song_is_rejected() {
+    use droppedneedle_acquire::downloads::store::TaskDetails;
+    const WANT: &str = "want-0123456789abcdef0123456789abcdea";
+    let db = AcquireDb::scratch().expect("scratch db");
+    db.add_user("u-ada", "Ada", "user").await.expect("user");
+    let dir = db.path().parent().expect("scratch dir").to_path_buf();
+    let config = Arc::new(
+        ConfigStore::scratch(&dir, Crypto::from_key_bytes(&[7u8; 32]).expect("key"))
+            .expect("config"),
+    );
+    let platform = TestPlatform::on(db.db(), &dir)
+        .settings(config)
+        .build()
+        .await;
+    let (library, _) = library_at(&platform);
+    let music = dir.join("music");
+    std::fs::create_dir_all(&music).expect("music root");
+    library
+        .scans
+        .add_root(
+            Some("music".to_owned()),
+            music.to_string_lossy().into_owned(),
+            EffectivePolicy::Automatic,
+        )
+        .expect("root adds");
+    let releases: Arc<dyn ReleaseSource> = Arc::new(Releases(Vec::new()));
+    let (acquire, _fixed) = acquire_serving(
+        &platform,
+        &library,
+        Arc::new(LibraryLanding::new(&library, every_priority(releases))),
+    );
+    let mount = dir.join("downloads");
+    let file = land_file(
+        &mount.join("a"),
+        "sour.flac",
+        "flac_full_01.flac",
+        "Sour Times",
+        1,
+    );
+    acquire
+        .journal
+        .run("test.seed", move |store| {
+            let task = NewTask {
+                artist_name: "Portishead".to_owned(),
+                album_title: String::new(),
+                ..new_task("t-want", "")
+            };
+            store.insert_track_task(&task, WANT, 1.0)?;
+            store.set_task_details(
+                "t-want",
+                &TaskDetails {
+                    track_title: Some("Glory Box".to_owned()),
+                    ..TaskDetails::default()
+                },
+                1.0,
+            )
+        })
+        .await
+        .expect("task");
+    let task = acquire
+        .journal
+        .read_task("t-want")
+        .await
+        .expect("task reads")
+        .expect("task");
+    let landed = Landed {
+        mounts: vec![mount.into()],
+        files: vec![Reported::path(file)],
+    };
+    let report = acquire.landing.land(&task, None, landed, false).await;
+    let LandingResult::Rejected(rejection) = report.result else {
+        panic!("another song is rejected: {:?}", report.result);
+    };
+    assert_eq!(rejection.code, Reason::WrongTrack);
+    let held: Vec<String> = acquire
+        .db
+        .db()
+        .column("SELECT path FROM acquire_held_files", []);
+    assert!(held.is_empty(), "{held:?}");
+}
+
+/// Fork: a file uploaded onto a still-hunting song imports at that song
+/// with no matching step, settles its download, and only its owner (or an
+/// admin) can do it.
+#[tokio::test]
+async fn a_file_uploaded_onto_a_still_hunting_song_imports_and_settles_it() {
+    use droppedneedle_acquire::downloads::store::TaskDetails;
+    use tower::ServiceExt as _;
+    const WANT: &str = "want-0123456789abcdef0123456789abcdee";
+    let db = AcquireDb::scratch().expect("scratch db");
+    db.add_user("u-ada", "Ada", "trusted").await.expect("user");
+    db.add_user("u-bob", "Bob", "trusted").await.expect("user");
+    let dir = db.path().parent().expect("scratch dir").to_path_buf();
+    let config = Arc::new(
+        ConfigStore::scratch(&dir, Crypto::from_key_bytes(&[7u8; 32]).expect("key"))
+            .expect("config"),
+    );
+    let platform = TestPlatform::on(db.db(), &dir)
+        .settings(config)
+        .build()
+        .await;
+    let (library, _) = library_at(&platform);
+    let music = dir.join("music");
+    std::fs::create_dir_all(&music).expect("music root");
+    library
+        .scans
+        .add_root(
+            Some("music".to_owned()),
+            music.to_string_lossy().into_owned(),
+            EffectivePolicy::Automatic,
+        )
+        .expect("root adds");
+    let releases: Arc<dyn ReleaseSource> = Arc::new(Releases(Vec::new()));
+    let (acquire, _fixed) = acquire_serving(
+        &platform,
+        &library,
+        Arc::new(LibraryLanding::new(&library, every_priority(releases))),
+    );
+    acquire
+        .journal
+        .run("test.seed", |store| {
+            let task = NewTask {
+                artist_name: "Beyoncé".to_owned(),
+                album_title: "Halo (Live)".to_owned(),
+                ..new_task("t-hunt", "")
+            };
+            store.insert_track_task(&task, WANT, 1.0)?;
+            store.set_task_details(
+                "t-hunt",
+                &TaskDetails {
+                    track_title: Some("Halo (Live)".to_owned()),
+                    ..TaskDetails::default()
+                },
+                1.0,
+            )
+        })
+        .await
+        .expect("task");
+    acquire
+        .db
+        .write("test.fail", |tx| {
+            tx.execute(
+                "UPDATE download_tasks SET status = 'failed', user_id = 'u-ada' WHERE id = 't-hunt'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("failed");
+    let source = land_file(
+        &dir.join("src"),
+        "halo.flac",
+        "flac_full_01.flac",
+        "Halo (Live)",
+        1,
+    );
+    let bytes = std::fs::read(&source).expect("bytes");
+    let upload = |principal: Principal| {
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            b"--XBOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"halo.flac\"\r\nContent-Type: audio/flac\r\n\r\n",
+        );
+        body.extend_from_slice(&bytes);
+        body.extend_from_slice(b"\r\n--XBOUNDARY--\r\n");
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v3/downloads/t-hunt/manual-import/upload")
+            .header("content-type", "multipart/form-data; boundary=XBOUNDARY")
+            .body(axum::body::Body::from(body))
+            .expect("request");
+        let router = droppedneedle_acquire::held::http::routes()
+            .with_state(acquire.held.clone())
+            .into_router();
+        async move {
+            let response = with_test_principal(router, principal)
+                .oneshot(request)
+                .await
+                .expect("response");
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .expect("body");
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default(),
+            )
+        }
+    };
+    let bob = test_principal("u-bob", Role::Trusted, "s-bob", SessionKind::Standard);
+    let (status, body) = upload(bob).await;
+    assert_eq!(status, 404, "someone else's song: {body}");
+    let ada = test_principal("u-ada", Role::Trusted, "s-ada", SessionKind::Standard);
+    let (status, body) = upload(ada).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["imported"], 1, "{body}");
+    let placed = files_under(&music, "flac");
+    assert_eq!(placed.len(), 1, "one file in the library: {placed:?}");
+    let status: Vec<String> = acquire
+        .db
+        .db()
+        .column("SELECT status FROM download_tasks WHERE id = 't-hunt'", []);
+    assert_eq!(status, vec!["completed".to_owned()], "the hunt is settled");
+    let held: Vec<String> = acquire.db.db().column(
+        "SELECT state FROM acquire_held_files WHERE source = 'upload'",
+        [],
+    );
+    assert_eq!(held, vec!["imported".to_owned()]);
+}
+
+// Fork (Slice A2): a track asked for by name has no MusicBrainz release.
+// Its held file imports as tagged, on a release made from the ask: it is
+// filed by the naming script, catalogued from its new tags, and gets no
+// MusicBrainz identity, so the album is left to identification.
+#[tokio::test]
+async fn a_held_want_file_imports_as_tagged_with_no_identity() {
+    use droppedneedle_acquire::downloads::store::TaskDetails;
+    const WANT: &str = "want-0123456789abcdef0123456789abcdef";
+    let db = AcquireDb::scratch().expect("scratch db");
+    db.add_user("u-ada", "Ada", "user").await.expect("user");
+    let dir = db.path().parent().expect("scratch dir").to_path_buf();
+    let config = Arc::new(
+        ConfigStore::scratch(&dir, Crypto::from_key_bytes(&[7u8; 32]).expect("key"))
+            .expect("config"),
+    );
+    let platform = TestPlatform::on(db.db(), &dir)
+        .settings(config)
+        .build()
+        .await;
+    let (library, _) = library_at(&platform);
+    let music = dir.join("music");
+    std::fs::create_dir_all(&music).expect("music root");
+    library
+        .scans
+        .add_root(
+            Some("music".to_owned()),
+            music.to_string_lossy().into_owned(),
+            EffectivePolicy::Automatic,
+        )
+        .expect("root adds");
+    let releases: Arc<dyn ReleaseSource> = Arc::new(Releases(Vec::new()));
+    let (acquire, _fixed) = acquire_serving(
+        &platform,
+        &library,
+        Arc::new(LibraryLanding::new(&library, every_priority(releases))),
+    );
+    acquire
+        .journal
+        .run("test.seed", |store| {
+            let task = NewTask {
+                artist_name: "Beyoncé".to_owned(),
+                album_title: "Halo (Live)".to_owned(),
+                ..new_task("t-want", "")
+            };
+            store.insert_track_task(&task, WANT, 1.0)?;
+            store.set_task_details(
+                "t-want",
+                &TaskDetails {
+                    track_title: Some("Halo (Live)".to_owned()),
+                    ..TaskDetails::default()
+                },
+                1.0,
+            )
+        })
+        .await
+        .expect("task");
+    let held_dir = acquire.held.folders().held.clone();
+    let held = land_file(
+        &held_dir,
+        "halo.flac",
+        "flac_full_01.flac",
+        "Halo (Live)",
+        1,
+    );
+    let held = held
+        .file_name()
+        .expect("name")
+        .to_string_lossy()
+        .into_owned();
+    let (entry, file): (i64, i64) = acquire
+        .db
+        .write("test.held", move |tx| {
+            tx.execute(
+                "INSERT INTO acquire_held_entries (id, user_id, origin, group_key, \
+                 recording_mbid, artist_name, album_title, state, created_at, expires_at) \
+                 VALUES (1, 'u-ada', 'download', ?1, ?2, 'Beyoncé', 'Single track', 'held', 1, 2)",
+                rusqlite::params![format!("track:{WANT}"), WANT],
+            )?;
+            tx.execute(
+                "INSERT INTO acquire_held_files (entry_id, root, path, original_name, \
+                 recording_mbid, track_number, disc_number, reason, source, source_task_id, \
+                 state, created_at) \
+                 VALUES (1, 'held', ?1, ?1, ?2, 1, 1, 'no_release', 'soulseek', 't-want', \
+                 'held', 1)",
+                rusqlite::params![held, WANT],
+            )?;
+            let file = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO acquire_want_identities (want_key, provider, \
+                 external_entity_type, external_id, created_at) VALUES \
+                 (?1, 'isrc', 'recording', 'USSM10812345', 1), \
+                 (?1, 'spotify', 'track', '4uLU6hMCjMI75M1A2tKUQC', 1)",
+                rusqlite::params![WANT],
+            )?;
+            Ok((1, file))
+        })
+        .await
+        .expect("held rows");
+    let ada = &test_principal("u-ada", Role::User, "sess-ada", SessionKind::Standard);
+    let (status, body) = held_call(
+        &acquire,
+        "POST",
+        &format!("/api/v3/held/{entry}/import"),
+        Some(serde_json::json!({ "file_ids": [file] })),
+        ada,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["imported"], 1, "{body}");
+    let placed = files_under(&music, "flac");
+    assert_eq!(placed.len(), 1, "one file in the library: {placed:?}");
+    let titles: Vec<String> = acquire.db.db().column(
+        "SELECT title FROM local_tracks WHERE availability = 'indexed'",
+        [],
+    );
+    assert_eq!(titles, vec!["Halo (Live)".to_owned()]);
+    let identities: Vec<String> = acquire.db.db().column(
+        "SELECT local_track_id FROM local_track_external_identities",
+        [],
+    );
+    assert!(
+        identities.is_empty(),
+        "no MusicBrainz identity: {identities:?}"
+    );
+    // The want's identities became the track's source links, and the ISRC
+    // is in the file's tags.
+    let links: Vec<String> = acquire.db.db().column(
+        "SELECT provider || ':' || external_entity_type || ':' || external_id || ' ' || \
+         canonical_url FROM local_entity_source_links WHERE local_track_id IS NOT NULL \
+         ORDER BY provider",
+        [],
+    );
+    assert_eq!(
+        links,
+        vec![
+            "isrc:recording:USSM10812345 https://musicbrainz.org/isrc/USSM10812345".to_owned(),
+            "spotify:track:4uLU6hMCjMI75M1A2tKUQC https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"
+                .to_owned(),
+        ]
+    );
+    let fields =
+        droppedneedle_library::tags::save::read_fields(track_file(&placed[0])).expect("tags read");
+    assert_eq!(
+        fields.get(&TagField::Isrc),
+        Some(&vec!["USSM10812345".to_owned()]),
+        "{fields:?}"
     );
 }
 

@@ -24,3 +24,5 @@ mod removals_and_bin;
 mod retags_and_continuations;
 mod reviews_and_placement;
 mod scan_and_identify;
+// Fork: sources outside MusicBrainz.
+mod fork_sources;

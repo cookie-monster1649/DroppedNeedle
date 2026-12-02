@@ -353,7 +353,8 @@ pub struct LocalTrackFacts {
     pub release_country: Option<String>,
     #[serde(default)]
     pub total_discs: Option<u32>,
-    /// The file's ISRCs, as the scan stored them.
+    /// The file's ISRCs, as the scan stored them, and (fork) those linked
+    /// to the track from a provider, upper case.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub isrcs: Vec<String>,
 }

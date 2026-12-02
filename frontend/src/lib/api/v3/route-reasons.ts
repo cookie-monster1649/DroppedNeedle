@@ -64,6 +64,63 @@ export const ROUTE_REASONS: readonly { method: string; path: string; reason: str
 		path: '/api/v3/remotes/{source}/covers/playlists/{id}',
 		reason: 'the server hands the browser this URL'
 	},
+	// Fork: live playlist folders, set by an admin through the API (no UI yet).
+	{
+		method: 'GET',
+		path: '/api/v3/settings/library/playlist-folders',
+		reason: 'fork setting read by scripts; no settings page yet'
+	},
+	{
+		method: 'PUT',
+		path: '/api/v3/settings/library/playlist-folders',
+		reason: 'fork setting saved by scripts; no settings page yet'
+	},
+	// Fork: the one-off playlist-folder import, run by an admin through the API.
+	{
+		method: 'POST',
+		path: '/api/v3/admin/playlist-import/dry-run',
+		reason: 'fork admin tool run by scripts; no page'
+	},
+	{
+		method: 'POST',
+		path: '/api/v3/admin/playlist-import/run',
+		reason: 'fork admin tool run by scripts; no page'
+	},
+	{
+		method: 'GET',
+		path: '/api/v3/admin/playlist-import/status',
+		reason: 'fork admin tool read by scripts; no page'
+	},
+	{
+		method: 'POST',
+		path: '/api/v3/admin/playlist-import/stop',
+		reason: 'fork admin tool run by scripts; no page'
+	},
+	{
+		method: 'POST',
+		path: '/api/v3/admin/playlist-import/release-hold',
+		reason: 'fork admin tool run by scripts; no page'
+	},
+	{
+		method: 'POST',
+		path: '/api/v3/admin/playlist-import/link-ids',
+		reason: 'fork admin tool run by scripts; no page'
+	},
+	{
+		method: 'GET',
+		path: '/api/v3/admin/bulk-requests',
+		reason: 'fork bulk-request tool driven by scripts; no page'
+	},
+	{
+		method: 'GET',
+		path: '/api/v3/admin/bulk-requests/{run_id}',
+		reason: 'fork bulk-request tool driven by scripts; no page'
+	},
+	{
+		method: 'POST',
+		path: '/api/v3/admin/bulk-requests/{run_id}/state',
+		reason: 'fork bulk-request tool driven by scripts; no page'
+	},
 	{
 		method: 'GET',
 		path: '/api/v3/admin/discover/health',

@@ -5,6 +5,8 @@
 	import Button from '$lib/ui/Button.svelte';
 
 	import HeldEntryCard from './HeldEntryCard.svelte';
+	import HeldGroup from './HeldGroup.svelte';
+	import { groupHeld } from './heldGroups';
 	import QueueSectionHead from './QueueSectionHead.svelte';
 
 	interface Props {
@@ -16,6 +18,8 @@
 
 	let { entries, retryTaskOf = () => null }: Props = $props();
 
+	// Fork: an album's held entries show as one group.
+	const heldGroups = $derived(groupHeld(entries));
 	const recheckAll = createRecheckAllHeldMutation();
 	const recheckEntryIds = $derived(
 		entries
@@ -42,8 +46,12 @@
 		{/snippet}
 	</QueueSectionHead>
 	<div class="space-y-3">
-		{#each entries as entry (entry.id)}
-			<HeldEntryCard {entry} retryTaskId={retryTaskOf(entry)} />
+		{#each heldGroups as group (group.key)}
+			{#if group.entries.length > 1}
+				<HeldGroup {group} {retryTaskOf} />
+			{:else}
+				<HeldEntryCard entry={group.entries[0]} retryTaskId={retryTaskOf(group.entries[0])} />
+			{/if}
 		{/each}
 	</div>
 </section>

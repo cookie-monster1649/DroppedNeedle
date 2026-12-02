@@ -46,6 +46,7 @@
 		getLibraryAlbumStatusQuery
 	} from '$lib/features/library/queries/LibraryQueries.svelte';
 	import LocalAlbumPage from './LocalAlbumPage.svelte';
+	import MergeCopiesButton from './MergeCopiesButton.svelte';
 	import {
 		getRatingsQuery,
 		ratingOf,
@@ -404,14 +405,28 @@
 							</p>
 						</div>
 						{#if authStore.isAdmin && localAlbumQuery.data}
-							<Button
-								variant="outline"
-								size="sm"
-								icon={GitMerge}
-								onclick={() => void startOrganization('merge')}
-							>
-								Merge copies...
-							</Button>
+							<div class="flex flex-wrap gap-2">
+								<Button
+									variant="outline"
+									size="sm"
+									icon={GitMerge}
+									onclick={() => void startOrganization('merge')}
+								>
+									Merge copies...
+								</Button>
+								<!-- Fork: fold every copy into one, keeping the best file of each song. -->
+								<MergeCopiesButton
+									copies={localCopies}
+									onmerged={() => {
+										void localAlbumQuery.refetch();
+										void localCopiesQuery.refetch();
+										void goto(albumHref(album.musicbrainz_id), {
+											replaceState: true,
+											noScroll: true
+										});
+									}}
+								/>
+							</div>
 						{/if}
 					</div>
 					<div class="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">

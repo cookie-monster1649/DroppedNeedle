@@ -647,6 +647,20 @@ impl SqliteIdentifyStore {
                 }
                 tracks.push(track);
             }
+            drop(stmt);
+            let mut isrcs = conn.prepare(crate::identify::sql::ALBUM_FACT_ISRCS.text())?;
+            let linked = isrcs.query_map(params![local_album_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for link in linked {
+                let (track_id, isrc) = link?;
+                if let Some(track) = tracks
+                    .iter_mut()
+                    .find(|track| track.local_track_id == track_id)
+                {
+                    track.isrcs.push(isrc.trim().to_ascii_uppercase());
+                }
+            }
             Ok(Some(LocalAlbumFacts {
                 local_album_id: local_album_id.to_owned(),
                 title: album.title,
@@ -1267,6 +1281,22 @@ impl SqliteIdentifyStore {
             })
             .map(|written| self.landed(written))
     }
+}
+
+/// Fork: keep `release`'s document inside the caller's transaction, at
+/// `now` (seconds): a source's stand-in edition is stored when an album
+/// takes it, as identification stores a fetched one.
+///
+/// # Errors
+///
+/// A store fault, or a document that does not encode.
+pub(crate) fn keep_release_in(
+    tx: &Transaction<'_>,
+    release: &Release,
+    now: f64,
+) -> Result<(), StoreError> {
+    let stored = stored_release(tx, &release.id.trim().to_ascii_lowercase(), 0.0)?;
+    store_release(tx, release, stored, now)
 }
 
 /// Write `release`'s document under its own id and every merged id that

@@ -56,6 +56,7 @@ const download: HeldEntry = {
 	album_title: 'Drift',
 	created_at: 1,
 	expires_at: DOWNLOAD_EXPIRES,
+	reasons: [],
 	files: [file(1), file(2)]
 };
 
@@ -70,6 +71,7 @@ const upload: HeldEntry = {
 	album_title: 'Tidewater',
 	created_at: 2,
 	expires_at: UPLOAD_EXPIRES,
+	reasons: [],
 	files: [
 		file(3, { source: 'upload', source_task_id: null }),
 		file(4, { source: 'upload', source_task_id: null })
@@ -153,6 +155,14 @@ beforeEach(() => {
 describe('the held list on the Downloads queue', () => {
 	it('shows a held download and a held upload as two entries with the same actions', async () => {
 		fakeApi({
+			'GET /api/v3/downloads/activity-summary': {
+				revision: 1,
+				active_count: 0,
+				held_count: 0,
+				failed_count: 0,
+				queued_count: 0,
+				landed_release_group_mbids: []
+			},
 			'GET /api/v3/downloads/tasks': { items: [], page: 1, page_size: 100 },
 			'GET /api/v3/held': { entries: [download, upload] }
 		});
@@ -179,6 +189,14 @@ describe('a held file retried by itself', () => {
 		const day = at.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
 		const time = at.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
 		fakeApi({
+			'GET /api/v3/downloads/activity-summary': {
+				revision: 1,
+				active_count: 0,
+				held_count: 0,
+				failed_count: 0,
+				queued_count: 0,
+				landed_release_group_mbids: []
+			},
 			'GET /api/v3/downloads/tasks': { items: [], page: 1, page_size: 100 },
 			'GET /api/v3/held': {
 				entries: [
@@ -201,6 +219,14 @@ describe('a held file retried by itself', () => {
 describe('finished downloads on the Downloads queue', () => {
 	it('files a settled stop with finished work and counts only real misses', async () => {
 		fakeApi({
+			'GET /api/v3/downloads/activity-summary': {
+				revision: 1,
+				active_count: 0,
+				held_count: 0,
+				failed_count: 0,
+				queued_count: 0,
+				landed_release_group_mbids: []
+			},
 			'GET /api/v3/downloads/tasks': {
 				items: [
 					task('done', { status: 'completed' }),
@@ -222,6 +248,14 @@ describe('finished downloads on the Downloads queue', () => {
 
 	it("links a stop to another user's download fetching the same album", async () => {
 		fakeApi({
+			'GET /api/v3/downloads/activity-summary': {
+				revision: 1,
+				active_count: 0,
+				held_count: 0,
+				failed_count: 0,
+				queued_count: 0,
+				landed_release_group_mbids: []
+			},
 			'GET /api/v3/downloads/tasks': {
 				items: [
 					task('live', {
@@ -252,6 +286,14 @@ describe('finished downloads on the Downloads queue', () => {
 
 	it('settles Retry when it joins a download already running', async () => {
 		fakeApi({
+			'GET /api/v3/downloads/activity-summary': {
+				revision: 1,
+				active_count: 0,
+				held_count: 0,
+				failed_count: 0,
+				queued_count: 0,
+				landed_release_group_mbids: []
+			},
 			'GET /api/v3/downloads/tasks': {
 				items: [task('broke', { status: 'failed' })],
 				page: 1,
@@ -278,6 +320,15 @@ describe('finished downloads on the Downloads queue', () => {
 
 	it('shows the failure box only where a source failed or found nothing', async () => {
 		fakeApi({
+			// Fork: the queue reads its counts from the activity summary.
+			'GET /api/v3/downloads/activity-summary': {
+				revision: 1,
+				active_count: 0,
+				held_count: 0,
+				failed_count: 0,
+				queued_count: 0,
+				landed_release_group_mbids: []
+			},
 			'GET /api/v3/downloads/tasks': {
 				items: [
 					task('upgrade', {
@@ -332,6 +383,15 @@ describe('finished downloads on the Downloads queue', () => {
 
 	it('shows the held box for a format the settings do not list', async () => {
 		fakeApi({
+			// Fork: the queue reads its counts from the activity summary.
+			'GET /api/v3/downloads/activity-summary': {
+				revision: 1,
+				active_count: 0,
+				held_count: 0,
+				failed_count: 0,
+				queued_count: 0,
+				landed_release_group_mbids: []
+			},
 			'GET /api/v3/downloads/tasks': {
 				items: [
 					task('unlisted', {
@@ -367,6 +427,14 @@ describe('why a source was turned down', () => {
 
 	it('shows what the check found on the download', async () => {
 		fakeApi({
+			'GET /api/v3/downloads/activity-summary': {
+				revision: 1,
+				active_count: 0,
+				held_count: 0,
+				failed_count: 0,
+				queued_count: 0,
+				landed_release_group_mbids: []
+			},
 			'GET /api/v3/downloads/tasks': {
 				items: [
 					task('empty', {
@@ -404,6 +472,14 @@ describe('why a source was turned down', () => {
 	it('keeps a fault on our side to its sentence', async () => {
 		const fault = 'database is locked';
 		fakeApi({
+			'GET /api/v3/downloads/activity-summary': {
+				revision: 1,
+				active_count: 0,
+				held_count: 0,
+				failed_count: 0,
+				queued_count: 0,
+				landed_release_group_mbids: []
+			},
 			'GET /api/v3/downloads/tasks': {
 				items: [
 					task('local', {
@@ -454,6 +530,14 @@ describe('why a source was turned down', () => {
 			})
 		);
 		fakeApi({
+			'GET /api/v3/downloads/activity-summary': {
+				revision: 1,
+				active_count: 0,
+				held_count: 0,
+				failed_count: 0,
+				queued_count: 0,
+				landed_release_group_mbids: []
+			},
 			'GET /api/v3/downloads/tasks': { items: [], page: 1, page_size: 100 },
 			'GET /api/v3/held': { entries: [] },
 			'GET /api/v3/downloads/quarantine': {
@@ -497,6 +581,14 @@ describe('why a source was turned down', () => {
 		);
 		let cleared = false;
 		const api = fakeApi({
+			'GET /api/v3/downloads/activity-summary': {
+				revision: 1,
+				active_count: 0,
+				held_count: 0,
+				failed_count: 0,
+				queued_count: 0,
+				landed_release_group_mbids: []
+			},
 			'GET /api/v3/downloads/tasks': { items: [], page: 1, page_size: 100 },
 			'GET /api/v3/held': { entries: [] },
 			'GET /api/v3/downloads/quarantine': () => ({

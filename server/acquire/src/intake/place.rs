@@ -347,7 +347,7 @@ async fn plan(
         let release_track = &release.tracks[track];
         match &batch.origin {
             _ if gate.imports_held() => true,
-            Origin::Upload { .. } | Origin::Folder { .. } => true,
+            Origin::Upload { .. } | Origin::Folder { .. } | Origin::PlaylistFolder { .. } => true,
             Origin::Download { upgrade, .. } => {
                 *upgrade
                     || batch
@@ -670,6 +670,12 @@ async fn import(
             None,
             Some(folders.clone()),
         ),
+        Origin::PlaylistFolder { key, folders } => (
+            format!("playlist-import-{key}"),
+            ImportOrigin::Folder,
+            None,
+            Some(folders.clone()),
+        ),
     };
     let request = ImportRequest {
         task_id: task_id.clone(),
@@ -705,6 +711,17 @@ async fn import(
     let imported = std::mem::take(&mut planned.import);
     for (index, (file, track, replaces)) in imported.iter().enumerate() {
         match (skipped.get(&index), blocked.get(&index)) {
+            // Fork: the song's own place in the library is taken, so the
+            // library has it: an automatic landing (or the held list's own
+            // retry) settles the copy as owned instead of asking a person.
+            // A person's own import is still told.
+            (Some(detail), _)
+                if detail.starts_with(droppedneedle_library::import::LIBRARY_HAS_IT_AT)
+                    && batch.gate != Gate::PersonChoseFile
+                    && replaces.is_empty() =>
+            {
+                planned.outcomes[*file] = Outcome::AlreadyOwned { track: *track };
+            }
             (Some(detail), _) => {
                 planned.hold(*file, Some(*track), Reason::TargetOccupied, detail.clone());
             }

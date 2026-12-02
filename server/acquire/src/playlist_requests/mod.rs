@@ -42,18 +42,17 @@ use self::models::{
     EntryRequestState, PlaylistEntryState, PlaylistImportState, PlaylistRequestBody,
     PlaylistRequestResult, PlaylistRequestState,
 };
+use crate::imports::file_albums::same_title;
 use crate::imports::jobs::{ImportState, SpotifyImports};
-use crate::imports::spotify_albums::same_title;
 use crate::requests::RequestsState;
 use crate::requests::auth::auto_approves;
 use crate::requests::batches::BatchFiling;
 use crate::requests::batches::models::{BatchOutcome, BatchSource};
 use crate::requests::batches::store::{BatchHead, BatchItem, BatchStore, NewBatch};
 use crate::requests::error::RequestsError;
-use crate::requests::ledger::{ApprovalState, RequestStatus};
+use crate::requests::ledger::RequestStatus;
 use crate::requests::models::{RequestKind, RequestTaskState, TrackIntake, TrackIntakeResponse};
 use crate::requests::service::RequestsService;
-use crate::spotify_sync::store::SyncStore;
 
 /// Most albums one press files.
 pub const PRESS_MAX_ALBUMS: usize = 200;
@@ -191,21 +190,18 @@ pub struct PlaylistRequests {
     catalog: Catalog,
     imports: SpotifyImports,
     queue: JobQueue,
-    syncs: SyncStore,
 }
 
 impl PlaylistRequests {
     /// Playlist requests filed through `requests`, reading playlists from
     /// `playlists`, album tracklists from `catalog`, Spotify imports from
-    /// `imports`, identify jobs from `queue` and Spotify syncs from
-    /// `syncs`.
+    /// `imports` and identify jobs from `queue`.
     pub fn new(
         requests: RequestsState,
         playlists: PlaylistStore,
         catalog: Catalog,
         imports: SpotifyImports,
         queue: JobQueue,
-        syncs: SyncStore,
     ) -> Self {
         Self {
             library: LocalCatalog::new(requests.library.db().clone()),
@@ -214,42 +210,17 @@ impl PlaylistRequests {
             catalog,
             imports,
             queue,
-            syncs,
         }
     }
 
-    /// The entries a Spotify sync of the playlist asks for by itself at its
-    /// next pass: its songs not followed up yet and not put off after the
-    /// sync could not ask for them, while sync is on and its requests are
-    /// granted (by the owner's role or an admin's approval). Empty
-    /// otherwise.
-    async fn sync_queue(&self, row: &PlaylistRow) -> Result<HashSet<String>, PlaylistRequestError> {
-        let Some(owner) = row.owner_id.as_deref() else {
-            return Ok(HashSet::new());
-        };
-        let failed = |error: droppedneedle_kernel::db::DbError| match error {
-            droppedneedle_kernel::db::DbError::Busy { operation } => RequestsError::Busy {
-                operation: operation.to_owned(),
-            },
-            other => RequestsError::internal(&other),
-        };
-        let Some(sync) = self.syncs.get(&row.id).await.map_err(failed)? else {
-            return Ok(HashSet::new());
-        };
-        let curator = self
-            .syncs
-            .owner(owner)
-            .await
-            .map_err(failed)?
-            .is_some_and(|(role, _)| role.is_curator());
-        let granted = curator || sync.grant == Some(ApprovalState::Approved);
-        if !sync.enabled || !granted {
-            return Ok(HashSet::new());
-        }
-        Ok(self
-            .playlists
-            .open_source_entries(&row.id, self.syncs.now_ms())
-            .await?)
+    /// The entries a Spotify sync asks for by itself. Fork: the fork's sync
+    /// files only songs added at Spotify, at most a few per pass, and
+    /// already-asked albums are skipped below, so none are left to it.
+    async fn sync_queue(
+        &self,
+        _row: &PlaylistRow,
+    ) -> Result<HashSet<String>, PlaylistRequestError> {
+        Ok(HashSet::new())
     }
 
     /// The playlist and its entries, when the caller owns it or may edit
@@ -605,7 +576,7 @@ impl PlaylistRequests {
             .map_err(|error| RequestsError::internal(&error))?;
         Ok(match state {
             Some(ImportState::Running) => Some(PlaylistImportState::Running),
-            Some(ImportState::Error { reason }) => Some(PlaylistImportState::Failed { reason }),
+            Some(ImportState::Error { message }) => Some(PlaylistImportState::Failed { message }),
             Some(ImportState::Done) | None => None,
         })
     }

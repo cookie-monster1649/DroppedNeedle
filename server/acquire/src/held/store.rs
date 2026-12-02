@@ -209,6 +209,10 @@ pub struct HeldFile {
     pub file_size: Option<i64>,
     pub file_modified_at: Option<i64>,
     pub created_at: i64,
+    /// Fork: the song its track download asked for, and that song's
+    /// length, to set beside what the file is.
+    pub requested_title: Option<String>,
+    pub requested_duration_seconds: Option<f64>,
 }
 
 impl HeldFile {
@@ -240,6 +244,8 @@ impl HeldFile {
             created_at: row.get(21)?,
             file_size: row.get(22)?,
             file_modified_at: row.get(23)?,
+            requested_title: row.get(24)?,
+            requested_duration_seconds: row.get(25)?,
         })
     }
 
@@ -381,10 +387,32 @@ impl NewFile {
     }
 }
 
+/// Fork: a library track's format, bit rate and bit depth.
+pub type SongQuality = (String, Option<i64>, Option<i64>);
+
+/// Fork: the names a want was asked with.
+#[derive(Debug, Clone, Default)]
+pub struct WantAsk {
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub title: Option<String>,
+    /// The disc and track number the provider lists the song at on its
+    /// album (a playlist row's), when known.
+    pub disc_number: Option<i64>,
+    pub track_number: Option<i64>,
+}
+
 /// The held list over one connection: a transaction for writes, any
 /// connection for reads.
 pub struct HeldRows<'c> {
     conn: &'c Connection,
+}
+
+impl<'c> HeldRows<'c> {
+    /// Fork: the connection, for the fork's own statements beside these.
+    pub(super) fn conn(&self) -> &'c Connection {
+        self.conn
+    }
 }
 
 /// A held file a removed-album clean-up claimed: file id, entry id and path.
@@ -736,6 +764,117 @@ impl<'c> HeldRows<'c> {
         Ok(())
     }
 
+    /// Fork: album downloads held only as weak matches (entry, owner,
+    /// held files), at most `limit`.
+    pub fn weak_albums(&self, limit: i64) -> rusqlite::Result<Vec<(i64, Option<String>, i64)>> {
+        let mut statement = self.conn.prepare_cached(sql::WEAK_ALBUMS.text())?;
+        let rows = statement
+            .query_map(params![limit], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// Fork: stand-in album entries held only for want of a release.
+    pub fn no_release_albums(
+        &self,
+        limit: i64,
+    ) -> rusqlite::Result<Vec<(i64, Option<String>, i64)>> {
+        let mut statement = self.conn.prepare_cached(sql::NO_RELEASE_ALBUMS.text())?;
+        let rows = statement
+            .query_map(params![limit], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// Fork: entries asking for a want with files nothing paired yet.
+    pub fn unpaired_wants(&self, limit: i64) -> rusqlite::Result<Vec<i64>> {
+        let mut statement = self.conn.prepare_cached(sql::UNPAIRED_WANTS.text())?;
+        let rows = statement
+            .query_map(params![limit], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// Fork: a want's identities outside MusicBrainz, as the source links
+    /// its placed track adopts. A provider this build does not know is
+    /// skipped.
+    pub fn want_links(
+        &self,
+        want_key: &str,
+    ) -> rusqlite::Result<Vec<droppedneedle_library::matching::SourceLink>> {
+        use crate::requests::identities::WantIdentityProvider;
+        let mut statement = self.conn.prepare_cached(sql::WANT_IDENTITIES.text())?;
+        let rows = statement.query_map(params![want_key], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut links = Vec::new();
+        for row in rows {
+            let (provider, external_id) = row?;
+            let Some(provider) = WantIdentityProvider::parse(&provider) else {
+                continue;
+            };
+            links.push(droppedneedle_library::matching::SourceLink {
+                provider: provider.as_str().to_owned(),
+                entity_type: provider.entity_type().to_owned(),
+                canonical_url: provider.canonical_url(&external_id),
+                external_id,
+            });
+        }
+        Ok(links)
+    }
+
+    /// Fork: the names want `want_key` was asked with (artist, album,
+    /// title), as the provider (Spotify) gave them.
+    pub fn want_ask(&self, want_key: &str) -> rusqlite::Result<Option<WantAsk>> {
+        let mut statement = self.conn.prepare_cached(sql::WANT_ASK.text())?;
+        statement
+            .query_row(params![want_key], |row| {
+                Ok(WantAsk {
+                    artist: row.get(0)?,
+                    album: row.get(1)?,
+                    title: row.get(2)?,
+                    disc_number: row.get(3)?,
+                    track_number: row.get(4)?,
+                })
+            })
+            .optional()
+    }
+
+    /// Fork: the library's best copy of the song `artist` - `title` in any
+    /// edition, as its format, bit rate and bit depth.
+    pub fn song_copy(&self, artist: &str, title: &str) -> rusqlite::Result<Option<SongQuality>> {
+        let Some(id) = droppedneedle_library::identity::reads::held_copy(self.conn, artist, title)?
+        else {
+            return Ok(None);
+        };
+        self.conn
+            .prepare_cached(sql::TRACK_QUALITY.text())?
+            .query_row(params![id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .optional()
+    }
+
+    /// Fork: the year of the library album `title` by `album_artist`, when
+    /// the library has it (`Some(None)`: it has it with no year).
+    pub fn library_album_year(
+        &self,
+        album_artist: &str,
+        title: &str,
+    ) -> rusqlite::Result<Option<Option<i64>>> {
+        use droppedneedle_kernel::db::fold::fold_text;
+        let mut statement = self.conn.prepare_cached(sql::LIBRARY_ALBUM_YEAR.text())?;
+        statement
+            .query_row(params![fold_text(album_artist), fold_text(title)], |row| {
+                row.get(0)
+            })
+            .optional()
+    }
+
     /// Whether a download task has a file of its own held in an open entry.
     /// For questions about that task's own files: whether its verdict or its
     /// failure can be closed.
@@ -801,6 +940,42 @@ impl<'c> HeldRows<'c> {
         let mut statement = self.conn.prepare_cached(sql::REMOVED_ALBUM_FILES.text())?;
         let files: Vec<ClaimedFile> = statement
             .query_map(params![release_group_mbid, before], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        drop(statement);
+        let mut claimed: Vec<i64> = Vec::new();
+        let mut skipped: Vec<i64> = Vec::new();
+        for (_, entry, _) in &files {
+            if claimed.contains(entry) || skipped.contains(entry) {
+                continue;
+            }
+            if self.claim(*entry)? {
+                claimed.push(*entry);
+            } else {
+                skipped.push(*entry);
+            }
+        }
+        let files = files
+            .into_iter()
+            .filter(|(_, entry, _)| claimed.contains(entry))
+            .collect();
+        Ok(RemovedAlbumClaim {
+            claimed,
+            files,
+            in_use: skipped.len(),
+        })
+    }
+
+    /// Fork: claim the entries holding copies their own download task has
+    /// since made redundant (see `SUPERSEDED_FILES`): `held` to `placing`,
+    /// so no action runs on them while the copies go. An entry a person
+    /// is acting on is left alone. Answers the claimed entries and their
+    /// superseded files.
+    pub fn claim_superseded(&self, limit: i64) -> rusqlite::Result<RemovedAlbumClaim> {
+        let mut statement = self.conn.prepare_cached(sql::SUPERSEDED_FILES.text())?;
+        let files: Vec<ClaimedFile> = statement
+            .query_map(params![limit], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?
             .collect::<Result<_, _>>()?;
@@ -1027,6 +1202,45 @@ impl<'c> HeldRows<'c> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fork: once one copy of a want went into the library, its other
+    /// unpaired copies are leftovers, a Deezer id its tag carried
+    /// notwithstanding; another want's copy is not.
+    #[tokio::test]
+    async fn a_wants_other_copies_are_superseded_once_one_is_in() {
+        let db = crate::db::AcquireDb::scratch().expect("scratch db");
+        db.add_user("u1", "Ada", "admin").await.expect("user");
+        let claimed = db
+            .write("test.want_superseded", |tx| {
+                tx.execute_batch(
+                    "INSERT INTO download_tasks (id, user_id, release_group_mbid, recording_mbid, \
+                       artist_name, album_title, download_type, origin, status, created_at, \
+                       updated_at) VALUES ('t1', 'u1', '', 'want-x', 'A', 'Song', 'track', 'user', \
+                       'failed', 1, 1);
+                     INSERT INTO acquire_held_entries (id, user_id, origin, group_key, \
+                       recording_mbid, state, created_at, expires_at) VALUES \
+                       (1, 'u1', 'download', 'track:want-x', 'want-x', 'resolved', 1, 9999999999999), \
+                       (2, 'u1', 'download', 'track:want-x', 'want-x', 'held', 2, 9999999999999), \
+                       (3, 'u1', 'download', 'track:want-y', 'want-y', 'held', 2, 9999999999999);
+                     INSERT INTO acquire_held_files (id, entry_id, root, path, original_name, \
+                       source, source_task_id, recording_mbid, reason, state, created_at) VALUES \
+                       (10, 1, 'held', 'a.flac', 'a.flac', 'soulseek', 't1', 'want-x', \
+                         'no_release', 'imported', 1), \
+                       (20, 2, 'held', 'a.mp3', 'a.mp3', 'soulseek', 't1', '2066573327@deezer', \
+                         'no_release', 'held', 2), \
+                       (30, 3, 'held', 'b.mp3', 'b.mp3', 'soulseek', 't1', NULL, \
+                         'no_release', 'held', 2);",
+                )?;
+                Ok::<_, droppedneedle_kernel::db::DbError>(
+                    HeldRows::new(tx).claim_superseded(10)?,
+                )
+            })
+            .await
+            .expect("claimed");
+        let files: Vec<i64> = claimed.files.iter().map(|(file, _, _)| *file).collect();
+        assert_eq!(files, vec![20]);
+        assert_eq!(claimed.claimed, vec![2]);
+    }
 
     #[test]
     fn keys_are_written_by_one_rule() {

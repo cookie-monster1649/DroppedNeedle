@@ -3227,3 +3227,217 @@ async fn a_link_won_by_another_linker_of_the_same_task_stands() {
     let row = state.store.get(RequestKind::Album, MBID_A).await.unwrap();
     assert_eq!(row.unwrap().task_id.as_deref(), Some(task.as_str()));
 }
+
+// Fork: a track asked for by name alone (no MusicBrainz id) is a track
+// request under a want key derived from artist and title. Asking again,
+// in other case and spacing, joins the first ask; the task carries the key
+// where a recording MBID would be, and the track routes take the key.
+#[tokio::test]
+async fn a_track_asked_for_by_name_alone_is_a_want() {
+    let (state, _db, dispatch) = setup().await;
+    let (status, first) = call(
+        &state,
+        Method::POST,
+        "/api/v3/requests/wants",
+        Some(TRUSTED),
+        Some(json!({
+            "artist_name": "Beyoncé",
+            "track_title": "Halo (Live)",
+            "duration_seconds": 262,
+            "isrc": "us-sm1-08-12345",
+            "spotify_track_id": "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC?si=x",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+    assert_eq!(first["status"], "queued");
+    let key = first["key"].as_str().expect("key").to_owned();
+    assert!(key.starts_with("want-") && key.len() == 37, "{key}");
+
+    let (status, again) = call(
+        &state,
+        Method::POST,
+        "/api/v3/requests/wants",
+        Some(BOB),
+        Some(json!({"artist_name": " beyonce ", "track_title": "HALO (live)"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{again}");
+    assert_eq!(again["key"], key.as_str());
+
+    let calls = dispatch.take_calls().await;
+    assert_eq!(calls.len(), 1, "one task for both asks");
+    let recording: Vec<String> = dispatch
+        .dispatch
+        .journal()
+        .db()
+        .db()
+        .column("SELECT recording_mbid FROM download_tasks", []);
+    assert_eq!(recording, vec![key.clone()]);
+    let row = state
+        .store
+        .get(RequestKind::Track, &key)
+        .await
+        .unwrap()
+        .expect("want row");
+    assert_eq!(row.track_title.as_deref(), Some("Halo (Live)"));
+    assert_eq!(row.duration_seconds, Some(262));
+
+    // The worker searches for it on its own, judged by the asked length,
+    // and never asks MusicBrainz about the key.
+    let journal = dispatch.dispatch.journal().clone();
+    let task = journal
+        .read_task(&calls[0].id)
+        .await
+        .expect("task reads")
+        .expect("task row");
+    let catalog = crate::common::bundles::closed_catalog(journal.db().db()).await;
+    let targets = droppedneedle_acquire::target::Targets::new(
+        journal,
+        Arc::new(crate::common::acquire::FixedAlbums::default()),
+        catalog,
+    );
+    let target = targets.target(&task).await.expect("target");
+    assert!(!target.has_album(), "no album to search for");
+    let want = target.track.expect("track want");
+    assert_eq!(want.title, "Halo (Live)");
+    assert_eq!(want.duration_seconds, Some(262.0));
+    assert_eq!(target.tracklist[0].duration_seconds, Some(262.0));
+    assert_eq!(target.tracklist[0].recording_mbid, None);
+
+    // Its identities are kept beside it, normalized; a bad one refuses the
+    // ask before anything is kept.
+    use droppedneedle_acquire::requests::identities::WantIdentityProvider;
+    let kept: Vec<(WantIdentityProvider, String)> = state
+        .store
+        .want_identities(&key)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|identity| (identity.provider, identity.external_id))
+        .collect();
+    assert_eq!(
+        kept,
+        vec![
+            (WantIdentityProvider::Isrc, "USSM10812345".to_owned()),
+            (
+                WantIdentityProvider::Spotify,
+                "4uLU6hMCjMI75M1A2tKUQC".to_owned()
+            ),
+        ]
+    );
+    let (status, bad) = call(
+        &state,
+        Method::POST,
+        "/api/v3/requests/wants",
+        Some(TRUSTED),
+        Some(json!({"artist_name": "A", "track_title": "B", "isrc": "nope"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+
+    let (status, blank) = call(
+        &state,
+        Method::POST,
+        "/api/v3/requests/wants",
+        Some(TRUSTED),
+        Some(json!({"artist_name": "Unknown", "track_title": "Song"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{blank}");
+
+    let uri = format!("/api/v3/requests/active/{key}?kind=track");
+    let (_, cancelled) = call(&state, Method::DELETE, &uri, Some(TRUSTED), None).await;
+    assert_eq!(cancelled["success"], true, "{cancelled}");
+}
+
+// Fork: a track asked for by name whose song the library already holds,
+// in any edition, is answered as in: no task, no search.
+#[tokio::test]
+async fn a_want_for_a_song_the_library_holds_starts_nothing() {
+    let (state, db, dispatch) = setup().await;
+    db.write("test.seed_library", |tx| {
+        tx.execute_batch(
+            "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at)
+               VALUES ('ar1', 'Sandy Cossett', 'sandy cossett', 'person', 0, 0);
+             INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded,
+               album_artist_id, album_artist_name, grouping_source, created_at, updated_at)
+               VALUES ('al1', 'r1', 'g', 'Au Bonheur', 'au bonheur', 'ar1', 'Sandy Cossett',
+                 'automatic', 0, 0);
+             INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path,
+               path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded,
+               album_artist_name, album_artist_name_folded, album_title, album_title_folded,
+               file_format, bit_rate, ingest_source, imported_at, membership_source, availability)
+               VALUES ('tr1', 'al1', 'r1', 'a.mp3', 'a.mp3', 'h', 1, 0, 's', 'Sans elle',
+                 'sans elle', 'Sandy Cossett', 'sandy cossett', 'Au Bonheur', 'au bonheur',
+                 'mp3', 320, 'scan', 0, 'automatic', 'indexed');",
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let (status, body) = call(
+        &state,
+        Method::POST,
+        "/api/v3/requests/wants",
+        Some(TRUSTED),
+        Some(json!({"artist_name": "Sandy Cossett feat. Someone", "track_title": "Sans Elle"})),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(body["status"], "imported", "{body}");
+    assert!(body.get("task_id").is_none(), "{body}");
+    assert!(
+        dispatch.take_calls().await.is_empty(),
+        "nothing is searched"
+    );
+}
+
+// Fork: a track asked for by name from a provider's album (a Deezer
+// album's Request) keeps its disc and track number on that album, for the
+// held import to file a file with no number of its own; a single keeps none.
+#[tokio::test]
+async fn a_want_from_an_album_keeps_its_place_on_it() {
+    let (state, _db, dispatch) = setup().await;
+    let (status, asked) = call(
+        &state,
+        Method::POST,
+        "/api/v3/requests/wants",
+        Some(TRUSTED),
+        Some(json!({
+            "artist_name": "Akira Ræ",
+            "track_title": "Departure",
+            "album_title": "Departure",
+            "track_number": 4,
+            "disc_number": 2,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{asked}");
+    let key = asked["key"].as_str().expect("key").to_owned();
+    let (status, single) = call(
+        &state,
+        Method::POST,
+        "/api/v3/requests/wants",
+        Some(TRUSTED),
+        Some(json!({"artist_name": "Akira Ræ", "track_title": "Alone", "track_number": 1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{single}");
+
+    let kept: Vec<String> = dispatch.dispatch.journal().db().db().column(
+        "SELECT want_key || '|' || album_title || '|' || disc_number || '|' || track_number \
+         FROM acquire_want_positions",
+        [],
+    );
+    assert_eq!(kept, vec![format!("{key}|Departure|2|4")]);
+
+    // The held import reads the ask back with its place on the album.
+    let conn = dispatch.dispatch.journal().db().db().connect();
+    let ask = droppedneedle_acquire::held::store::HeldRows::new(&conn)
+        .want_ask(&key)
+        .expect("ask reads")
+        .expect("ask row");
+    assert_eq!(ask.album.as_deref(), Some("Departure"));
+    assert_eq!((ask.disc_number, ask.track_number), (Some(2), Some(4)));
+}

@@ -30,7 +30,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use self::candidates::{Candidate, CandidateRefusal, Pin};
+use self::candidates::{
+    Candidate, CandidateRefusal, Pin, mark_other_editions, wants_other_editions,
+};
 use self::store::{JobPayload, JobRow, JobStatus, JobStore, NewJob, PickRefusal, PickedTask};
 use super::dispatch::DispatchOrigin;
 use super::downloads::journal::Journal;
@@ -342,7 +344,15 @@ impl SearchJobs {
             tracklist_unread: false,
         };
         let sources = self.worker.sources_now();
-        let (candidates, failed) = search_sources(&sources, &target, &job.id).await;
+        let (mut candidates, failed) = search_sources(&sources, &target, &job.id).await;
+        if let (Some(group), Some(pin)) = (
+            job.release_group_mbid.as_deref(),
+            job.release_mbid.as_deref(),
+        ) && wants_other_editions(&candidates)
+        {
+            let editions = self.targets.other_editions(group, pin).await;
+            mark_other_editions(&mut candidates, &editions);
+        }
         let count = candidates.len();
         let (status, reason) = if count == 0 && failed > 0 && failed == sources.len() {
             (JobStatus::Failed, Some(SearchReason::SourcesFailed.code()))
@@ -392,7 +402,7 @@ impl SearchJobs {
         principal: &Principal,
         job_id: &str,
     ) -> Result<JobView, SearchJobError> {
-        let mut row = self.owned(principal, job_id, false).await?;
+        let mut row = self.owned(principal, job_id, true).await?;
         if row.status == JobStatus::Searching && !self.running().contains_key(job_id) {
             // Nothing runs it any more: the server restarted mid-search.
             let reason = SearchReason::Interrupted.code();
@@ -412,7 +422,7 @@ impl SearchJobs {
             } else {
                 // The run stored its result and left between the read and
                 // the check: answer what it stored.
-                row = self.owned(principal, job_id, false).await?;
+                row = self.owned(principal, job_id, true).await?;
             }
         }
         let payload = JobPayload::decode(&row.blob);
@@ -440,7 +450,28 @@ impl SearchJobs {
         candidate_index: usize,
         confirm_policy_break: bool,
     ) -> Result<String, SearchJobError> {
-        let row = self.owned(principal, job_id, false).await?;
+        self.pick_edition(
+            principal,
+            job_id,
+            candidate_index,
+            confirm_policy_break,
+            None,
+        )
+        .await
+    }
+
+    /// Fork: [`Self::pick`], optionally taking the candidate as the other
+    /// edition it holds (its `other_edition`): the download, and a request
+    /// parked on the search, switch to that edition.
+    pub async fn pick_edition(
+        &self,
+        principal: &Principal,
+        job_id: &str,
+        candidate_index: usize,
+        confirm_policy_break: bool,
+        edition: Option<String>,
+    ) -> Result<String, SearchJobError> {
+        let row = self.owned(principal, job_id, true).await?;
         if row.status != JobStatus::Completed {
             return Err(SearchJobError::Conflict(not_open(Some(row.status))));
         }
@@ -462,6 +493,23 @@ impl SearchJobs {
         {
             return Err(SearchJobError::PolicyBreak(refusal));
         }
+        let edition = match edition.map(|mbid| mbid.trim().to_ascii_lowercase()) {
+            None => None,
+            Some(mbid)
+                if candidate
+                    .view
+                    .other_edition
+                    .as_ref()
+                    .is_some_and(|other| other.release_mbid == mbid) =>
+            {
+                Some(mbid)
+            }
+            Some(_) => {
+                return Err(SearchJobError::Invalid(
+                    "This copy does not hold that edition.".to_owned(),
+                ));
+            }
+        };
         let source = candidate.view.source.clone();
         if !self
             .worker
@@ -491,18 +539,21 @@ impl SearchJobs {
             },
             // A preferred edition goes into the plan, so the download still
             // takes another edition of the album; an asked one is a pin.
+            // Fork: an edition picked from the folder's other editions pins.
             details: TaskDetails {
-                release_mbid: payload
-                    .release_mbid
-                    .clone()
-                    .filter(|_| !payload.release_preferred),
+                release_mbid: edition.clone().or_else(|| {
+                    payload
+                        .release_mbid
+                        .clone()
+                        .filter(|_| !payload.release_preferred)
+                }),
                 year: row.year,
                 ..TaskDetails::default()
             },
             preferred_release: payload
                 .release_mbid
                 .clone()
-                .filter(|_| payload.release_preferred),
+                .filter(|_| edition.is_none() && payload.release_preferred),
             username: match &candidate.pin {
                 Pin::Soulseek { username, .. } => Some(username.clone()),
                 Pin::Release { .. } => None,
@@ -510,6 +561,7 @@ impl SearchJobs {
             source,
             candidate_index: i64::try_from(candidate_index).unwrap_or(i64::MAX),
             quality_waived: candidate.waives_quality(),
+            edition,
         };
         match self
             .store
@@ -533,7 +585,7 @@ impl SearchJobs {
     /// Close a job without downloading anything. A download parked on it
     /// waiting for a pick is cancelled with it.
     pub async fn cancel(&self, principal: &Principal, job_id: &str) -> Result<(), SearchJobError> {
-        let row = self.owned(principal, job_id, false).await?;
+        let row = self.owned(principal, job_id, true).await?;
         self.close(&row).await
     }
 

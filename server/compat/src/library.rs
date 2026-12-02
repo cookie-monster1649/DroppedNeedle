@@ -938,7 +938,9 @@ impl CompatLibrary {
                 plex_rating_key: None,
                 library_file_id: Some(track.id),
                 recording_mbid: None,
+                spotify_track_id: None,
                 isrc: None,
+                spotify_album_id: None,
             })
             .collect())
     }

@@ -17,48 +17,58 @@
 	import Button from '$lib/ui/Button.svelte';
 	import Card from '$lib/ui/Card.svelte';
 	import IconButton from '$lib/ui/IconButton.svelte';
-	import StatusChip from '$lib/ui/StatusChip.svelte';
 	import { toastStore } from '$lib/stores/toast';
 	import {
 		getSpotifyPlaylistsQuery,
-		createImportLikedSongsMutation,
-		createImportSpotifyPlaylistMutation
+		createImportSpotifyPlaylistMutation,
+		createRefreshSpotifyPlaylistsMutation,
+		createSyncAllSpotifyMutation
 	} from '$lib/features/playlists/queries/spotify.svelte';
-	import { createConnectSpotifyMutation } from '$lib/features/profile/queries/ConnectionsMutations.svelte';
+	import { SYNC_ALL_HOLD_MS, syncAllRefusal } from '$lib/features/spotify/state/syncAll';
 	import { ApiError } from '$lib/api/errors';
 	import { withBasePath } from '$lib/utils/basePath';
 	import { providerUnavailableMessage } from '$lib/utils/serviceError';
+	// Fork: Liked Songs, first on the page.
+	import LikedSongsCard from '$lib/features/spotify/components/LikedSongsCard.svelte';
 
 	const playlistsQuery = getSpotifyPlaylistsQuery();
 	const importMutation = createImportSpotifyPlaylistMutation();
-	const likedMutation = createImportLikedSongsMutation();
-	const reconnectMutation = createConnectSpotifyMutation();
+	// Fork: the list is served from what was last read; Spotify is read
+	// again only on this explicit refresh.
+	const refreshMutation = createRefreshSpotifyPlaylistsMutation();
+	const listedAt = $derived(
+		playlistsQuery.data?.listed_at ? new Date(playlistsQuery.data.listed_at).toLocaleString() : null
+	);
 
-	/** The Liked Songs tile's id while its import starts. */
-	const LIKED = 'liked';
-
-	async function handleImportLiked() {
-		if (importing || importingAll) return;
-		importing = LIKED;
+	async function handleRefresh() {
+		if (refreshMutation.isPending) return;
 		try {
-			const result = await likedMutation.mutateAsync();
-			toastStore.show({ message: 'Liked Songs is importing in the background', type: 'success' });
-			await goto(withBasePath(`/playlists/${result.playlist_id}`));
+			await refreshMutation.mutateAsync();
 		} catch (error) {
 			toastStore.show({
-				message: providerUnavailableMessage(error) ?? "Couldn't import Liked Songs",
+				message: providerUnavailableMessage(error) ?? 'Could not refresh from Spotify',
 				type: 'error'
 			});
-		} finally {
-			importing = null;
 		}
 	}
 
-	async function reconnect() {
+	// Fork: "Sync all now": synced playlists and Liked Songs, sooner than
+	// the two-hour sync. The button rests a minute after a press.
+	const syncAllMutation = createSyncAllSpotifyMutation();
+	let syncAllHeld = $state(false);
+
+	async function handleSyncAll() {
+		if (syncAllHeld) return;
+		syncAllHeld = true;
+		setTimeout(() => (syncAllHeld = false), SYNC_ALL_HOLD_MS);
 		try {
-			await reconnectMutation.mutateAsync();
-		} catch {
-			toastStore.show({ message: "Couldn't start Spotify sign-in", type: 'error' });
+			await syncAllMutation.mutateAsync();
+			toastStore.show({
+				message: 'Syncing your playlists and Liked Songs in the background',
+				type: 'success'
+			});
+		} catch (error) {
+			toastStore.show({ message: syncAllRefusal(error), type: 'error' });
 		}
 	}
 
@@ -75,7 +85,7 @@
 				message: `"${playlist.name}" is importing in the background`,
 				type: 'success'
 			});
-			await goto(withBasePath(`/playlists/${result.playlist_id}`));
+			await goto(withBasePath(`/playlists/${result.playlist_id}?sync=ask`));
 		} catch (error) {
 			toastStore.show({
 				message: providerUnavailableMessage(error) ?? `Failed to import "${playlist.name}"`,
@@ -125,7 +135,6 @@
 	);
 
 	const playlistList = $derived(playlistsQuery.data?.playlists ?? []);
-	const liked = $derived(playlistsQuery.data?.liked_songs ?? null);
 	const importedCount = $derived(playlistList.length - unimportedCount);
 	const notConnected = $derived(
 		playlistsQuery.error instanceof ApiError &&
@@ -209,9 +218,29 @@
 							<p class="font-semibold">Spotify connected</p>
 							<p class="sp-status__meta">
 								{playlistList.length} playlist{playlistList.length === 1 ? '' : 's'} · {importedCount}
-								imported
+								imported{#if listedAt}
+									· read {listedAt}{/if}
 							</p>
 						</div>
+						<Button
+							variant="outline"
+							size="sm"
+							icon={RefreshCw}
+							onclick={() => void handleRefresh()}
+							disabled={refreshMutation.isPending}
+						>
+							{refreshMutation.isPending ? 'Refreshing…' : 'Refresh from Spotify'}
+						</Button>
+						<Button
+							variant="outline"
+							size="sm"
+							icon={RefreshCw}
+							onclick={() => void handleSyncAll()}
+							disabled={syncAllHeld || syncAllMutation.isPending}
+							title="Check synced playlists and Liked Songs now (they sync every 2 hours)"
+						>
+							Sync all now
+						</Button>
 					</div>
 					{#if importingAll}
 						<p class="sp-progress" role="status">
@@ -236,95 +265,24 @@
 		</div>
 	</header>
 
+	{#if playlistsQuery.isSuccess}
+		<LikedSongsCard
+			liked={playlistsQuery.data?.liked_songs}
+			needsReconnect={playlistsQuery.data?.needs_reconnect ?? false}
+		/>
+	{/if}
+
 	{#if playlistsQuery.isLoading}
 		<div class="dn-list-grid" aria-busy="true">
 			{#each Array(12) as _, i (`skel-${i}`)}
 				<MediaTileSkeleton />
 			{/each}
 		</div>
-	{:else if playlistsQuery.isSuccess && playlistList.length === 0 && !liked}
+	{:else if playlistsQuery.isSuccess && playlistList.length === 0}
 		<p class="py-12 text-center text-muted">No Spotify playlists found.</p>
-	{:else if playlistList.length > 0 || liked}
+	{:else if playlistList.length > 0}
 		<section aria-label="Spotify playlists">
 			<div class="dn-list-grid">
-				{#if liked}
-					{@const isImporting = importing === LIKED}
-					<MediaTile title="Liked Songs">
-						{#snippet art()}
-							<AlbumImage
-								customUrl={null}
-								alt="Liked Songs"
-								size="full"
-								requestSize={250}
-								rounded="lg"
-								className="h-full w-full"
-							/>
-						{/snippet}
-						{#snippet meta()}
-							{#if liked.access === 'needs_reconnect'}
-								Reconnect Spotify to import Liked Songs.
-							{:else if liked.track_count != null}
-								{liked.track_count} {liked.track_count === 1 ? 'song' : 'songs'}
-							{:else}
-								Your liked songs
-							{/if}
-						{/snippet}
-						{#snippet overlay()}
-							{#if liked.access === 'needs_reconnect'}
-								<div class="sp-cover-actions">
-									<Button
-										variant="spotify"
-										size="display-sm"
-										loading={reconnectMutation.isPending}
-										onclick={() => void reconnect()}
-									>
-										Reconnect
-									</Button>
-								</div>
-							{:else if liked.imported_playlist_id}
-								<div class="sp-cover-actions">
-									<Button
-										variant="primary"
-										size="display-sm"
-										href={withBasePath(`/playlists/${liked.imported_playlist_id}`)}
-									>
-										View Playlist
-									</Button>
-									{#if liked.synced}
-										<StatusChip tone="success">Synced</StatusChip>
-									{:else}
-										<Button
-											variant="outline"
-											size="sm"
-											icon={RefreshCw}
-											loading={isImporting}
-											onclick={() => void handleImportLiked()}
-											disabled={!!importing}
-										>
-											Re-import
-										</Button>
-									{/if}
-								</div>
-							{:else}
-								<button
-									type="button"
-									class="sp-cover-actions sp-cover-actions--import"
-									class:is-busy={isImporting}
-									aria-label="Import Liked Songs"
-									onclick={() => void handleImportLiked()}
-									disabled={!!importing}
-								>
-									{#if isImporting}
-										<LoaderCircle class="size-8 animate-spin motion-keep" aria-hidden="true" />
-									{:else}
-										<SpotifyIcon class="size-8 text-spotify" />
-										<span class="sp-import-label">Import</span>
-									{/if}
-								</button>
-							{/if}
-						{/snippet}
-					</MediaTile>
-				{/if}
 				{#each playlistList as playlist (playlist.id)}
 					{@const isImporting = importing === playlist.id}
 					{@const alreadyImported = !!playlist.imported_playlist_id}
@@ -357,20 +315,16 @@
 									>
 										View Playlist
 									</Button>
-									{#if playlist.synced}
-										<StatusChip tone="success">Synced</StatusChip>
-									{:else}
-										<Button
-											variant="outline"
-											size="sm"
-											icon={RefreshCw}
-											loading={isImporting}
-											onclick={() => void handleImport(playlist)}
-											disabled={!!importing}
-										>
-											Re-import
-										</Button>
-									{/if}
+									<Button
+										variant="outline"
+										size="sm"
+										icon={RefreshCw}
+										loading={isImporting}
+										onclick={() => void handleImport(playlist)}
+										disabled={!!importing}
+									>
+										Re-import
+									</Button>
 								</div>
 							{:else}
 								<button

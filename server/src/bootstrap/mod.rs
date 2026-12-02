@@ -801,10 +801,6 @@ fn build_job_handlers(
             acquire.spotify_import_jobs.clone(),
         )
         .with(
-            droppedneedle_acquire::spotify_sync::SPEC,
-            acquire.spotify_sync_jobs.clone(),
-        )
-        .with(
             droppedneedle_catalog::collections::identify_job::SPEC,
             acquire.playlist_identify_jobs.clone(),
         )
@@ -896,6 +892,12 @@ fn spawn_background_loops(
     droppedneedle_kernel::events::downloads::start(supervisor, p.events.clone(), p.db.clone())
         .map_err(|error| stage("event loops")(error.to_string()))?;
     jobs.spawn_loops().map_err(stage("jobs loops"))?;
+    // Fork: the playlist linker.
+    droppedneedle_catalog::collections::linker::spawn_playlist_linker(
+        supervisor,
+        &state.catalog.collections,
+    )
+    .map_err(|_| stage("jobs loops")("the playlist linker is already running".to_owned()))?;
     jobs::spawn_provider_cache_sweep(supervisor, providers.cache.clone()).map_err(|_| {
         stage("jobs loops")("the provider cache sweep is already running".to_owned())
     })?;

@@ -170,6 +170,7 @@ fn release(titles: &[&str], lengths: &[Option<u64>]) -> Release {
                 position: index as u32 + 1,
                 absolute_position: index as u32 + 1,
                 length_ms: *length,
+                links: Vec::new(),
             })
             .collect(),
         ..Release::default()
@@ -1949,4 +1950,116 @@ async fn an_upload_of_the_missing_tracks_joins_the_album() {
         [],
     );
     assert_eq!(albums, 1, "no second album");
+}
+
+/// Fork: MusicBrainz's release index, which never lists a stand-in group:
+/// its releases are found only by their own ids.
+#[allow(dead_code)]
+struct StandInBlind(LargeGroups);
+
+impl ReleaseSource for StandInBlind {
+    fn search<'a>(
+        &'a self,
+        title: &'a str,
+        artist: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ReleaseHit>, SourceError>> {
+        self.0.search(title, artist)
+    }
+
+    fn release<'a>(&'a self, mbid: &'a str) -> BoxFuture<'a, Result<Option<Release>, SourceError>> {
+        self.0.release(mbid)
+    }
+
+    fn canonical_recording<'a>(
+        &'a self,
+        mbid: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, SourceError>> {
+        self.0.canonical_recording(mbid)
+    }
+
+    fn search_editions<'a>(
+        &'a self,
+        query: &'a EditionQuery,
+    ) -> BoxFuture<'a, Result<EditionPage, SourceError>> {
+        if query
+            .release_group_mbid
+            .as_deref()
+            .is_some_and(droppedneedle_providers::virtual_ids::is_virtual)
+        {
+            return Box::pin(async {
+                Ok(EditionPage {
+                    items: Vec::new(),
+                    total: 0,
+                    offset: 0,
+                })
+            });
+        }
+        self.0.search_editions(query)
+    }
+}
+
+/// Fork: a hand match of a download keeps to the edition the request asked
+/// for (the plain album) when the library has none, even when the folder
+/// carries more files: a 9-track album held with 12 files (three bonus
+/// remixes) goes onto the 9-track edition, not the 12-track promo whose
+/// count fits. With nothing asked the closest count still wins.
+#[tokio::test]
+async fn a_hand_match_keeps_the_asked_edition_over_a_bonus_one() {
+    use droppedneedle_acquire::drop_import::identify::{Outcome, assigned};
+    const GROUP_T: &str = "0f8ce4c1-0000-4000-8000-000000000001";
+    const STANDARD: &str = "0f8ce4c1-0000-4000-8000-000000000009";
+    const PLUS: &str = "0f8ce4c1-0000-4000-8000-000000000012";
+    let titles: Vec<String> = (1..=9)
+        .map(|n| format!("Song {n}"))
+        .chain((1..=3).map(|n| format!("Song {n} (Remix)")))
+        .collect();
+    let edition = |id: &str, count: usize, status: &str| {
+        let names: Vec<&str> = titles[..count].iter().map(String::as_str).collect();
+        let mut edition = release(&names, &vec![None; count]);
+        edition.id = id.to_owned();
+        edition.release_group_id = GROUP_T.to_owned();
+        edition.title = "Tourist".to_owned();
+        edition.status = Some(status.to_owned());
+        edition.media[0].track_count = count as u32;
+        for (position, track) in edition.tracks.iter_mut().enumerate() {
+            track.id = format!("{}{position:02}", &id[..id.len() - 2]);
+        }
+        edition
+    };
+    let (_db, library, dir, _auth) = bundles().await;
+    let landing_library = LibraryLanding::new(
+        &library,
+        every_priority(Arc::new(LargeGroups(vec![
+            edition(STANDARD, 9, "Official"),
+            edition(PLUS, 12, "Promotion"),
+        ]))),
+    );
+    let work = dir.join("tourist");
+    std::fs::create_dir_all(&work).expect("work dir");
+    let paths: Vec<PathBuf> = titles
+        .iter()
+        .enumerate()
+        .map(|(index, title)| {
+            let track = index as u32 + 1;
+            tagged(&work, "flac_full_01.flac", "Tourist", title, track);
+            work.join(format!("{track:02}-{title}.flac"))
+        })
+        .collect();
+    let landing = droppedneedle_acquire::landing::probe::probe(&paths, &[]);
+    assert_eq!(landing.audio.len(), 12);
+
+    let picked = |outcome: Outcome| match outcome {
+        Outcome::Matched(summary) => summary.best().expect("an edition").release.id.clone(),
+        _ => panic!("no edition matched"),
+    };
+    assert_eq!(
+        picked(assigned(&landing_library, &landing, GROUP_T, Some(STANDARD)).await),
+        STANDARD,
+        "the asked edition stands"
+    );
+    assert_eq!(
+        picked(assigned(&landing_library, &landing, GROUP_T, None).await),
+        PLUS,
+        "nothing asked: the closest track count"
+    );
 }

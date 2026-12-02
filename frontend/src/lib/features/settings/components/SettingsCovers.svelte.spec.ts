@@ -14,6 +14,7 @@ const stored: AdvancedSettings = {
 	audiodb_api_key: SECRET_MASK,
 	audiodb_enabled: true,
 	audiodb_name_search_fallback: false,
+	deezer_search_enabled: true,
 	direct_remote_images_enabled: true,
 	discover_blend_listening_services: true,
 	discover_queue_lastfm_mbid_max_lookups: 10,

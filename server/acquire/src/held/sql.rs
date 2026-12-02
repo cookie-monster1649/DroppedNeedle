@@ -11,12 +11,18 @@ droppedneedle_kernel::sql! {
     pub(super) fragment ENTRY_ROW = "SELECT id, user_id, origin, group_key, release_group_mbid, \
              recording_mbid, drop_item_id, artist_name, album_title, state, created_at, \
              expires_at, retry_at FROM acquire_held_entries";
-    /// Every file column, in the order `HeldFile::from_row` reads them.
+    /// Every file column, in the order `HeldFile::from_row` reads them, then
+    /// the song its track download asked for (fork).
     pub(super) fragment FILE_ROW = "SELECT id, entry_id, root, path, original_name, release_mbid, \
              release_track_mbid, recording_mbid, disc_number, track_number, track_title, \
              file_format, duration_seconds, expected_duration_seconds, evidence_title, \
              evidence_artist, evidence_score, source, source_task_id, reason, reason_detail, \
-             created_at, file_size, file_modified_at FROM acquire_held_files";
+             created_at, file_size, file_modified_at, \
+             (SELECT d.track_title FROM download_tasks d \
+              WHERE d.id = source_task_id AND d.download_type = 'track'), \
+             (SELECT d.track_duration_seconds FROM download_tasks d \
+              WHERE d.id = source_task_id AND d.download_type = 'track') \
+             FROM acquire_held_files";
     /// The open entry of user `?1` (NULL for no user's) under key `?2`.
     pub(super) OPEN_ENTRY = "SELECT id FROM acquire_held_entries \
              WHERE user_id IS ?1 AND group_key = ?2 AND state IN " + OPEN;
@@ -86,6 +92,90 @@ droppedneedle_kernel::sql! {
              release_track_mbid = ?3, recording_mbid = ?4, disc_number = ?5, \
              track_number = ?6, track_title = ?7, expected_duration_seconds = ?8 \
              WHERE id = ?1 AND state = 'held'";
+    /// Fork: open download entries asking for a want whose files nothing
+    /// paired yet (held before the landing checked wants against the ask),
+    /// at most `?1`: entry ids.
+    /// Fork: album downloads held only as weak matches, with how many
+    /// files each holds: entries of a requested release group, no want,
+    /// whose held files are all `weak_match`.
+    pub(super) WEAK_ALBUMS = "SELECT e.id, e.user_id, COUNT(*) FROM acquire_held_entries e \
+             JOIN acquire_held_files f ON f.entry_id = e.id AND f.state = 'held' \
+             WHERE e.state = 'held' AND e.origin = 'download' \
+             AND COALESCE(e.release_group_mbid, '') != '' \
+             AND COALESCE(e.recording_mbid, '') NOT LIKE 'want-%' \
+             GROUP BY e.id HAVING SUM(f.reason != 'weak_match') = 0 \
+             ORDER BY e.id LIMIT ?1";
+    /// Fork: album download entries on a Deezer stand-in album whose held
+    /// files are all `no_release` (the landing found no release to check
+    /// them against), at most `?1`: id, owner and held file count.
+    pub(super) NO_RELEASE_ALBUMS = "SELECT e.id, e.user_id, COUNT(*) FROM acquire_held_entries e \
+             JOIN acquire_held_files f ON f.entry_id = e.id AND f.state = 'held' \
+             WHERE e.state = 'held' AND e.origin = 'download' \
+             AND e.release_group_mbid LIKE 'd0ab1e00-50c3-8%' \
+             AND COALESCE(e.recording_mbid, '') = '' \
+             GROUP BY e.id HAVING SUM(f.reason != 'no_release') = 0 \
+             ORDER BY e.id LIMIT ?1";
+    pub(super) UNPAIRED_WANTS = "SELECT DISTINCT e.id FROM acquire_held_entries e \
+             JOIN acquire_held_files f ON f.entry_id = e.id \
+             WHERE e.state = 'held' AND e.origin = 'download' \
+             AND e.recording_mbid LIKE 'want-%' AND f.state = 'held' \
+             AND f.reason = 'no_release' AND COALESCE(f.recording_mbid, '') NOT LIKE 'want-%' \
+             AND COALESCE(f.release_track_mbid, '') = '' ORDER BY e.id LIMIT ?1";
+    /// Fork: songs of user `?1`'s playlists imported from Spotify whose
+    /// title or artist holds `?2` (lowercased, `%`-wrapped), one per song,
+    /// at most `?3`: entry id, title, artist, album, length (ms), cover,
+    /// Spotify track id, ISRC.
+    pub(super) SPOTIFY_CANDIDATES = "SELECT t.id, t.track_name, t.artist_name, t.album_name, \
+             t.duration_ms, t.cover_url, i.spotify_track_id, i.isrc \
+             FROM catalog_playlist_tracks t \
+             JOIN catalog_playlists p ON p.id = t.playlist_id \
+             LEFT JOIN catalog_playlist_entry_identities i ON i.entry_id = t.id \
+             WHERE p.user_id = ?1 AND p.source_ref LIKE 'spotify:%' \
+             AND (lower(t.track_name) LIKE ?2 OR lower(t.artist_name) LIKE ?2 \
+                  OR lower(t.artist_name || ' ' || t.track_name) LIKE ?2) \
+             GROUP BY lower(t.track_name), lower(t.artist_name) \
+             ORDER BY lower(t.track_name) LIMIT ?3";
+    /// Fork: one song of user `?1`'s Spotify playlists, by entry id `?2`,
+    /// as [`SPOTIFY_CANDIDATES`] answers it.
+    pub(super) SPOTIFY_CANDIDATE = "SELECT t.id, t.track_name, t.artist_name, t.album_name, \
+             t.duration_ms, t.cover_url, i.spotify_track_id, i.isrc \
+             FROM catalog_playlist_tracks t \
+             JOIN catalog_playlists p ON p.id = t.playlist_id \
+             LEFT JOIN catalog_playlist_entry_identities i ON i.entry_id = t.id \
+             WHERE p.user_id = ?1 AND p.source_ref LIKE 'spotify:%' AND t.id = ?2";
+    /// Fork: the identities of want `?1` (provider, id), as the requests
+    /// area kept them.
+    pub(super) WANT_IDENTITIES = "SELECT provider, external_id FROM acquire_want_identities \
+             WHERE want_key = ?1 ORDER BY provider, external_id";
+    /// Fork: what want `?1` asked for (artist, album, title), newest ask,
+    /// and its (disc, track) on that album: the ask's own, else a playlist row's.
+    pub(super) WANT_ASK = "SELECT r.artist_name, r.album_title, r.track_title, \
+             coalesce((SELECT wp.disc_number FROM acquire_want_positions wp \
+               WHERE wp.want_key = lower(?1) AND lower(wp.album_title) = lower(r.album_title)), \
+             (SELECT p.disc_number FROM catalog_playlist_tracks p \
+               WHERE lower(p.track_name) = lower(r.track_title) \
+                 AND lower(p.artist_name) = lower(r.artist_name) \
+                 AND lower(p.album_name) = lower(r.album_title) AND p.track_number > 0 \
+               ORDER BY p.created_at LIMIT 1)), \
+             coalesce((SELECT wp.track_number FROM acquire_want_positions wp \
+               WHERE wp.want_key = lower(?1) AND lower(wp.album_title) = lower(r.album_title)), \
+             (SELECT p.track_number FROM catalog_playlist_tracks p \
+               WHERE lower(p.track_name) = lower(r.track_title) \
+                 AND lower(p.artist_name) = lower(r.artist_name) \
+                 AND lower(p.album_name) = lower(r.album_title) AND p.track_number > 0 \
+               ORDER BY p.created_at LIMIT 1)) \
+             FROM request_history r \
+             WHERE r.musicbrainz_id_lower = 'track:' || lower(?1) \
+             ORDER BY r.requested_at DESC LIMIT 1";
+    /// Fork: the format, bit rate and bit depth of library track `?1`.
+    pub(super) TRACK_QUALITY = "SELECT coalesce(file_format, ''), bit_rate, bit_depth \
+             FROM local_tracks WHERE id = ?1";
+    /// Fork: the year of the library album by album artist `?1` titled
+    /// `?2` (both folded), so a song joining it is filed in its folder.
+    pub(super) LIBRARY_ALBUM_YEAR = "SELECT year FROM local_albums \
+             WHERE album_artist_name_folded = ?1 AND title_folded = ?2 \
+               AND retired_into_album_id IS NULL AND has_indexed_track = 1 \
+             ORDER BY created_at, id LIMIT 1";
     /// Whether download task `?1` has a file of its own held in an open
     /// entry.
     pub(super) TASK_HOLDS = "SELECT EXISTS (SELECT 1 FROM acquire_held_files f \
@@ -142,6 +232,31 @@ droppedneedle_kernel::sql! {
              WHERE e.origin = 'download' AND e.release_group_mbid = lower(?1) \
                AND e.state IN " + OPEN + " AND f.root = 'held' AND f.state = 'held' \
                AND f.created_at <= ?2";
+    /// Fork: download copies held in open entries whose own task has since
+    /// imported everything it was asked for: its newest import decision
+    /// is `imported` with no position missing and nothing of its own held,
+    /// made after the copy was held. Another copy filled the album, so
+    /// these are leftovers; a file held by the very import that filled it
+    /// (a bonus track, say) is not. Fork: so are a want's unpaired copies
+    /// once another copy of the same want went into the library (imported
+    /// or found already owned): one song is one file. At most `?1`.
+    pub(super) SUPERSEDED_FILES = "SELECT f.id, f.entry_id, f.path \
+             FROM acquire_held_files f JOIN acquire_held_entries e ON e.id = f.entry_id \
+             WHERE e.origin = 'download' AND e.state = 'held' \
+               AND f.root = 'held' AND f.state = 'held' AND f.source_task_id IS NOT NULL \
+               AND (EXISTS (SELECT 1 FROM download_import_decisions d \
+                   WHERE d.id = (SELECT MAX(n.id) FROM download_import_decisions n \
+                                 WHERE n.task_id = f.source_task_id) \
+                     AND d.outcome = 'imported' AND d.missing_positions = '[]' \
+                     AND d.files_held = 0 AND d.decided_at > f.created_at) \
+                 OR (e.recording_mbid LIKE 'want-%' AND f.reason = 'no_release' \
+                   AND COALESCE(f.recording_mbid, '') NOT LIKE 'want-%' \
+                   AND COALESCE(f.release_track_mbid, '') = '' \
+                   AND EXISTS (SELECT 1 FROM acquire_held_files o \
+                       JOIN acquire_held_entries oe ON oe.id = o.entry_id \
+                       WHERE oe.recording_mbid = e.recording_mbid AND o.id != f.id \
+                         AND o.state IN ('imported', 'already_owned')))) \
+             ORDER BY f.entry_id, f.id LIMIT ?1";
     /// Owner `?1`'s files held as only the album version by their other
     /// track downloads (not `?3`) of recording `?2`.
     pub(super) ALBUM_VERSION_FILES = FILE_ROW + " f WHERE f.state = 'held' \
@@ -176,7 +291,11 @@ droppedneedle_kernel::sql! {
     /// reason in an entry where nothing is paired and nothing went in yet
     /// (a local-only album put off), which goes through drop import again.
     pub(super) fragment RETRIES = "(f.state = 'held' AND (((f.reason IN " + LIBRARY_REASONS + " \
-             OR (f.reason = 'acoustid_unavailable' AND f.root IN ('drop', 'import'))) \
+             OR (f.reason = 'acoustid_unavailable' AND f.root IN ('drop', 'import')) \
+             OR (f.reason = 'no_release' AND f.recording_mbid LIKE 'want-%') \
+             OR (f.reason = 'no_release' AND COALESCE(f.release_track_mbid, '') != '' \
+                 AND (SELECT w.recording_mbid FROM acquire_held_entries w \
+                      WHERE w.id = f.entry_id) LIKE 'want-%')) \
              AND (COALESCE(f.release_track_mbid, '') != '' \
                   OR COALESCE(f.recording_mbid, '') != '')) \
              OR (f.reason IN " + LIBRARY_REASONS + " AND f.root IN ('drop', 'import') \
@@ -280,6 +399,20 @@ droppedneedle_kernel::sql! {
                  THEN 'already_owned' END, \
              staging_paths = '[]', updated_at = ?3 \
              WHERE id = ?1 AND status IN ('needs_review', 'processing')";
+    /// Fork: a download task as a manual import reads it.
+    pub(crate) MANUAL_TASK = "SELECT id, user_id, download_type, release_group_mbid, release_mbid, \
+               release_track_mbid, recording_mbid, artist_name, album_title, track_title, \
+               track_number, disc_number FROM download_tasks WHERE id = ?1";
+    /// Fork: YouTube links known for a song: by recording `?1`, by album
+    /// `?2` at track `?3` disc `?4`, or by title `?5` and artist `?6`.
+    pub(crate) MANUAL_LINKS = "SELECT video_id, MAX(track_name), MAX(artist_name), MAX(album_name) \
+         FROM catalog_youtube_track_links \
+         WHERE (?1 IS NOT NULL AND lower(recording_mbid) = lower(?1)) \
+            OR (lower(album_id) = lower(?2) AND track_number = ?3 \
+                AND disc_number = coalesce(?4, 1)) \
+            OR (?5 IS NOT NULL AND lower(track_name) = lower(?5) \
+                AND lower(artist_name) = lower(?6)) \
+         GROUP BY video_id ORDER BY MAX(created_at) DESC LIMIT 10";
 }
 
 /// `?, ?, ...` for a list of `len` values.

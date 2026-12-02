@@ -12,9 +12,18 @@ use utoipa::{IntoParams, ToSchema};
 
 use super::stores::{AlbumRecord, ArtistRecord, TrackRecord};
 
-/// `linked` when an identity row exists, else `local_only`.
-fn identity_state(linked: bool) -> String {
-    if linked { "linked" } else { "local_only" }.to_owned()
+/// `linked` when a MusicBrainz identity row exists; fork: else `deezer`
+/// when the album has an accepted Deezer match (an artist: is known on
+/// Deezer); else `local_only`.
+fn identity_state(linked: bool, provider_linked: bool) -> String {
+    if linked {
+        "linked"
+    } else if provider_linked {
+        "deezer"
+    } else {
+        "local_only"
+    }
+    .to_owned()
 }
 
 /// One catalog album.
@@ -34,7 +43,7 @@ pub struct AlbumView {
     pub release_mbid: Option<String>,
     /// Linked MusicBrainz artist id, when the artist is identified.
     pub artist_mbid: Option<String>,
-    /// `local_only` or `linked`.
+    /// `linked` (MusicBrainz), `deezer` (fork) or `local_only`.
     pub identity_state: String,
     /// True when the match is a guess its files' tags contradict
     /// (`NAMED_GROUP_DIFFERS`). It owns no group through that guess, so the
@@ -90,6 +99,12 @@ pub struct AlbumView {
 /// cover is known missing.
 impl From<(AlbumRecord, bool, bool)> for AlbumView {
     fn from((album, favorite, art_missing): (AlbumRecord, bool, bool)) -> Self {
+        // Fork: an album on a source's stand-in ids reads as that
+        // source's, not as linked to MusicBrainz.
+        let stand_in = album
+            .release_group_mbid
+            .as_deref()
+            .is_some_and(droppedneedle_providers::virtual_ids::is_virtual);
         Self {
             id: album.id,
             title: album.title,
@@ -98,7 +113,10 @@ impl From<(AlbumRecord, bool, bool)> for AlbumView {
             release_group_mbid: album.release_group_mbid,
             release_mbid: album.release_mbid,
             artist_mbid: album.artist_mbid,
-            identity_state: identity_state(album.linked),
+            identity_state: identity_state(
+                album.linked && !stand_in,
+                album.provider_linked || stand_in,
+            ),
             guess_contradicted: album.guess_contradicted,
             track_count: album.track_count,
             expected_track_count: None,
@@ -156,8 +174,86 @@ pub struct AlbumDetailView {
     pub listing_revision: i64,
     /// The album's pending identification review, if any.
     pub pending_review_id: Option<String>,
+    /// Fork: the Spotify album its tracks came from, for "Add to
+    /// MusicBrainz" and "Match to MusicBrainz" from Spotify's data.
+    pub spotify_album_id: Option<String>,
+    /// Fork: the album's accepted match from another catalogue (Deezer),
+    /// for an album MusicBrainz does not know.
+    pub provider_match: Option<AlbumProviderMatchView>,
     /// True when the album has no files and can be forgotten by an admin.
     pub can_forget: bool,
+}
+
+/// Fork: an album's accepted match from another catalogue.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct AlbumProviderMatchView {
+    /// `deezer`.
+    pub provider: String,
+    pub provider_album_id: String,
+    /// The album's page on the provider.
+    pub url: String,
+    pub title: String,
+    pub artist_name: String,
+    pub provider_artist_id: Option<String>,
+    pub artist_picture_url: Option<String>,
+    /// `YYYY-MM-DD`.
+    pub release_date: Option<String>,
+    pub label: Option<String>,
+    /// The barcode.
+    pub upc: Option<String>,
+    /// `album`, `ep`, `single` or `compile`.
+    pub record_type: Option<String>,
+    pub genres: Vec<String>,
+    /// The provider's track list, in album order.
+    pub tracks: Vec<ProviderTrackView>,
+}
+
+/// Fork: one track of a provider's album, and the file that is it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ProviderTrackView {
+    pub provider_track_id: String,
+    pub title: String,
+    pub duration_seconds: Option<f64>,
+    pub disc: i64,
+    pub position: i64,
+    pub isrc: Option<String>,
+    /// The album's file that is this track; none when the album lacks it.
+    pub track_id: Option<String>,
+}
+
+impl From<droppedneedle_library::provider_match::AlbumProviderPage> for AlbumProviderMatchView {
+    fn from(page: droppedneedle_library::provider_match::AlbumProviderPage) -> Self {
+        let found = page.found;
+        Self {
+            url: found.link_url.clone().unwrap_or_else(|| {
+                droppedneedle_library::provider_match::deezer_url("album", &found.provider_album_id)
+            }),
+            provider: found.provider,
+            provider_album_id: found.provider_album_id,
+            title: found.title,
+            artist_name: found.artist_name,
+            provider_artist_id: found.provider_artist_id,
+            artist_picture_url: found.artist_picture_url,
+            release_date: found.release_date,
+            label: found.label,
+            upc: found.upc,
+            record_type: found.record_type,
+            genres: found.genres,
+            tracks: page
+                .tracks
+                .into_iter()
+                .map(|held| ProviderTrackView {
+                    provider_track_id: held.track.provider_track_id,
+                    title: held.track.title,
+                    duration_seconds: held.track.duration_seconds,
+                    disc: held.track.disc,
+                    position: held.track.position,
+                    isrc: held.track.isrc,
+                    track_id: held.track_id,
+                })
+                .collect(),
+        }
+    }
 }
 
 /// One page of catalog albums.
@@ -458,7 +554,7 @@ pub struct ArtistView {
     pub name: String,
     /// Linked MusicBrainz artist id, when identified.
     pub artist_mbid: Option<String>,
-    /// `local_only` or `linked`.
+    /// `linked` (MusicBrainz), `deezer` (fork) or `local_only`.
     pub identity_state: String,
     /// Albums where this artist is the album artist.
     pub album_count: u64,
@@ -483,6 +579,37 @@ pub struct ArtistView {
     /// MusicBrainz's short note on who this is ("US singer"), set only
     /// when another artist in the library has the same name.
     pub disambiguation: Option<String>,
+    /// Fork: for an artist with no MusicBrainz link, what other catalogues
+    /// (Deezer) know: its page there and the genres of its albums'
+    /// accepted matches. Set on the artist's own read only.
+    pub provider: Option<ArtistProviderView>,
+}
+
+/// Fork: what other catalogues know of an artist with no MusicBrainz link.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ArtistProviderView {
+    /// `deezer`.
+    pub provider: String,
+    pub provider_artist_id: Option<String>,
+    /// The artist's page there.
+    pub url: Option<String>,
+    /// Fans there.
+    pub fans: Option<i64>,
+    /// The genres of the artist's albums' accepted matches, most albums
+    /// first.
+    pub genres: Vec<String>,
+}
+
+impl From<droppedneedle_library::artist_match::ArtistProviderPage> for ArtistProviderView {
+    fn from(page: droppedneedle_library::artist_match::ArtistProviderPage) -> Self {
+        Self {
+            provider: "deezer".to_owned(),
+            provider_artist_id: page.deezer_artist_id,
+            url: page.deezer_url,
+            fans: page.fans,
+            genres: page.genres,
+        }
+    }
 }
 
 /// A library artist with whether the caller favorited it and whether its
@@ -493,7 +620,7 @@ impl From<(ArtistRecord, bool, bool)> for ArtistView {
             id: artist.id,
             name: artist.name,
             artist_mbid: artist.artist_mbid,
-            identity_state: identity_state(artist.linked),
+            identity_state: identity_state(artist.linked, artist.provider_linked),
             album_count: artist.album_count,
             track_count: artist.track_count,
             led_track_count: artist.led_track_count,
@@ -503,6 +630,7 @@ impl From<(ArtistRecord, bool, bool)> for ArtistView {
             art_missing,
             favorite,
             disambiguation: artist.disambiguation,
+            provider: None,
         }
     }
 }
@@ -753,7 +881,8 @@ pub struct StatsView {
     /// Albums to check, each once: a best guess, marked "Looks wrong" or
     /// with an open review.
     pub check_count: u64,
-    /// Albums with streamable tracks and no MusicBrainz identity.
+    /// Albums with streamable tracks, no MusicBrainz identity and no
+    /// accepted Deezer match.
     pub local_only_count: u64,
     /// When the last library scan finished successfully, unix seconds.
     pub last_scan_at: Option<f64>,

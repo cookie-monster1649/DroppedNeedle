@@ -120,6 +120,36 @@ const ADMITTED: u16 = 0;
 /// resource, destructive operations come last, since the owner pass runs
 /// them in order on one resource.
 const PATH_ID_ROWS: &[(Owned, &str, &str, u16, u16)] = &[
+    // Fork: a playlist's sync with Spotify (off for a playlist not from
+    // Spotify, which the owner may still read and turn off).
+    (
+        Owned::Playlist,
+        "GET",
+        "/api/v3/acquire/spotify/synced/{playlist_id}",
+        404,
+        404,
+    ),
+    (
+        Owned::Playlist,
+        "PUT",
+        "/api/v3/acquire/spotify/synced/{playlist_id}",
+        404,
+        404,
+    ),
+    (
+        Owned::Playlist,
+        "GET",
+        "/api/v3/acquire/playlists/{playlist_id}/rows",
+        404,
+        404,
+    ),
+    (
+        Owned::Playlist,
+        "GET",
+        "/api/v3/acquire/spotify/imports/{playlist_id}",
+        404,
+        404,
+    ),
     // Playlists: opening a private one answers its stub to everyone else,
     // admins included, and every other route treats it as not there.
     (
@@ -168,27 +198,6 @@ const PATH_ID_ROWS: &[(Owned, &str, &str, u16, u16)] = &[
         Owned::Playlist,
         "GET",
         "/api/v3/playlists/{playlist_id}/request-state",
-        404,
-        404,
-    ),
-    (
-        Owned::Playlist,
-        "GET",
-        "/api/v3/playlists/{playlist_id}/sync",
-        404,
-        404,
-    ),
-    (
-        Owned::Playlist,
-        "PUT",
-        "/api/v3/playlists/{playlist_id}/sync",
-        404,
-        404,
-    ),
-    (
-        Owned::Playlist,
-        "POST",
-        "/api/v3/playlists/{playlist_id}/tracks/{track_id}/spotify-album",
         404,
         404,
     ),
@@ -576,6 +585,20 @@ const PATH_ID_ROWS: &[(Owned, &str, &str, u16, u16)] = &[
     ),
     (
         Owned::Held,
+        "GET",
+        "/api/v3/held/{entry_id}/spotify-candidates",
+        404,
+        ADMITTED,
+    ),
+    (
+        Owned::Held,
+        "POST",
+        "/api/v3/held/{entry_id}/match-spotify",
+        404,
+        ADMITTED,
+    ),
+    (
+        Owned::Held,
         "POST",
         "/api/v3/held/{entry_id}/discard",
         404,
@@ -589,20 +612,20 @@ const PATH_ID_ROWS: &[(Owned, &str, &str, u16, u16)] = &[
         404,
         ADMITTED,
     ),
-    // Search jobs: the owner; an admin may only dismiss another user's.
+    // Search jobs: owner or admin (a pick downloads under the job's owner).
     (
         Owned::SearchJob,
         "GET",
         "/api/v3/downloads/search/{job_id}",
         403,
-        403,
+        ADMITTED,
     ),
     (
         Owned::SearchJob,
         "POST",
         "/api/v3/downloads/search/{job_id}/pick",
         403,
-        403,
+        ADMITTED,
     ),
     (
         Owned::SearchJob,
@@ -616,7 +639,7 @@ const PATH_ID_ROWS: &[(Owned, &str, &str, u16, u16)] = &[
         "POST",
         "/api/v3/downloads/search/{job_id}/cancel",
         403,
-        403,
+        ADMITTED,
     ),
     // An edition's tag write, between two trusted users: writer or admin.
     (
@@ -720,12 +743,34 @@ const SHARED_REVIEW: &str = "library reviews are shared by curators";
 const SHARED_LINK: &str = "YouTube links are shared by everyone on the server";
 const PLUGIN_ROUTE: &str = "a plugin's own route: the plugin checks its caller";
 
+const MANUAL_IMPORT: &str = "fork: curator-only; the service answers 404 for another user's task unless admin (acquire_landing::a_file_uploaded_onto_a_still_hunting_song_imports_and_settles_it)";
+
 /// Writes under an exempt family that hold nothing one user owns.
 const EXACT_EXEMPTIONS: &[(&str, &str, &str)] = &[
     (
         "DELETE",
         "/api/v3/playlists/{playlist_id}/members/me",
         "removes only the caller's own membership (reads_collections checks it)",
+    ),
+    (
+        "POST",
+        "/api/v3/downloads/{task_id}/manual-import/upload",
+        MANUAL_IMPORT,
+    ),
+    (
+        "POST",
+        "/api/v3/downloads/{task_id}/manual-import/link",
+        MANUAL_IMPORT,
+    ),
+    (
+        "GET",
+        "/api/v3/downloads/{task_id}/manual-import/links",
+        MANUAL_IMPORT,
+    ),
+    (
+        "GET",
+        "/api/v3/downloads/manual-import/fetches/{fetch_id}",
+        "fork: a random in-memory fetch id, answered only to the curator who started it or an admin",
     ),
     (
         "POST",
@@ -748,6 +793,11 @@ const EXACT_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "a shared library artist's MusicBrainz link, set by curators",
     ),
     (
+        "DELETE",
+        "/api/v3/library/artists/{id}/suggestion",
+        "fork: a shared library artist's suggestion, turned down by curators",
+    ),
+    (
         "PUT",
         "/api/v3/library/albums/{album_id}/edition",
         SHARED_ALBUM,
@@ -765,6 +815,11 @@ const EXACT_EXEMPTIONS: &[(&str, &str, &str)] = &[
     (
         "DELETE",
         "/api/v3/library/albums/{album_id}/looks-wrong",
+        SHARED_ALBUM,
+    ),
+    (
+        "PUT",
+        "/api/v3/library/albums/{album_id}/provider-match",
         SHARED_ALBUM,
     ),
     (
@@ -1028,6 +1083,7 @@ fn body(method: &str, template: &str, ids: &Ids) -> Option<Value> {
     let id = |name: &str| ids.get(name).cloned().unwrap_or_default();
     match (method, template) {
         ("PUT", "/api/v3/playlists/{playlist_id}") => Some(json!({"name": "Renamed"})),
+        ("PUT", "/api/v3/acquire/spotify/synced/{playlist_id}") => Some(json!({"enabled": false})),
         ("POST", "/api/v3/playlists/{playlist_id}/cover") => {
             Some(json!({"content_type": "image/png", "image_base64": OTHER_PNG}))
         }
@@ -1046,6 +1102,9 @@ fn body(method: &str, template: &str, ids: &Ids) -> Option<Value> {
         }
         ("POST", "/api/v3/playlists/{playlist_id}/tracks/remove") => {
             Some(json!({"track_ids": [id("track_id")]}))
+        }
+        ("POST", "/api/v3/held/{entry_id}/match-spotify") => {
+            Some(json!({"entry_id": "no-such-song"}))
         }
         ("POST", "/api/v3/playlists/{playlist_id}/request-missing") => {
             Some(json!({"idempotency_key": uuid::Uuid::new_v4().to_string()}))

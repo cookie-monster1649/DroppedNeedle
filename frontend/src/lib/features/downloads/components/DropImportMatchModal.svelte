@@ -7,6 +7,9 @@
 	import type { Album } from '$lib/features/album/queries/types';
 	import Input from '$lib/ui/Input.svelte';
 	import Modal from '$lib/ui/Modal.svelte';
+	import SpotifyMatchList from '$lib/features/downloads/components/SpotifyMatchList.svelte';
+	import { sourceBadge } from '$lib/features/search/source/sourceBadge';
+	import { pickerAlbums, matchMoved } from '$lib/features/downloads/components/matchPicker';
 
 	// Curators pick the album a held entry's files belong to; the app pairs them.
 	interface Props {
@@ -28,7 +31,12 @@
 
 	const searchQuery = getAlbumSearchQuery(() => searchTerm);
 	const match = createMatchHeldMutation();
-	const results = $derived(searchQuery.data ?? []);
+	// Fork: MusicBrainz albums first, then the Deezer albums it lacks.
+	const results = $derived(pickerAlbums(searchQuery.data ?? []));
+	// Fork: the Spotify songs search the typed words once the person types;
+	// until then, the held file's own title.
+	const initialSearch = untrack(() => searchTerm);
+	const spotifySearch = $derived(searchTerm === initialSearch ? '' : searchTerm.trim());
 	const label = $derived(`${name || search} · ${fileCount} file${fileCount === 1 ? '' : 's'}`);
 	const matchError = $derived(
 		match.error instanceof Error && match.error.message ? match.error.message : 'Match failed'
@@ -37,12 +45,14 @@
 	async function pick(album: Album) {
 		if (match.isPending) return;
 		try {
-			await match.mutateAsync({
+			const result = await match.mutateAsync({
 				entryId,
 				matchMbid: album.musicbrainz_id,
 				releaseGroupMbid
 			});
-			onclose();
+			// Fork: a match that moved no file keeps the picker open; the
+			// toast says why.
+			if (matchMoved(result)) onclose();
 		} catch {
 			// the modal shows the failure inline; keep it open to retry
 		}
@@ -89,7 +99,14 @@
 					alt=""
 				/>
 				<div class="min-w-0">
-					<p class="truncate text-sm font-medium">{album.title}</p>
+					<p class="truncate text-sm font-medium">
+						{album.title}
+						{#if sourceBadge(album.musicbrainz_id)}
+							<span class="badge badge-xs badge-ghost ml-1 align-middle">
+								{sourceBadge(album.musicbrainz_id)}
+							</span>
+						{/if}
+					</p>
 					<p class="truncate text-xs text-muted">
 						{album.artist || 'Unknown artist'}{album.year ? ` · ${album.year}` : ''}
 					</p>
@@ -101,6 +118,14 @@
 			{/if}
 		{/each}
 	</div>
+
+	<SpotifyMatchList
+		{entryId}
+		search={spotifySearch}
+		{releaseGroupMbid}
+		busy={match.isPending}
+		onmatched={onclose}
+	/>
 
 	{#if match.isPending}
 		<p class="mt-3 text-sm text-muted">

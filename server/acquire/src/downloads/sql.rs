@@ -20,6 +20,13 @@ droppedneedle_kernel::sql! {
              (id, user_id, artist_name, album_title, release_group_mbid, recording_mbid, \
               download_type, origin, retry_count, status, created_at, updated_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'track', ?7, ?8, 'queued', ?9, ?9)";
+    /// Fork: the length a track asked for by name was asked with (`?1`:
+    /// its want key), from its request row.
+    /// Fork: the album a want was asked for on (Spotify's album name).
+    pub(super) WANT_ALBUM = "SELECT album_title FROM request_history \
+             WHERE musicbrainz_id_lower = 'track:' || ?1";
+    pub(super) WANT_DURATION = "SELECT duration_seconds FROM request_history \
+             WHERE musicbrainz_id_lower = 'track:' || ?1";
     /// The newest live task for one album (`?1`).
     pub(super) NEWEST_ACTIVE_FOR_ALBUM = TASK_ROW + " WHERE release_group_mbid = ?1 \
              AND download_type = 'album' AND status IN ('queued', 'downloading', 'processing') \
@@ -304,6 +311,9 @@ droppedneedle_kernel::sql! {
              WHERE t.status IN ('failed', 'partial') \
                AND t.origin != 'upgrade' \
                AND t.retry_count < ?1 \
+               AND NOT (t.download_type = 'track' AND EXISTS ( \
+                 SELECT 1 FROM acquire_held_files h \
+                 WHERE h.source_task_id = t.id AND h.state IN ('imported', 'already_owned'))) \
                AND NOT EXISTS ( \
                  SELECT 1 FROM download_tasks n \
                  WHERE n.user_id = t.user_id \
@@ -336,6 +346,8 @@ droppedneedle_kernel::sql! {
     /// for its ask.
     pub(super) RETRY_ANCHOR = "SELECT t.status, t.retry_count, t.completed_at, t.updated_at \
              FROM download_tasks t WHERE t.id = ?1 AND t.origin != 'upgrade' \
+             AND NOT (t.download_type = 'track' AND EXISTS (SELECT 1 FROM acquire_held_files h \
+               WHERE h.source_task_id = t.id AND h.state IN ('imported', 'already_owned'))) \
              AND NOT EXISTS (SELECT 1 FROM download_tasks n \
                WHERE n.user_id = t.user_id AND n.download_type = t.download_type \
                  AND (t.download_type = 'track' \
@@ -365,16 +377,19 @@ droppedneedle_kernel::sql! {
     family DECISION_FACTS = decision_facts;
     /// Library albums holding a doubted guess on each task's release group.
     family DOUBTED_GUESS_FACTS = doubted_guess_facts;
+    /// Fork: the library album each task's files landed in.
+    family LANDED_ALBUM_FACTS = landed_album_facts;
     /// The admins' activity revision.
     pub(super) GLOBAL_REVISION = "SELECT revision FROM download_activity_global_revision \
              WHERE singleton = 1";
     /// One user's (`?1`) activity revision.
     pub(super) USER_REVISION = "SELECT revision FROM download_activity_user_revisions \
              WHERE user_id = ?1";
-    /// Live and failed task counts for a viewer (`?1`, NULL for all).
+    /// Live, failed and (fork) queued task counts for a viewer (`?1`, NULL for all).
     pub(super) ACTIVITY_COUNTS = "SELECT \
              COALESCE(SUM(status IN ('queued', 'downloading', 'processing')), 0), \
-             COALESCE(SUM(status = 'failed'), 0) \
+             COALESCE(SUM(status = 'failed'), 0), \
+             COALESCE(SUM(status = 'queued'), 0) \
              FROM download_tasks WHERE (?1 IS NULL OR user_id = ?1)";
     /// The 20 albums that landed most recently for a viewer (`?1`).
     pub(super) LANDED_ALBUMS = "SELECT release_group_mbid FROM download_tasks \
@@ -531,6 +546,19 @@ pub(super) fn doubted_guess_facts(tasks: ListLen) -> String {
          JOIN ({}) d ON d.group_mbid = lower(t.release_group_mbid) \
          WHERE t.id IN ({}) ORDER BY t.id, d.album_id",
         droppedneedle_library::doubted_guesses!("IS NOT NULL"),
+        marks(tasks)
+    )
+}
+
+/// Fork: the library album of the newest track each task in the list
+/// imported, for tasks with no release group (wants) to link to.
+pub(super) fn landed_album_facts(tasks: ListLen) -> String {
+    format!(
+        "SELECT t.id, lt.local_album_id FROM download_tasks t \
+         CROSS JOIN local_tracks lt ON lt.download_task_id = t.id \
+         WHERE t.id IN ({}) AND lt.download_task_id IS NOT NULL \
+           AND +lt.availability = 'indexed' AND lt.local_album_id IS NOT NULL \
+         ORDER BY t.id, lt.imported_at DESC, lt.id",
         marks(tasks)
     )
 }
