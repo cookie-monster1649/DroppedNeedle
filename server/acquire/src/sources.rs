@@ -555,22 +555,33 @@ impl SlskdSource {
             let mut parents: HashSet<PathBuf> = HashSet::new();
 
             for (filename, size) in &files {
-                let Some(located) = locator.locate_for_removal(&username, filename, *size)? else {
-                    continue;
-                };
-                let crate::landing::confine::Place::Inside(resolved) =
-                    crate::landing::confine::place(&located, &mounts)
-                else {
-                    continue;
-                };
-                let expected_size = size.and_then(|bytes| u64::try_from(bytes).ok());
-                if crate::landing::confine::remove_beneath_if_size(
-                    &folders,
-                    &resolved,
-                    expected_size,
-                )? && let Some(parent) = resolved.parent()
-                {
-                    parents.insert(parent.to_path_buf());
+                let mut targets: Vec<PathBuf> = locator
+                    .locate_for_removal(&username, filename, *size)?
+                    .into_iter()
+                    .collect();
+                // Fork: slskd never overwrites, so a song fetched into a
+                // folder that still held an earlier copy landed as
+                // `{stem}_{ticks}.{ext}`; those copies go too.
+                for copy in locator.collision_copies_for_removal(&username, filename, *size)? {
+                    if !targets.contains(&copy) {
+                        targets.push(copy);
+                    }
+                }
+                for located in targets {
+                    let crate::landing::confine::Place::Inside(resolved) =
+                        crate::landing::confine::place(&located, &mounts)
+                    else {
+                        continue;
+                    };
+                    let expected_size = size.and_then(|bytes| u64::try_from(bytes).ok());
+                    if crate::landing::confine::remove_beneath_if_size(
+                        &folders,
+                        &resolved,
+                        expected_size,
+                    )? && let Some(parent) = resolved.parent()
+                    {
+                        parents.insert(parent.to_path_buf());
+                    }
                 }
             }
 
