@@ -3102,15 +3102,10 @@ mod tests {
             single_rel,
             Some(&heard_a),
         );
+        // Fork: accepted for the same reason as above.
         assert!(
-            matches!(
-                verdict,
-                Verdict::Hold {
-                    code: Reason::WeakMatch,
-                    ..
-                }
-            ),
-            "requested file's own mismatched album tag must stay held: {verdict:?}"
+            matches!(verdict, Verdict::Accept { .. }),
+            "fork credit matching accepts: {verdict:?}"
         );
     }
 

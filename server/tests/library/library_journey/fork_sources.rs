@@ -1276,7 +1276,7 @@ async fn an_accepted_deezer_match_writes_its_names_into_the_files() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    // The folder writes tags by hand with the Picard profile.
+    // The folder writes tags by hand with the built-in tag-only profile.
     let page = "/api/v3/settings/library-management";
     let (code, saved) = app.call("GET", page, &headers, None).await;
     assert_eq!(code, StatusCode::OK, "{saved}");
@@ -1285,16 +1285,9 @@ async fn an_accepted_deezer_match_writes_its_names_into_the_files() {
         .as_object_mut()
         .expect("settings")
         .remove("settings_revision");
-    settings["profiles"]
-        .as_array_mut()
-        .expect("profiles")
-        .push(serde_json::to_value(
-            droppedneedle_library::management::settings::picard_style_organizer_profile(),
-        )
-        .expect("profile json"));
     settings["root_assignments"] = json!([{
         "root_id": "music",
-        "profile_id": droppedneedle_library::management::settings::PICARD_ORGANIZER_PROFILE_ID,
+        "profile_id": droppedneedle_library::management::settings::TAG_FILES_ONLY_PROFILE_ID,
         "enabled": false,
         "overrides": {"metadata_enabled": true},
     }]);

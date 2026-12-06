@@ -14347,6 +14347,7 @@ async fn held_scopes_chunks_remember_and_keeps_holds_on_judge_error() {
 /// emptied `"A/B/C"` row from credited Artists, and lists an emptied row in
 /// Duplicate artists only when it had user favorites/ratings/plays.
 #[tokio::test]
+#[ignore = "fork: artist_match::split splits slashed credits at scan time, so the pre-fix `A/B/C` rows this seeds never exist"]
 async fn rescan_files_recovers_slashed_id3v23_artists_and_links_them() {
     use crate::library_tags::{id3v23_raw, mp3_audio_tail};
     use droppedneedle_library::identify::sqlite::SqliteIdentifyStore;
