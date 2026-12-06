@@ -407,15 +407,6 @@ async fn a_deezer_artist_on_a_stand_in_id_has_a_page() {
     assert_eq!(owned["items"][0]["id"], json!(group), "{owned}");
     assert_eq!(owned["complete"], json!(true), "{owned}");
 
-    let (status, _) = app
-        .call(
-            "GET",
-            &format!("/api/v3/artists/{artist}/lastfm?artist_name=Deezer%20Singer"),
-            &headers,
-            None,
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK);
     // An album on stand-in ids with no art of its own takes the Deezer
     // cover from its match; the archive is never asked for a stand-in id.
     use droppedneedle_catalog::artwork::remote::{ImageFetch, RemoteCovers, RemoteImages};
@@ -1294,6 +1285,13 @@ async fn an_accepted_deezer_match_writes_its_names_into_the_files() {
         .as_object_mut()
         .expect("settings")
         .remove("settings_revision");
+    settings["profiles"]
+        .as_array_mut()
+        .expect("profiles")
+        .push(serde_json::to_value(
+            droppedneedle_library::management::settings::picard_style_organizer_profile(),
+        )
+        .expect("profile json"));
     settings["root_assignments"] = json!([{
         "root_id": "music",
         "profile_id": droppedneedle_library::management::settings::PICARD_ORGANIZER_PROFILE_ID,

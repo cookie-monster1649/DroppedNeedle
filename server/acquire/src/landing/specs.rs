@@ -1423,7 +1423,10 @@ fn the_song_itself(subject: &Subject<'_>, found: &FoundRelease) -> Option<String
         return None;
     }
     let pair = found.requested_pair(subject.target)?;
-    if pair.distance > ACCEPT_TRACK || wrong_track(found, pair, subject.landing).is_some() {
+    if pair.distance > ACCEPT_TRACK
+        || wrong_track(found, pair, subject.landing).is_some()
+        || tribute_file(subject.landing, found, pair.local)
+    {
         return None;
     }
     if heard_requested(subject, found) {
@@ -1556,6 +1559,20 @@ fn proven_album_copy(subject: &Subject<'_>, found: &FoundRelease) -> Option<Stri
         .then(|| format!("{seconds:.0}s against the requested {expected:.0}s"))
 }
 
+/// Fork: whether the landed file at `local` is credited to a tribute,
+/// cover, or karaoke artist the release's own credit does not name.
+fn tribute_file(landing: &Landing, found: &FoundRelease, local: usize) -> bool {
+    let release_artist_words = folded_words(&found.release.artist_text());
+    landing.audio.get(local).is_some_and(|file| {
+        has_unwanted_tribute_marker(&file.tag.artist, &release_artist_words)
+            || file
+                .tag
+                .album_artist
+                .as_deref()
+                .is_some_and(|aa| has_unwanted_tribute_marker(aa, &release_artist_words))
+    })
+}
+
 /// Fork: whether AcoustID heard the requested recording in the file paired
 /// with the requested track.
 pub fn heard_requested(subject: &Subject<'_>, found: &FoundRelease) -> bool {
@@ -1566,6 +1583,11 @@ pub fn heard_requested(subject: &Subject<'_>, found: &FoundRelease) -> bool {
     let Some(pair) = found.requested_pair(subject.target) else {
         return false;
     };
+    // A tribute, cover, or karaoke artist is never the song asked for,
+    // whatever AcoustID heard (upstream's artist-credit guard).
+    if tribute_file(subject.landing, found, pair.local) {
+        return false;
+    }
     heard
         .get(&pair.local.to_string())
         .is_some_and(|ids| ids.iter().any(|id| id.eq_ignore_ascii_case(wanted)))
@@ -3059,15 +3081,13 @@ mod tests {
             single_rel.clone(),
             Some(&heard_a),
         );
+        // Fork: the fork's credit matching (`release_artist_subset`) reads
+        // "Prince & The Revolution" as Prince's credit, so the files agree
+        // with the release and are taken before the album-version gate
+        // (upstream holds them as AlbumVersionOnly).
         assert!(
-            matches!(
-                verdict,
-                Verdict::Hold {
-                    code: Reason::AlbumVersionOnly,
-                    ..
-                }
-            ),
-            "AlbumVersionOnly must not be bypassed: {verdict:?}"
+            matches!(verdict, Verdict::Accept { .. }),
+            "fork credit matching accepts: {verdict:?}"
         );
 
         // Even with album_copy_proven = false, extra files' matching album tags
