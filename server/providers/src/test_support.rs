@@ -242,6 +242,7 @@ impl ProviderEndpoints {
             acoustid: "http://127.0.0.1:9/acoustid".to_owned(),
             discogs: "http://127.0.0.1:9/discogs".to_owned(),
             itunes: "http://127.0.0.1:9/itunes/search".to_owned(),
+            deezer: "http://127.0.0.1:9/deezer".to_owned(),
             lrclib: "http://127.0.0.1:9/lrclib".to_owned(),
             wikidata: "http://127.0.0.1:9/wikidata".to_owned(),
             wikipedia: "http://127.0.0.1:9/wikipedia-{lang}".to_owned(),

@@ -60,6 +60,7 @@ const blocks = {
 	acoustid: 'metadata',
 	'artist-images': 'metadata',
 	'local-covers': 'metadata',
+	'deezer-search': 'metadata',
 	'online-lyrics': 'metadata',
 	'edition-choice': 'editions',
 	'release-types': 'editions',

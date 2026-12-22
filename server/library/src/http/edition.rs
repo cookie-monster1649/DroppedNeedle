@@ -25,6 +25,12 @@
 //!   write it, and `POST .../tags/{job_id}/undo` to plan putting it back.
 //! - `GET /library/unconfirmed`: albums whose match waits for a look, or
 //!   that someone marked "Looks wrong".
+//! - `GET /library/artist-suggestions`: artists with no MusicBrainz link,
+//!   each with an artist to merge into or a MusicBrainz artist to link
+//!   (fork); `DELETE /library/artists/{id}/suggestion` turns one down;
+//!   `GET`/`POST /library/artist-suggestions/exact-name` count and accept
+//!   every exact-name best guess that is the only artist of its name
+//!   (admins).
 //! - `PUT /library/albums/{id}/looks-wrong`: mark the album's match as
 //!   looking wrong, or take your own mark back (any signed-in user).
 //! - `DELETE /library/albums/{id}/looks-wrong`: a curator finds nothing
@@ -92,6 +98,11 @@ pub fn routes() -> Routes<LibraryServices> {
         .curator(routes!(apply_edition_tags))
         .curator(routes!(undo_edition_tags))
         .user(routes!(list_unconfirmed))
+        .curator(routes!(decide_provider_match))
+        .curator(routes!(tidy_duplicates_plan))
+        .curator(routes!(list_artist_suggestions))
+        .curator(routes!(decline_artist_suggestion))
+        .admin(routes!(count_exact_guesses, accept_exact_guesses))
         .user(routes!(mark_looks_wrong))
         .curator(routes!(clear_looks_wrong))
 }
@@ -639,12 +650,59 @@ pub struct WaitingAlbumView {
     /// The identity's row revision, 0 when the album has none. "That's
     /// right" echoes it.
     pub identity_revision: i64,
-    /// What "That's right" confirms, for a best guess.
+    /// What "That's right" confirms, for a best guess. For an album
+    /// nothing fits (`unmatched`), its closest candidate, to suggest.
     pub guess: Option<WaitingGuessView>,
     /// Indexed files the album holds.
     pub file_count: u32,
     /// How many people marked the match "Looks wrong".
     pub looks_wrong_count: u32,
+    /// Fork: for an album nothing on MusicBrainz fits, the best guess from
+    /// another catalogue (Deezer), when one was found.
+    pub provider_guess: Option<ProviderGuessView>,
+}
+
+/// Fork: an album's best guess from another catalogue.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ProviderGuessView {
+    /// `deezer`.
+    pub provider: String,
+    pub provider_album_id: String,
+    pub title: String,
+    pub artist_name: String,
+    pub year: Option<i32>,
+    /// `album`, `ep`, `single` or `compile`.
+    pub record_type: Option<String>,
+    /// The provider's cover, to show beside the guess.
+    pub cover_url: Option<String>,
+    /// The album's page on the provider.
+    pub url: String,
+    /// Tracks on the provider's album.
+    pub track_count: u32,
+    /// The album's files its track list accounts for.
+    pub matched_files: u32,
+    /// 0 to 1.
+    pub score: f64,
+}
+
+impl ProviderGuessView {
+    fn of(found: &crate::provider_match::ProviderMatch, matched_files: u32) -> Self {
+        Self {
+            provider: found.provider.clone(),
+            provider_album_id: found.provider_album_id.clone(),
+            title: found.title.clone(),
+            artist_name: found.artist_name.clone(),
+            year: found.year(),
+            record_type: found.record_type.clone(),
+            cover_url: found.cover_url.clone(),
+            url: found.link_url.clone().unwrap_or_else(|| {
+                crate::provider_match::deezer_url("album", &found.provider_album_id)
+            }),
+            track_count: u32::try_from(found.tracks.len()).unwrap_or(u32::MAX),
+            matched_files,
+            score: found.score,
+        }
+    }
 }
 
 /// The guess an album holds, as its row in the list names it.
@@ -656,6 +714,9 @@ pub struct WaitingGuessView {
     pub release_mbid: Option<String>,
     /// Files the guess accounts for closely.
     pub matched_files: u32,
+    /// Fork: how close the guess is, 0 to 1 (`1 - distance`). On the same
+    /// scale as a provider guess's score, so the stronger of the two leads.
+    pub score: f64,
 }
 
 impl From<WaitingAlbum> for WaitingAlbumView {
@@ -668,9 +729,11 @@ impl From<WaitingAlbum> for WaitingAlbumView {
                 artist_name: guess.album_artist_name,
                 release_group_mbid: guess.release_group_mbid,
                 release_mbid: guess.release_mbid,
+                score: guess.score,
             }),
             file_count: album.file_count,
             looks_wrong_count: album.looks_wrong,
+            provider_guess: None,
             album_id: album.local_album_id,
             title: album.title,
             artist_name: album.artist_name,
@@ -1169,7 +1232,10 @@ pub async fn remove_extras(
 }
 
 /// Albums whose match is a best guess waiting for a look (or, with
-/// `state=unmatched`, albums nothing fits). Newest first.
+/// `state=unmatched`, albums nothing fits). Newest first. Fork: an album
+/// nothing on MusicBrainz fits whose best guess is strong (0.85 or more on
+/// the common 0-to-1 scale, from MusicBrainz or Deezer) is on the best
+/// guess list, with its own state still `unmatched`.
 #[utoipa::path(
     get,
     tag = "library management",
@@ -1183,6 +1249,7 @@ pub async fn remove_extras(
 )]
 pub async fn list_unconfirmed(
     State(ops): State<Operations>,
+    State(matches): State<crate::provider_match::ProviderMatches>,
     _caller: User,
     ValidQuery(query): ValidQuery<UnconfirmedQuery>,
 ) -> Result<Json<Page<WaitingAlbumView>>, ApiError> {
@@ -1194,13 +1261,205 @@ pub async fn list_unconfirmed(
     let paging = PageRequest::<u32>::read(query.limit, query.cursor.as_deref(), 50, PAGE_MAX)?;
     let (limit, offset) = (paging.limit as u32, paging.after.unwrap_or(0));
     let (items, total) = blocking(move || ops.waiting_albums(which, limit, offset)).await?;
-    let items = items.into_iter().map(Into::into).collect();
+    let mut items: Vec<WaitingAlbumView> = items.into_iter().map(Into::into).collect();
+    // Fork: every album nothing on MusicBrainz fits carries its Deezer
+    // guess, on either list (Best guess holds the strong ones).
+    if !matches!(which, Waiting::LooksWrong) {
+        let ids = items
+            .iter()
+            .filter(|item| matches!(item.state, EditionState::Unmatched))
+            .map(|item| item.album_id.clone())
+            .collect();
+        let found = blocking(move || matches.suggestions_for(ids)).await?;
+        for item in &mut items {
+            if let Some((found, matched)) = found.get(&item.album_id) {
+                item.provider_guess = Some(ProviderGuessView::of(found, *matched));
+            }
+        }
+    }
     Ok(Json(Page::at_offset(
         items,
         offset.into(),
         limit.into(),
         total,
     )))
+}
+
+/// Fork: whether merging adds songs the kept album lacks.
+#[derive(Debug, Clone, Copy, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TidyKindView {
+    /// The others hold songs the kept album lacks: one album split in two.
+    SameAlbum,
+    /// Every song is in the kept album already: the same songs kept twice.
+    SameSongs,
+}
+
+/// Fork: one file of an album to tidy.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct TidyTrackView {
+    pub track_id: String,
+    pub title: String,
+    pub file_format: Option<String>,
+    /// Bits per second.
+    pub bit_rate: Option<i64>,
+    pub bit_depth: Option<i64>,
+    pub duration_seconds: Option<f64>,
+    /// Echoed by the removal route.
+    pub row_revision: i64,
+}
+
+/// Fork: one album to tidy.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct TidyAlbumView {
+    pub album_id: String,
+    pub title: String,
+    pub artist_name: String,
+    /// Echoed by the merge routes.
+    pub row_revision: i64,
+    /// The album's MusicBrainz release group, when it is matched.
+    pub release_group_mbid: Option<String>,
+    pub tracks: Vec<TidyTrackView>,
+}
+
+/// Fork: what tidying one Duplicates group does.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct TidyGroupView {
+    pub kind: TidyKindView,
+    /// The album the others merge into: a MusicBrainz match first, then
+    /// the most files, then the better files.
+    pub keep_album_id: String,
+    /// The kept album first.
+    pub albums: Vec<TidyAlbumView>,
+    /// Every copy of a song held more than once but its best one, to send
+    /// to the recycle bin.
+    pub surplus_track_ids: Vec<String>,
+}
+
+/// Fork: the albums of one Duplicates group.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct TidyPlanBody {
+    pub album_ids: Vec<String>,
+}
+
+/// Fork: the plan, or none when fewer than two of the albums hold files.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct TidyPlanView {
+    pub plan: Option<TidyGroupView>,
+}
+
+impl From<crate::edition::tidy::DuplicateGroup> for TidyGroupView {
+    fn from(group: crate::edition::tidy::DuplicateGroup) -> Self {
+        use crate::edition::tidy::DuplicateKind;
+        Self {
+            kind: match group.kind {
+                DuplicateKind::SameAlbum => TidyKindView::SameAlbum,
+                DuplicateKind::SameSongs => TidyKindView::SameSongs,
+            },
+            keep_album_id: group.keep_album_id,
+            albums: group
+                .albums
+                .into_iter()
+                .map(|album| TidyAlbumView {
+                    album_id: album.album_id,
+                    title: album.title,
+                    artist_name: album.artist_name,
+                    row_revision: album.row_revision,
+                    release_group_mbid: album.release_group_mbid,
+                    tracks: album
+                        .tracks
+                        .into_iter()
+                        .map(|track| TidyTrackView {
+                            track_id: track.track_id,
+                            title: track.title,
+                            file_format: track.file_format,
+                            bit_rate: track.bit_rate,
+                            bit_depth: track.bit_depth,
+                            duration_seconds: track.duration_seconds,
+                            row_revision: track.row_revision,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            surplus_track_ids: group.surplus_track_ids,
+        }
+    }
+}
+
+/// Fork: what "Tidy up" does to one group of the Duplicates page: the
+/// album to keep and the surplus copies. Changes nothing; the page merges
+/// and recycles through the usual routes.
+#[utoipa::path(
+    post,
+    tag = "library management",
+    path = "/api/v3/library/duplicates/tidy-plan",
+    request_body = TidyPlanBody,
+    responses(
+        (status = 200, description = "The plan, if any", body = TidyPlanView),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Curator role required"),
+    )
+)]
+pub async fn tidy_duplicates_plan(
+    State(ops): State<Operations>,
+    _caller: Curator,
+    ValidJson(body): ValidJson<TidyPlanBody>,
+) -> Result<Json<TidyPlanView>, ApiError> {
+    let mut ids = body.album_ids;
+    ids.truncate(50);
+    let plan = blocking(move || ops.tidy_plan(ids)).await?;
+    Ok(Json(TidyPlanView {
+        plan: plan.map(Into::into),
+    }))
+}
+
+/// Fork: a person's answer to an album's best guess from another catalogue.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct ProviderMatchDecisionBody {
+    /// True for "Use this", false for "Not it".
+    pub accept: bool,
+}
+
+/// Fork: an album's match from another catalogue, once decided.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ProviderMatchDecisionView {
+    pub album_id: String,
+    /// `confirmed` or `declined`.
+    pub state: String,
+    pub guess: ProviderGuessView,
+}
+
+/// Fork: accept an album's best guess from another catalogue ("Use this"),
+/// or turn it down ("Not it"). Accepting gives the album the guess's
+/// cover, year, label, genres and track list, and links the album and the
+/// files the track list accounts for to it.
+#[utoipa::path(
+    put,
+    tag = "library management",
+    path = "/api/v3/library/albums/{album_id}/provider-match",
+    params(("album_id" = String, Path, description = "Local album id")),
+    request_body = ProviderMatchDecisionBody,
+    responses(
+        (status = 200, description = "The decided match", body = ProviderMatchDecisionView),
+        (status = 400, description = "No `accept` given"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Curator role required"),
+        (status = 404, description = "The album has no suggestion (NO_PROVIDER_MATCH)"),
+    )
+)]
+pub async fn decide_provider_match(
+    State(matches): State<crate::provider_match::ProviderMatches>,
+    caller: Curator,
+    Path(album_id): Path<String>,
+    ValidJson(body): ValidJson<ProviderMatchDecisionBody>,
+) -> Result<Json<ProviderMatchDecisionView>, ApiError> {
+    let user = caller.user_id().to_owned();
+    let found = blocking(move || matches.decide(&album_id, body.accept, &user)).await?;
+    Ok(Json(ProviderMatchDecisionView {
+        album_id: found.album_id.clone(),
+        state: found.state.as_str().to_owned(),
+        guess: ProviderGuessView::of(&found, 0),
+    }))
 }
 
 /// Mark an album's match as looking wrong, or take the mark back.
@@ -1282,9 +1541,14 @@ impl From<EditionTagsError> for ApiError {
 /// Preview the edition's tags in the album's files.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct EditionTagsBody {
-    /// The album's edition, as the edition status showed it.
+    /// The album's edition, as the edition status showed it. Fork: for an
+    /// album with an accepted Deezer match and no MusicBrainz link,
+    /// `deezer:` and the match's `provider_album_id`, which writes the
+    /// match's album, album artist, artist, title, track number, date,
+    /// ISRC and label, and no MusicBrainz id.
     pub release_mbid: String,
-    /// The `identity_revision` the edition status showed.
+    /// The `identity_revision` the edition status showed; 0 for a
+    /// `deezer:` edition.
     pub expected_identity_revision: i64,
 }
 
@@ -1669,4 +1933,181 @@ pub async fn undo_edition_tags(
     })
     .await?;
     Ok(Json(handle.into()))
+}
+
+/// Fork: the MusicBrainz artist an artist suggestion links.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SuggestedMusicBrainzArtistView {
+    pub musicbrainz_artist_id: String,
+    pub name: String,
+    /// MusicBrainz's short note on who this is.
+    pub disambiguation: Option<String>,
+}
+
+/// Fork: the library artist an artist suggestion merges into.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SuggestedMergeView {
+    pub artist_id: String,
+    pub name: String,
+    /// The revision the merge names.
+    pub artist_revision: i64,
+    /// Its MusicBrainz link, which the merge keeps.
+    pub musicbrainz_artist_id: Option<String>,
+}
+
+/// Fork: an artist with no MusicBrainz link, and what to do about it.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ArtistSuggestionView {
+    pub artist_id: String,
+    pub name: String,
+    /// The revision a link or merge names.
+    pub artist_revision: i64,
+    /// Albums the artist leads.
+    pub album_count: i64,
+    /// Indexed tracks crediting the artist.
+    pub track_count: i64,
+    /// Link the artist to this MusicBrainz artist; null when a merge is
+    /// suggested instead.
+    pub musicbrainz: Option<SuggestedMusicBrainzArtistView>,
+    /// Merge the artist into this one.
+    pub merge: Option<SuggestedMergeView>,
+    /// The artist's page on Deezer, whose picture the artist shows.
+    pub deezer_url: Option<String>,
+    /// Deezer fans, a hint of who this is.
+    pub fans: Option<i64>,
+    /// Why nothing settled it yet, one short line (fork: the evidence
+    /// ladder); null until the ladder checked it.
+    pub open_reason: Option<String>,
+}
+
+impl From<crate::artist_match::ArtistSuggestion> for ArtistSuggestionView {
+    fn from(found: crate::artist_match::ArtistSuggestion) -> Self {
+        Self {
+            artist_id: found.artist_id,
+            name: found.name,
+            artist_revision: found.artist_revision,
+            album_count: found.album_count,
+            track_count: found.track_count,
+            musicbrainz: found.musicbrainz.map(|(id, name, disambiguation)| {
+                SuggestedMusicBrainzArtistView {
+                    musicbrainz_artist_id: id,
+                    name,
+                    disambiguation,
+                }
+            }),
+            merge: found.merge.map(|target| SuggestedMergeView {
+                artist_id: target.artist_id,
+                name: target.name,
+                artist_revision: target.artist_revision,
+                musicbrainz_artist_id: target.musicbrainz_artist_id,
+            }),
+            deezer_url: found.deezer_url,
+            fans: found.fans,
+            open_reason: found.open_reason,
+        }
+    }
+}
+
+/// Fork: every open artist suggestion.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ArtistSuggestionsView {
+    pub items: Vec<ArtistSuggestionView>,
+}
+
+/// Fork: artists with no MusicBrainz link, each with a library artist that
+/// is plainly the same to merge into or the MusicBrainz artist of the same
+/// name to link. Taking one goes through the artist merge or the
+/// MusicBrainz link routes.
+#[utoipa::path(
+    get,
+    tag = "library management",
+    path = "/api/v3/library/artist-suggestions",
+    responses(
+        (status = 200, description = "Every open suggestion", body = ArtistSuggestionsView),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Curator role required"),
+    )
+)]
+pub async fn list_artist_suggestions(
+    State(suggestions): State<crate::artist_match::ArtistSuggestions>,
+    _caller: Curator,
+) -> Result<Json<ArtistSuggestionsView>, ApiError> {
+    let found = blocking(move || suggestions.open()).await?;
+    Ok(Json(ArtistSuggestionsView {
+        items: found.into_iter().map(Into::into).collect(),
+    }))
+}
+
+/// Fork: an artist's suggestion is not them ("Not it"). It is not offered
+/// again.
+#[utoipa::path(
+    delete,
+    tag = "library management",
+    path = "/api/v3/library/artists/{id}/suggestion",
+    params(("id" = String, Path, description = "Local artist id")),
+    responses(
+        (status = 204, description = "Turned down"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Curator role required"),
+        (status = 404, description = "The artist has no open suggestion (NO_ARTIST_SUGGESTION)"),
+    )
+)]
+pub async fn decline_artist_suggestion(
+    State(suggestions): State<crate::artist_match::ArtistSuggestions>,
+    caller: Curator,
+    Path(artist_id): Path<String>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    let user = caller.user_id().to_owned();
+    blocking(move || suggestions.decline(&artist_id, &user)).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+/// Fork: what "Accept all exact-name best guesses" covers or did.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ExactGuessesView {
+    /// Guesses it covers (GET), or linked (POST).
+    pub count: usize,
+    /// Guesses left because another record holds the artist (POST only).
+    pub left: usize,
+}
+
+/// Fork: how many open best guesses are exact-name and the only
+/// MusicBrainz artist of their name. Ambiguous names are never counted.
+#[utoipa::path(
+    get,
+    tag = "library management",
+    path = "/api/v3/library/artist-suggestions/exact-name",
+    responses(
+        (status = 200, description = "Guesses the bulk accept covers", body = ExactGuessesView),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Admin role required"),
+    )
+)]
+pub async fn count_exact_guesses(
+    State(suggestions): State<crate::artist_match::ArtistSuggestions>,
+    _caller: Admin,
+) -> Result<Json<ExactGuessesView>, ApiError> {
+    let count = blocking(move || suggestions.exact_guesses().map(|found| found.len())).await?;
+    Ok(Json(ExactGuessesView { count, left: 0 }))
+}
+
+/// Fork: link every exact-name best guess that is the only MusicBrainz
+/// artist of its name, as the calling admin.
+#[utoipa::path(
+    post,
+    tag = "library management",
+    path = "/api/v3/library/artist-suggestions/exact-name",
+    responses(
+        (status = 200, description = "Guesses linked", body = ExactGuessesView),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Admin role required"),
+    )
+)]
+pub async fn accept_exact_guesses(
+    State(suggestions): State<crate::artist_match::ArtistSuggestions>,
+    caller: Admin,
+) -> Result<Json<ExactGuessesView>, ApiError> {
+    let user = caller.user_id().to_owned();
+    let (count, left) = blocking(move || suggestions.accept_exact_guesses(&user)).await?;
+    Ok(Json(ExactGuessesView { count, left }))
 }

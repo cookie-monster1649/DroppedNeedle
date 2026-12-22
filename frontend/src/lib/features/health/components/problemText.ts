@@ -80,6 +80,8 @@ const SECTION_FIX: Record<string, string | null> = {
 	wrapped_settings: settingsPath('wrapped-api'),
 	advanced_settings: settingsPath('artist-images'),
 	library_management: '/library/management?tab=rules',
+	// Fork: the playlist-folder import is an admin tool run by scripts; no page.
+	fork_playlist_folders: null,
 	_internal: null
 };
 

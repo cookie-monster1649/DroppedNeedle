@@ -36,6 +36,8 @@ function toDraft(view: DownloadPolicyView): PolicyDraft {
 	return {
 		...view,
 		search_review: view.search_review ?? 'when_unsure',
+		// Fork: the ceiling an upgrade looks for, open by default.
+		upgrade_quality_max: view.upgrade_quality_max ?? 'lossless',
 		recipe: recipeFromPolicy(view).recipe
 	};
 }
@@ -65,6 +67,7 @@ const ROWS: Partial<Record<keyof PolicyDraft, SettingsBlockId>> = {
 	background_upgrade_scan_interval_hours: 'upgrades',
 	background_upgrade_max_per_run: 'upgrades',
 	quality_cutoff: 'upgrades',
+	upgrade_quality_max: 'upgrades',
 	search_review: 'picking-a-copy',
 	preflight_score_auto_accept: 'download-behaviour',
 	preflight_score_manual_min: 'download-behaviour',

@@ -46,6 +46,7 @@ function entry(id: number, reason: 'no_better_than_yours' | 'no_album_match'): H
 		release_group_mbid: null,
 		recording_mbid: null,
 		drop_item_id: id,
+		reasons: [],
 		artist_name: 'Artist',
 		album_title: `Album ${id}`,
 		created_at: 1,

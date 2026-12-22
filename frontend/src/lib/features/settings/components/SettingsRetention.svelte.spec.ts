@@ -15,6 +15,7 @@ const stored: AdvancedSettings = {
 	audiodb_enabled: true,
 	audiodb_name_search_fallback: false,
 	direct_remote_images_enabled: true,
+	deezer_search_enabled: true,
 	ignored_releases_retention_days: 365,
 	prefer_local_cover_art: true,
 	request_history_retention_days: 180,

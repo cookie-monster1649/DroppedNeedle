@@ -10,6 +10,7 @@
 		scanIntervalHours: number;
 		maxPerRun: number;
 		qualityCutoff: string;
+		upgradeQualityMax: string;
 		minTier: string;
 		maxTier: string;
 		fieldError: (field: string, label: string) => string | null;
@@ -21,6 +22,7 @@
 		scanIntervalHours = $bindable(),
 		maxPerRun = $bindable(),
 		qualityCutoff = $bindable(),
+		upgradeQualityMax = $bindable(),
 		minTier,
 		maxTier,
 		fieldError
@@ -49,6 +51,9 @@
 			disabled: tierIndex(t.key) < tierIndex(minTier) || tierIndex(t.key) > tierIndex(maxTier)
 		}))
 	);
+
+	// Fork: the best quality an upgrade may download. Requests are not capped.
+	const upgradeMaxOptions = QUALITY_TIERS.map((t) => ({ value: t.key, label: t.full }));
 </script>
 
 <div class="flex flex-col gap-3">
@@ -90,5 +95,16 @@
 			options={cutoffOptions}
 			disabled={!upgradeAllowed}
 		/>
+	</div>
+	<div class="max-w-xs">
+		<SelectField
+			label="Upgrades download at most"
+			bind:value={upgradeQualityMax}
+			options={upgradeMaxOptions}
+			disabled={!upgradeAllowed}
+		/>
+		<p class="mt-1 text-xs text-muted">
+			Upgrades skip anything better than this. Requests still take the best your recipe allows.
+		</p>
 	</div>
 </div>

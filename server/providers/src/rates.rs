@@ -187,6 +187,17 @@ pub const RATES: &[RateRow] = &[
                 short interactive preview bursts through.",
         url: "https://performance-partners.apple.com/search-api",
     },
+    // Fork: the Deezer catalog reads (upstream dropped its own Deezer calls).
+    RateRow {
+        source: "deezer",
+        per_second: Rate::Fixed(5.0),
+        burst: 5,
+        max_in_flight: None,
+        verified_on: "2026-10-18",
+        basis: "No number on the official page; a third-party copy cites 50 requests \
+                per 5 seconds. Held at half that.",
+        url: "https://developers.deezer.com/api",
+    },
     RateRow {
         source: "lrclib",
         per_second: Rate::Fixed(1.0),
@@ -229,13 +240,14 @@ pub const RATES: &[RateRow] = &[
     },
     RateRow {
         source: "spotify",
-        per_second: Rate::Fixed(2.0),
-        burst: 5,
+        per_second: Rate::Fixed(1.0),
+        burst: 3,
         max_in_flight: None,
-        verified_on: "2026-10-30",
+        verified_on: "2026-11-14",
         basis: "Counted per app in a rolling 30-second window, with no number published; \
-                past it 429 with Retry-After in seconds. Held at 2 per second, so a \
-                playlist import of a few dozen pages stays well under it.",
+                past it 429 with Retry-After in seconds. An app in development mode is held \
+                much lower: about 100 artist-album reads in 90 seconds drew a one-hour \
+                Retry-After. Held at 1 per second with a burst of 3.",
         url: "https://developer.spotify.com/documentation/web-api/concepts/rate-limits",
     },
     RateRow {

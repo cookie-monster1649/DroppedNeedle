@@ -476,12 +476,21 @@ impl PluginDownloadSource {
             return Ok(handle);
         }
         let tried = super::sources::tried_releases(&self.journal, task_id, &self.tag).await?;
+        // Fork: an upgrade picks against the recipe capped at
+        // upgrade_quality_max.
+        let task_policy = ReleasePolicy {
+            usenet: self
+                .policy
+                .usenet
+                .for_task(task.origin == crate::dispatch::DispatchOrigin::Upgrade),
+            ..self.policy.clone()
+        };
         let untried =
             |release: &ScoredRelease| !tried.contains(&release_identity(&release.release));
         // The releases an automatic pick may take, and whether the settings
         // refused any untried one.
         let automatic = |results: Vec<PluginSearchResult>| -> (Vec<ScoredRelease>, bool) {
-            let scored = score_plugin_releases(results, &self.policy, &skipped);
+            let scored = score_plugin_releases(results, &task_policy, &skipped);
             let refused = scored
                 .iter()
                 .any(|release| !release.refusal.is_empty() && untried(release));
@@ -509,7 +518,13 @@ impl PluginDownloadSource {
             // is the last resort, and the reason is recorded.
             let found = self
                 .host
-                .search_track(&self.key, &track.artist, &track.title, None)
+                .search_track(
+                    &self.key,
+                    &track.artist,
+                    &track.title,
+                    Some(target.album_title.as_str()).filter(|title| !title.is_empty()),
+                    track.duration_seconds,
+                )
                 .await;
             complete &= found.complete;
             let (lone, refused) = automatic(found.value);

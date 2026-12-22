@@ -165,6 +165,11 @@ const SEARCH: Record<SettingsBlockId, SearchBlock> = {
 		icon: Image,
 		words: 'prefer local covers cover art artwork album art folder.jpg embedded'
 	},
+	'deezer-search': {
+		label: 'Search Deezer',
+		icon: Search,
+		words: 'deezer search sources albums artists musicbrainz missing fork'
+	},
 	'online-lyrics': {
 		label: 'Online lyrics',
 		icon: MicVocal,

@@ -31,6 +31,7 @@ use futures_util::future::BoxFuture;
 use unicode_normalization::UnicodeNormalization as _;
 
 use super::client_error::ClientError;
+use super::dispatch::DispatchOrigin;
 use super::downloads::TrackPosition;
 use super::downloads::journal::Journal;
 use super::downloads::plan::ExpectedTrack;
@@ -696,14 +697,17 @@ impl SlskdSource {
             let keep = |hit: &super::slskd::SearchResult| {
                 !blocked.blocks_file(&hit.username, &hit.filename) && !tried.contains(&hit.username)
             };
-            soulseek::choose(self.repo.as_ref(), &target, keep)
-                .await
-                .map_err(|miss| match miss {
-                    SoulseekMiss::Search(error) => client_error(error),
-                    SoulseekMiss::Nothing { reason, detail } => {
-                        SourceError::rejected(reason, detail)
-                    }
-                })?
+            soulseek::choose(
+                self.repo.as_ref(),
+                &target,
+                task.origin == DispatchOrigin::Upgrade,
+                keep,
+            )
+            .await
+            .map_err(|miss| match miss {
+                SoulseekMiss::Search(error) => client_error(error),
+                SoulseekMiss::Nothing { reason, detail } => SourceError::rejected(reason, detail),
+            })?
         }
         .into_iter()
         .filter(|choice| {
@@ -1655,12 +1659,14 @@ impl UsenetSource {
             !automatic.blocks(&identity) && !tried.contains(&identity)
         };
         let mut pacing = Pacing::default();
+        // Fork: an upgrade is judged against the capped recipe and band.
+        let policy = self.policy.for_task(task.origin == DispatchOrigin::Upgrade);
         let mut album_hits = if let Some(search) = prefetched_albums {
-            partition_candidates(search, &self.policy, &IndexerQuery::Album(&target), &target)
+            partition_candidates(search, &policy, &IndexerQuery::Album(&target), &target)
         } else if target.has_album() {
             let query = IndexerQuery::Album(&target);
             let search = self.listed(&query, RequestPriority::BackgroundSync).await;
-            partition_candidates(search, &self.policy, &query, &target)
+            partition_candidates(search, &policy, &query, &target)
         } else {
             UsenetCandidates {
                 allowed: Vec::new(),
@@ -1697,7 +1703,7 @@ impl UsenetSource {
                 title: &track.title,
             };
             let search = self.listed(&query, RequestPriority::BackgroundSync).await;
-            let track_hits = partition_candidates(search, &self.policy, &query, &target);
+            let track_hits = partition_candidates(search, &policy, &query, &target);
             album_hits.complete &= track_hits.complete;
             album_hits.refused.extend(track_hits.refused);
             album_hits.not_upgrade.extend(track_hits.not_upgrade);

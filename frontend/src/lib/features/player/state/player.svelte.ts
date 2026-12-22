@@ -98,6 +98,9 @@ const PRELOAD_RELEASE_S = 15;
  * track that failed for good is not skipped then either. A browser that will not play without a
  * press leaves it paused too.
  */
+/** Fork: a track this long that ends unheard was not read. */
+const ENDED_AT_ONCE_MIN_S = 5;
+
 type RecoveryPhase = 'idle' | 'loading' | 'retrying' | 'fallingBack' | 'failed';
 // A rejoin loads the same track again, after the browser refused it at a join
 // or the server could not send it: the same play goes on, so it spends no
@@ -849,6 +852,21 @@ function createPlayerStore() {
 			}
 			if (state === 'buffering') transition.hold();
 			if (state === 'ended') {
+				// Fork: an original that "ends" before a second of it was heard
+				// was never read (a browser can give up on a file this way,
+				// e.g. one with a malformed cover block): reload it transcoded.
+				const item = queue[currentIndex];
+				if (
+					item &&
+					item.sourceType !== 'youtube' &&
+					!item.isPreview &&
+					!recovery.transcoded &&
+					(item.duration ?? 0) > ENDED_AT_ONCE_MIN_S &&
+					recovery.heard < 1
+				) {
+					handleTrackError(gen, { code: UNPLAYABLE_ERROR, message: 'ended before playing' });
+					return;
+				}
 				if (transition.ended()) return;
 				void session.end(progress);
 				order.pick('end', (next) => {

@@ -260,6 +260,21 @@ impl DownloadWorker {
                 return Reviewed::Search;
             }
         };
+        // Fork: a bulk playlist request's album download, sent for the
+        // songs it names, is not parked for a person.
+        {
+            let task_id = task.id.clone();
+            let bulk = self
+                .journal
+                .read("downloads.review.plan", move |store| {
+                    store.task_plan(&task_id)
+                })
+                .await
+                .is_ok_and(|plan| plan.bulk_request);
+            if bulk {
+                return Reviewed::Search;
+            }
+        }
         let (release_mbid, plan, serves_request) = {
             let task_id = task.id.clone();
             match self
@@ -300,7 +315,7 @@ impl DownloadWorker {
             mode
         };
         let Look {
-            candidates,
+            mut candidates,
             failed,
             source_away,
             fitted,
@@ -315,6 +330,19 @@ impl DownloadWorker {
             &job_id,
         )
         .await;
+        // Fork: a found copy that is a whole other edition of the pinned
+        // release reads as that edition (e2eaa6669).
+        if let Some(pin) = release_mbid.as_deref()
+            && !task.release_group_mbid.is_empty()
+            && target.wanted.is_empty()
+            && crate::search_jobs::candidates::wants_other_editions(&candidates)
+        {
+            let editions = self
+                .targets
+                .other_editions(&task.release_group_mbid, pin)
+                .await;
+            crate::search_jobs::candidates::mark_other_editions(&mut candidates, &editions);
+        }
         // A source that did not answer may hold what the earlier list
         // showed: a look again that takes nothing keeps that list.
         if let Some(parked_on) = replaces

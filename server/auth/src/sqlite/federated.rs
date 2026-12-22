@@ -9,7 +9,7 @@ use super::users::read_binding;
 use super::{AuthDb, is_write_conflict, op_error, sql, store_unavailable};
 use crate::federated::FederatedError;
 use crate::federated::users::{
-    NewFederatedUser, ProviderBinding, ROLE_ADMIN, ROLE_USER, StoredUser,
+    NewFederatedUser, ProviderBinding, ROLE_ADMIN, StoredUser, new_federated_user_role,
 };
 use crate::times::secs_to_ms;
 use crate::users::models::LibraryMode;
@@ -213,7 +213,11 @@ impl FederatedUsers {
                 if !has_users && first_admin_requires_setup {
                     return Ok(None);
                 }
-                let role = if has_users { ROLE_USER } else { ROLE_ADMIN };
+                let role = if has_users {
+                    new_federated_user_role(&row.provider)
+                } else {
+                    ROLE_ADMIN
+                };
                 let (library_mode, adds_need_approval) = if has_users {
                     starts
                 } else {

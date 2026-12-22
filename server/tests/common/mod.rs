@@ -386,6 +386,7 @@ pub fn outbound_at(origin: &str) -> droppedneedle::bootstrap::Outbound {
         wikipedia: at("wikipedia-{lang}"),
         commons: at("commons"),
         itunes: at("itunes/search"),
+        deezer: at("deezer"),
         cover_art_archive: at("coverart"),
         discogs: at("discogs"),
         lrclib: at("lrclib"),

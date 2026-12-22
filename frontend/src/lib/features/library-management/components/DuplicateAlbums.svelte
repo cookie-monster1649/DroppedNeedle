@@ -2,7 +2,10 @@
 	Duplicate albums (a release group held more than once or unmatched albums
 	sharing a title and album artist) and repeated recordings (verified
 	recordings held across two or more distinct release groups). Each copy
-	opens its album page. Nothing here deletes or merges.
+	opens its album page. Nothing here deletes or merges, except the fork's
+	"Tidy up" (admins, album groups): it merges a group's other albums into
+	the one to keep and sends the lesser copies to the recycle bin, after
+	asking.
 -->
 <script lang="ts">
 	import { CopyCheck, GitMerge } from 'lucide-svelte';
@@ -17,7 +20,7 @@
 	} from '../queries/DuplicateQueries.svelte';
 	import AlbumImage from '$lib/media/AlbumImage.svelte';
 	import { authStore } from '$lib/stores/authStore.svelte';
-	import { formatBytes, isValidMbid } from '$lib/utils/formatting';
+	import { count, formatBytes, isValidMbid } from '$lib/utils/formatting';
 	import { albumCopyHref, albumHref } from '$lib/utils/entityRoutes';
 	import Button from '$lib/ui/Button.svelte';
 	import Card from '$lib/ui/Card.svelte';
@@ -26,6 +29,14 @@
 	import QueryBoundary from '$lib/ui/QueryBoundary.svelte';
 	import SegmentedChoice from '$lib/ui/SegmentedChoice.svelte';
 	import StatusChip from '$lib/ui/StatusChip.svelte';
+	import ConfirmDialog from '$lib/ui/ConfirmDialog.svelte';
+	import { toastStore } from '$lib/stores/toast';
+	import { failureSentence } from '$lib/features/library/components/edition/editionCopy';
+	import {
+		createTidyDuplicateGroupMutation,
+		fetchTidyPlan,
+		type TidyPlan
+	} from '../queries/TidyDuplicates.svelte';
 
 	interface Props {
 		/** Omit the outer PageShell when rendered inside Check albums tabs. */
@@ -56,6 +67,56 @@
 		legacy_import: 'carried from v2',
 		embedded: 'from the tags'
 	};
+
+	// Fork: Tidy up. The plan is read when asked, so it is never stale.
+	const tidyGroup = createTidyDuplicateGroupMutation();
+	let working = $state<string | null>(null);
+	let asking = $state<TidyPlan | null>(null);
+
+	function tidySummary(plan: TidyPlan): string {
+		const others = plan.albums.length - 1;
+		const removed = plan.surplus_track_ids.length;
+		const merge =
+			others > 0 ? `Merge ${count(others, 'album', 'albums')} into ${plan.albums[0].title}` : '';
+		const remove =
+			removed > 0
+				? `send ${count(removed, 'lesser copy', 'lesser copies')} to the recycle bin`
+				: '';
+		return [merge, remove].filter(Boolean).join(', then ') + '. Both can be undone.';
+	}
+
+	async function askTidy(group: DuplicateGroup): Promise<void> {
+		working = group.id;
+		try {
+			const plan = await fetchTidyPlan(group.copies.map((copy) => copy.album_id));
+			if (plan) asking = plan;
+			else toastStore.show({ message: 'Nothing to tidy here any more.', type: 'info' });
+		} catch (error) {
+			toastStore.show({
+				message: failureSentence(error, "Couldn't work out how to tidy this group."),
+				type: 'error'
+			});
+		} finally {
+			working = null;
+		}
+	}
+
+	async function tidy(plan: TidyPlan): Promise<void> {
+		asking = null;
+		const keep = plan.albums[0];
+		working = keep.album_id;
+		try {
+			await tidyGroup.mutateAsync(plan);
+			toastStore.show({ message: `Tidied ${keep.title}.`, type: 'success' });
+		} catch (error) {
+			toastStore.show({
+				message: failureSentence(error, `${keep.title} couldn't be tidied. Open it to see why.`),
+				type: 'error'
+			});
+		} finally {
+			working = null;
+		}
+	}
 
 	function classTone(groupClass: DuplicateClass): 'warning' | 'info' | 'neutral' {
 		if (groupClass === 'incomplete_copy') return 'warning';
@@ -150,7 +211,7 @@
 									<CardTitle id={`duplicate-${index}`}>{group.title}</CardTitle>
 									<p class="truncate text-sm text-muted">{groupSubtitle(group)}</p>
 								</div>
-								{#if group.classes.length > 0 || mergeUrl}
+								{#if group.classes.length > 0 || mergeUrl || (authStore.isAdmin && !isRecordings)}
 									<div class="flex flex-wrap items-center gap-2">
 										{#each group.classes as groupClass (groupClass)}
 											<StatusChip tone={classTone(groupClass)}>
@@ -160,6 +221,18 @@
 										{#if mergeUrl}
 											<Button variant="outline" size="xs" icon={GitMerge} href={mergeUrl}>
 												Merge copies...
+											</Button>
+										{/if}
+										{#if authStore.isAdmin && !isRecordings}
+											<Button
+												variant="primary"
+												size="xs"
+												loading={working === group.id}
+												disabled={working !== null}
+												aria-label={`Tidy up ${group.title}`}
+												onclick={() => void askTidy(group)}
+											>
+												Tidy up
 											</Button>
 										{/if}
 									</div>
@@ -234,9 +307,18 @@
 	<PageShell
 		title="Duplicates"
 		subtitle={authStore.isAdmin
-			? 'Duplicate albums and repeated recordings. Open any copy, or merge duplicate albums on the album page.'
+			? 'Duplicate albums and repeated recordings. Open any copy, merge duplicate albums on the album page, or Tidy up (it asks first).'
 			: 'Duplicate albums and repeated recordings. Nothing here changes them.'}
 	>
 		{@render content()}
 	</PageShell>
 {/if}
+
+<ConfirmDialog
+	open={asking !== null}
+	title={asking ? `Tidy up ${asking.albums[0].title}?` : ''}
+	message={asking ? tidySummary(asking) : ''}
+	confirmLabel="Tidy up"
+	onconfirm={() => asking && void tidy(asking)}
+	oncancel={() => (asking = null)}
+/>

@@ -13,7 +13,7 @@ import PlaylistRequestBanner from './PlaylistRequestBanner.svelte';
 type State = RouteData<'GET /api/v3/playlists/{playlist_id}/request-state'>;
 
 const STATE: State = {
-	import: { state: 'failed', reason: 'not_linked' },
+	import: { state: 'failed', message: 'Spotify account not linked' },
 	finding_albums: false,
 	requestable_albums: 3,
 	no_album_songs: 2,
@@ -56,7 +56,7 @@ describe('the request banner', () => {
 		await expect.element(page.getByText('3 albums to request')).toBeVisible();
 		await expect.element(page.getByText('2 songs have no album found yet')).toBeVisible();
 		await expect
-			.element(page.getByText('The Spotify import failed: link Spotify again in your profile.'))
+			.element(page.getByText('The Spotify import failed: Spotify account not linked.'))
 			.toBeVisible();
 
 		await page.getByRole('button', { name: 'Request 3 albums' }).click();

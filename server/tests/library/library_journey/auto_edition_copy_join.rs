@@ -89,6 +89,7 @@ fn two_track_release(id: &str, country: &str, len1_ms: u64, len2_ms: u64) -> Rel
                 absolute_position: 1,
                 length_ms: Some(len1_ms),
                 isrcs: Vec::new(),
+                links: Vec::new(),
                 genres: Vec::new(),
             },
             ReleaseTrack {
@@ -101,6 +102,7 @@ fn two_track_release(id: &str, country: &str, len1_ms: u64, len2_ms: u64) -> Rel
                 absolute_position: 2,
                 length_ms: Some(len2_ms),
                 isrcs: Vec::new(),
+                links: Vec::new(),
                 genres: Vec::new(),
             },
         ],

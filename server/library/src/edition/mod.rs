@@ -13,5 +13,6 @@ pub mod port;
 pub mod service;
 pub(crate) mod sql;
 pub mod status;
+pub mod tidy;
 
 pub(crate) const PROVIDER: &str = "musicbrainz";

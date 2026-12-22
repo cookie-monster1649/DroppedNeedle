@@ -28,8 +28,8 @@ use droppedneedle_acquire::imports::mount::MountRow;
 use droppedneedle_library::{contrib::ContribProviders, identify::providers::IdentifyProviders};
 use droppedneedle_providers::{
     acoustid, audiodb, coverart, discogs, geocoding, github, hibp, itunes, jambase, lastfm,
-    listenbrainz, lrclib, musicbrainz, plextv::PLEX_TV_BASE, skiddle, spotify, ticketmaster,
-    wikidata, youtube,
+    listenbrainz, lrclib, musicbrainz, plextv::PLEX_TV_BASE, preview, skiddle, spotify,
+    ticketmaster, wikidata, youtube,
 };
 
 /// A provider port the builder fills with its live client unless one is
@@ -81,6 +81,8 @@ pub struct Outbound {
     pub commons: String,
     /// iTunes Search endpoint: purchase links, previews, and keyless top songs.
     pub itunes: String,
+    /// Fork: Deezer API origin.
+    pub deezer: String,
     /// Cover Art Archive origin.
     pub cover_art_archive: String,
     /// Discogs API origin.
@@ -149,6 +151,7 @@ impl Outbound {
             wikipedia: wikidata::WIKIPEDIA_PATTERN.to_owned(),
             commons: wikidata::COMMONS_BASE.to_owned(),
             itunes: itunes::SEARCH_URL.to_owned(),
+            deezer: preview::DEEZER_API_BASE.to_owned(),
             cover_art_archive: coverart::COVER_ART_ARCHIVE_BASE.to_owned(),
             discogs: discogs::API_BASE.to_owned(),
             lrclib: lrclib::API_BASE.to_owned(),
@@ -190,6 +193,7 @@ impl Outbound {
             acoustid: self.acoustid.clone(),
             discogs: self.discogs.clone(),
             itunes: self.itunes.clone(),
+            deezer: self.deezer.clone(),
             lrclib: self.lrclib.clone(),
             wikidata: self.wikidata.clone(),
             wikipedia: self.wikipedia.clone(),

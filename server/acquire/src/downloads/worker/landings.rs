@@ -444,6 +444,13 @@ impl DownloadWorker {
                 self.settle_short(task, attempt, &report.result, report.files_unheld > 0, now)
                     .await;
             }
+            LandingResult::Held { .. } if report.whole_copy => {
+                // Fork: the whole album came in and was held only on names
+                // or ids. Another source would most likely bring the same
+                // album again, so the task stops here for the person.
+                self.settle_short(task, attempt, &report.result, report.files_unheld > 0, now)
+                    .await;
+            }
             LandingResult::Held {
                 code: Reason::FormatNotListed,
                 detail,
@@ -492,18 +499,21 @@ impl DownloadWorker {
                     Reason::TracksMissing,
                     "the download did not deliver every requested track",
                 );
+                // Fork: a hold only because MusicBrainz has no release to
+                // check against says nothing against the copy, so it is
+                // never blocklisted: a later ask may still take it.
+                let no_release = matches!(
+                    &report.result,
+                    LandingResult::Held {
+                        code: Reason::NoRelease,
+                        ..
+                    }
+                );
+                let quarantine = (!no_release).then_some(QuarantineReason::VerifyFailed);
                 if failovers_left == Some(true) {
                     self.forget_landing(&attempt.id);
-                    self.fail_over(
-                        now,
-                        task,
-                        attempt,
-                        source,
-                        handle,
-                        outcome,
-                        Some(QuarantineReason::VerifyFailed),
-                    )
-                    .await;
+                    self.fail_over(now, task, attempt, source, handle, outcome, quarantine)
+                        .await;
                     return;
                 }
                 let settled = self
@@ -512,7 +522,7 @@ impl DownloadWorker {
                 // The last failover is spent: nothing replaces this release,
                 // but the retry of a short task must not pick it again. A
                 // walk that could not be read blocklists nothing.
-                if failovers_left == Some(false) && settled {
+                if failovers_left == Some(false) && settled && !no_release {
                     self.quarantine_failed(
                         task,
                         attempt,

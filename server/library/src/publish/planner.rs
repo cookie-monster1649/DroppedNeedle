@@ -271,6 +271,11 @@ pub struct Adoption {
     /// has none and finishes.
     #[serde(skip)]
     pub copy_seal: Option<CopySeal>,
+    /// The file's identities outside MusicBrainz, adopted as its track's
+    /// source links in the commit. They ride in the provenance record, so
+    /// a commit resumed after a crash adopts them too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<crate::matching::SourceLink>,
 }
 
 /// The joined copy's folder as a placement read it.
@@ -344,6 +349,9 @@ impl Adoption {
                 .map(|adopt| adopt.holders.clone())
                 .unwrap_or_default(),
             copy_seal: None,
+            links: journaled
+                .map(|adopt| adopt.links.clone())
+                .unwrap_or_default(),
         }
     }
 
@@ -796,7 +804,11 @@ pub fn seal_rows(
             .identity
             .release_mbid
             .starts_with(crate::management::custom::LOCAL_PREFIX);
-        let album_release_group_mbid = if is_local {
+        // Fork: an album written from its accepted Deezer match has no
+        // MusicBrainz identity either; its seal holds none.
+        let is_provider =
+            crate::provider_match::edition::is_edition_id(&item.identity.release_mbid);
+        let album_release_group_mbid = if is_local || is_provider {
             row.album_release_group_mbid.clone().unwrap_or_default()
         } else {
             row.album_release_group_mbid.clone().ok_or_else(changed)?

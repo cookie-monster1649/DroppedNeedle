@@ -197,6 +197,13 @@ const RECORDINGS: &[Recording] = &[
         param: None,
         body: include_str!("../../tests/fixtures/musicbrainz/spotify_release_glass.json"),
     },
+    // Fork: "Midnight Drive" found by its ISRC, for a pasted song link.
+    Recording {
+        path: "/recording",
+        inc: &[],
+        param: Some(("query", Some("isrc:USRC17607839"))),
+        body: include_str!("../../tests/fixtures/musicbrainz/spotify_isrc_midnight.json"),
+    },
     // musicbrainz/spotify_isrc_*.json (hand-written in the shape of a
     // recording search by `isrc:`, recorded from musicbrainz.org on
     // 2026-11-19): a soundtrack and a single beside it, and a same-named

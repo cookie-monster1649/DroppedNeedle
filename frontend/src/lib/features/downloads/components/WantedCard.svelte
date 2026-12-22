@@ -21,7 +21,8 @@
 	import { authStore } from '$lib/stores/authStore.svelte';
 	import { nowSeconds, startSharedClock } from '$lib/stores/clock.svelte';
 	import type { DownloadTask } from '$lib/features/downloads/queries/types';
-	import { albumHref, artistHref } from '$lib/utils/entityRoutes';
+	import { artistHref } from '$lib/utils/entityRoutes';
+	import { taskAlbumHref } from '../taskAlbumHref';
 	import { withBasePath } from '$lib/utils/basePath';
 	import { formatRelativeTime } from '$lib/utils/formatting';
 	import Button from '$lib/ui/Button.svelte';
@@ -29,6 +30,9 @@
 	import StatusChip from '$lib/ui/StatusChip.svelte';
 
 	import CueCountdown from './CueCountdown.svelte';
+	// Fork: import a file by hand onto a still-hunting song.
+	import ManualImportMenu from './ManualImportMenu.svelte';
+	import TaskSampleButton from './TaskSampleButton.svelte';
 
 	let { task }: { task: DownloadTask } = $props();
 
@@ -97,7 +101,7 @@
 
 		<div class="hunt__who">
 			<h3 class="hunt__title">
-				<a href={albumHref(task.release_group_mbid)} class="hunt__link">{task.album_title}</a>
+				<a href={taskAlbumHref(task)} class="hunt__link">{task.album_title}</a>
 			</h3>
 			<p class="hunt__artist">
 				{#if task.artist_mbid}
@@ -111,6 +115,7 @@
 					>
 						·
 					</span>{task.track_title}{/if}
+				<TaskSampleButton {task} />
 			</p>
 		</div>
 
@@ -173,6 +178,10 @@
 			>
 				Stop
 			</Button>
+			<!-- Fork: a curator can settle a hunted song with a file of their own. -->
+			{#if authStore.isTrusted && task.download_type === 'track'}
+				<ManualImportMenu taskId={task.id} songTitle={task.track_title ?? task.album_title} />
+			{/if}
 			{#if authStore.isAdmin && canReimport(task)}
 				<Button
 					variant="ghost"

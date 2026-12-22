@@ -473,6 +473,16 @@ impl Catalog {
             self.artist_relationship(view, &info.musicbrainz_id).await;
         let sections = [&mut info.albums, &mut info.singles, &mut info.eps];
         self.flag_releases(view, sections).await;
+        // Fork: a stand-in artist leads the albums its source credits it.
+        if droppedneedle_providers::virtual_ids::is_virtual(&info.musicbrainz_id) {
+            info.in_library = info.in_library
+                || info
+                    .albums
+                    .iter()
+                    .chain(&info.eps)
+                    .chain(&info.singles)
+                    .any(|item| item.in_library);
+        }
         if let Some(follow) = self
             .follows()
             .status(view.user_id(), &info.musicbrainz_id)
@@ -535,13 +545,25 @@ impl Catalog {
                 });
             }
         };
-        let images = self
-            .cached_artist_images(&detail.mbid)
-            .await
-            .unwrap_or_default();
+        // Fork: a stand-in artist has no browse or AudioDB images: the
+        // library's discography and the source's picture stand in.
+        let stand_in = droppedneedle_providers::virtual_ids::is_virtual(&detail.mbid);
+        let images = if stand_in {
+            self.source_artist_images(&detail.mbid).await
+        } else {
+            self.cached_artist_images(&detail.mbid).await
+        }
+        .unwrap_or_default();
         // The discography decorates the header; a failed browse leaves the
         // sections empty with the outage noted, never fails the header.
         let (discography, release_group_count) = match list {
+            _ if stand_in => {
+                let discography = self.source_discography(mbid).await?;
+                let count = (discography.albums.len()
+                    + discography.singles.len()
+                    + discography.eps.len()) as u64;
+                (discography, count)
+            }
             Ok(list) => (self.discography(&list), list.total),
             Err(error) => {
                 record_mb_down(&error);
@@ -1184,6 +1206,11 @@ impl Catalog {
         offset: u32,
         limit: u32,
     ) -> Result<ArtistReleases, CatalogError> {
+        // Fork: a stand-in artist's discography is the library's.
+        if droppedneedle_providers::virtual_ids::is_virtual(mbid) {
+            let local = self.source_discography(mbid).await?;
+            return Ok(paged(local, offset, limit, true, CatalogSource::Library));
+        }
         let listed = self
             .release_groups(mbid, RequestPriority::UserInitiated)
             .await
@@ -1218,6 +1245,40 @@ impl Catalog {
         raw_mbid: &str,
     ) -> Result<OwnedReleases, CatalogError> {
         let mbid = checked_mbid(raw_mbid, "artist")?;
+        // Fork: a stand-in artist owns what the library holds by it.
+        if droppedneedle_providers::virtual_ids::is_virtual(&mbid) {
+            let local = self.source_discography(&mbid).await?;
+            let all: Vec<&ReleaseItem> = local
+                .albums
+                .iter()
+                .chain(&local.eps)
+                .chain(&local.singles)
+                .collect();
+            let ids: Vec<String> = all.iter().map(|item| item.id.clone()).collect();
+            let (owned, _) = self.album_flags(view, &ids).await;
+            // Fork: the catalogue lists albums not held, too; only what
+            // the server holds is owned.
+            let items = all
+                .into_iter()
+                .filter_map(|item| {
+                    let held = owned.get(&item.id.to_ascii_lowercase())?;
+                    Some(OwnedRelease {
+                        id: item.id.clone(),
+                        title: item.title.clone(),
+                        primary_type: item.release_type.clone(),
+                        secondary_types: Vec::new(),
+                        year: item.year,
+                        place: held.place,
+                        local_album_id: held.local_id.clone(),
+                    })
+                })
+                .collect();
+            return Ok(OwnedReleases {
+                items,
+                complete: true,
+                service_status: None,
+            });
+        }
         let (listed, context) =
             scoped(self.release_groups(&mbid, RequestPriority::UserInitiated)).await;
         let Ok(list) = listed else {

@@ -336,7 +336,8 @@ pub struct WaitingAlbum {
     pub updated_at: f64,
     /// The identity's row revision, 0 when the album has none.
     pub identity_revision: i64,
-    /// The guess the identity names, for a best guess.
+    /// The guess the identity names, for a best guess; for an album
+    /// nothing fits, its closest candidate (fork).
     pub guess: Option<CandidateEvidence>,
     /// Indexed files the album holds.
     pub file_count: u32,
@@ -353,7 +354,9 @@ pub enum Waiting {
 }
 
 /// Albums whose match is unconfirmed, that match nothing, or that someone
-/// marked "Looks wrong", newest first, with the total.
+/// marked "Looks wrong", newest first, with the total. Fork: an unmatched
+/// album whose best guess is strong ([`crate::strong_guess!`]) is listed
+/// with the unconfirmed guesses, not with the albums nothing fits.
 pub fn waiting_albums(
     conn: &Connection,
     which: Waiting,
@@ -365,7 +368,6 @@ pub fn waiting_albums(
         Waiting::Unmatched => "unmatched",
         Waiting::LooksWrong => return looks_wrong_albums(conn, limit, offset),
     };
-    let unmatched = which == Waiting::Unmatched;
     let total: i64 = conn.query_row(
         crate::edition::sql::WAITING_ALBUM_COUNT.text(),
         params![state],
@@ -391,8 +393,13 @@ pub fn waiting_albums(
                             Vec::new()
                         }
                     };
+                // Fork: an album nothing fits still names its closest
+                // candidate (stored in ranking order) as a suggestion. The
+                // Best guess list also holds unmatched albums whose best
+                // guess is strong, so the row's own state decides.
+                let unmatched = row.state == "unmatched";
                 let guess = if unmatched {
-                    None
+                    candidates.first().cloned()
                 } else {
                     guess_of(&candidates, row.release_mbid.as_deref()).cloned()
                 };

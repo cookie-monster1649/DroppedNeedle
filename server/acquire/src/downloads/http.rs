@@ -171,6 +171,9 @@ pub struct DownloadTaskResponse {
     /// A library album whose edition is a guess of this album, though its
     /// files name another: "You may have this".
     pub maybe_have: Option<MaybeHaveView>,
+    /// Fork: the library album this task's files landed in, so a task with
+    /// no release group (a want) still links to its album.
+    pub library_album_id: Option<String>,
 }
 
 /// A library album that may already be the one a download hunts for.
@@ -282,6 +285,7 @@ impl From<TaskView> for DownloadTaskResponse {
             maybe_have: facts
                 .doubted_guess
                 .map(|(album_id, title)| MaybeHaveView { album_id, title }),
+            library_album_id: facts.landed_album,
         }
     }
 }
@@ -323,6 +327,8 @@ pub struct DownloadActivitySummaryResponse {
     pub active_count: i64,
     pub held_count: i64,
     pub failed_count: i64,
+    /// Fork: tasks waiting to start, however many the list pages hold.
+    pub queued_count: i64,
     /// The 20 albums that landed most recently, newest first.
     pub landed_release_group_mbids: Vec<String>,
 }
@@ -768,6 +774,7 @@ pub async fn activity_summary_handler(
         active_count: summary.active_count,
         held_count: summary.held_count,
         failed_count: summary.failed_count,
+        queued_count: summary.queued_count,
         landed_release_group_mbids: summary.landed_release_group_mbids,
     }))
 }

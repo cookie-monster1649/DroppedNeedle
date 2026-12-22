@@ -115,6 +115,7 @@
 		"components/TagEditor.svelte",
 		"components/edition/EditionPlate.svelte",
 		"components/edition/EditionSheet.svelte",
+		"components/edition/TagWritePreview.svelte",
 		"components/edition/editionCopy.ts",
 		"components/edition/editionSheetState.svelte.ts",
 		"components/rules/RuleGroupEditor.svelte",
@@ -246,7 +247,8 @@
 		"queries/SearchV3Queries.svelte.ts",
 		"queries/enrichment.ts",
 		"queries/types.ts",
-		"queries/unifiedSearchQuery.ts"
+		"queries/unifiedSearchQuery.ts",
+		"source/sourceBadge.ts"
 	],
 	"settings": [
 		"components/SettingsRow.svelte",
@@ -262,6 +264,12 @@
 		"queries/plugins/PluginSourceQueries.svelte.ts",
 		"queries/section-prefs.svelte.ts",
 		"state/settingsPages.ts"
+	],
+	"spotify": [
+		"components/LikedSongsCard.svelte",
+		"components/SpotifyLibrarySection.svelte",
+		"queries/library.svelte.ts",
+		"state/spotifyLink.ts"
 	],
 	"upgrade": [],
 	"year": ["components/YearHomeTicket.svelte", "components/YearReviewCard.svelte"],

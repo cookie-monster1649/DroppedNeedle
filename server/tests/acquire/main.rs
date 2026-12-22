@@ -4,6 +4,7 @@
 mod common;
 
 mod acquire_album_removal;
+mod acquire_bulk;
 mod acquire_deemix;
 mod acquire_deemix_client;
 mod acquire_deemix_source;
@@ -25,4 +26,3 @@ mod acquire_usenet;
 mod discover_batches;
 mod playlist_requests;
 mod setup_folders;
-mod spotify_sync;

@@ -75,6 +75,8 @@ pub struct AlbumArtContext {
     pub release_group_mbid: Option<String>,
     /// Local art the scan recorded, if any.
     pub local: Option<LocalArt>,
+    /// Fork: the cover of the album's accepted Deezer match, if any.
+    pub provider_cover: Option<String>,
 }
 
 /// A live local album's MusicBrainz identities and whether it has servable
@@ -144,13 +146,31 @@ impl LocalArtwork {
                     .prepare(sql::ART_OF_ALBUM.text())?
                     .query_map(params![&id], sql::ArtColumns::read)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(Some((release_group_mbid, rows)))
+                let cover: Option<String> = conn
+                    .query_row(sql::PROVIDER_COVER.text(), params![&id], |row| row.get(0))
+                    .optional()?;
+                Ok(Some((release_group_mbid, rows, cover)))
             })
             .await?;
-        Ok(found.map(|(release_group_mbid, rows)| AlbumArtContext {
-            release_group_mbid,
-            local: servable_arts(rows).into_iter().next(),
-        }))
+        Ok(found.map(
+            |(release_group_mbid, rows, provider_cover)| AlbumArtContext {
+                release_group_mbid,
+                local: servable_arts(rows).into_iter().next(),
+                provider_cover,
+            },
+        ))
+    }
+
+    /// Fork: the picture of the artist's Deezer artist, if one was found.
+    pub async fn artist_picture(&self, artist_id: &str) -> Result<Option<String>, DbError> {
+        let id = artist_id.to_owned();
+        self.db
+            .read("artist picture", move |conn| {
+                conn.query_row(sql::ARTIST_PICTURE.text(), params![id], |row| row.get(0))
+                    .optional()
+                    .map_err(DbError::from)
+            })
+            .await
     }
 
     /// A live album's MusicBrainz identities and whether it has servable local

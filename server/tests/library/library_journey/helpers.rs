@@ -427,6 +427,7 @@ pub(super) fn ambiguous_from(facts: &LocalAlbumFacts) -> RecallResult {
             .enumerate()
             .map(|(index, track)| ReleaseTrack {
                 isrcs: Vec::new(),
+                links: Vec::new(),
                 genres: Vec::new(),
                 id: track
                     .release_track_mbid
@@ -714,6 +715,7 @@ pub(super) fn tagged_from(facts: &LocalAlbumFacts) -> Release {
             .enumerate()
             .map(|(index, track)| ReleaseTrack {
                 isrcs: Vec::new(),
+                links: Vec::new(),
                 genres: Vec::new(),
                 id: format!("release-track-{index}"),
                 recording_id: track.recording_mbid.clone().expect("tagged recording"),
@@ -1983,6 +1985,7 @@ pub(super) fn one_track_per_title(facts: &LocalAlbumFacts) -> RecallResult {
         .enumerate()
         .map(|(index, track)| ReleaseTrack {
             isrcs: Vec::new(),
+            links: Vec::new(),
             genres: Vec::new(),
             id: format!("rt-{}", track.track_number),
             recording_id: track

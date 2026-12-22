@@ -24,7 +24,7 @@ use droppedneedle_kernel::jobs::queue::{JobCtx, JobHandler, Outcome, PAYLOAD_INV
 use droppedneedle_kernel::runtime_config::{Live, sections::MusicBrainzSettings};
 use droppedneedle_providers::ProviderError;
 
-use super::spotify_albums::{AlbumResolver, FileAlbum, FileSong, title_key};
+use super::file_albums::{AlbumResolver, FileAlbum, FileSong, title_key};
 
 /// MusicBrainz did not answer; the job tries again later.
 pub const MUSICBRAINZ_UNAVAILABLE: &str = "MUSICBRAINZ_UNAVAILABLE";

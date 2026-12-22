@@ -90,6 +90,33 @@ pub struct TrackIntake {
     pub release_mbid: Option<String>,
 }
 
+/// Track-by-name intake body: no MusicBrainz ids. The download searches
+/// by artist and title, and its files wait in review to be placed.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct WantIntake {
+    /// Artist name.
+    pub artist_name: String,
+    /// Track title, version words included ("Halo (Live)").
+    pub track_title: String,
+    /// Album title, when known.
+    pub album_title: Option<String>,
+    /// Track length in seconds, when known.
+    pub duration_seconds: Option<i64>,
+    /// The recording's ISRC, when known (hyphens and case aside).
+    #[serde(default)]
+    pub isrc: Option<String>,
+    /// The Spotify track: its id, `spotify:track:` URI or link.
+    #[serde(default)]
+    pub spotify_track_id: Option<String>,
+    /// Fork: the track number on `album_title`, when the ask comes from a
+    /// provider's album; a file with no number of its own is filed there.
+    #[serde(default)]
+    pub track_number: Option<i64>,
+    /// Fork: the disc of `track_number` (1 when absent).
+    #[serde(default)]
+    pub disc_number: Option<i64>,
+}
+
 /// One batch row.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct BatchItem {
@@ -218,6 +245,19 @@ pub struct TrackIntakeResponse {
     /// Where the song's album stands in the caller's library when the
     /// server already held the song; absent when the ask downloads.
     pub place: Option<LibraryPlace>,
+}
+
+/// Track-by-name intake response.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct WantIntakeResponse {
+    /// The request key (`want-` and 32 hex digits); use it where track
+    /// request routes take a MusicBrainz id.
+    pub key: String,
+    /// `queued` or `awaiting_approval`.
+    pub status: RequestStatus,
+    /// Linked download task, when dispatched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
 }
 
 /// Batch intake response.

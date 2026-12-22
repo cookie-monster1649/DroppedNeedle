@@ -54,18 +54,20 @@ pub struct SpotifyConnection {
     pub username: String,
     /// Spotify user id, seeding the owner filter.
     pub spotify_user_id: String,
-    /// The scopes Spotify granted, space separated. Empty on a link made
-    /// before they were kept, which was granted the older list without
-    /// Liked Songs.
-    pub scopes: String,
+    /// Fork: the scopes the link was granted, space-separated; empty for a
+    /// link made before they were kept.
+    pub scope: String,
 }
 
 impl SpotifyConnection {
-    /// Whether the link may read the user's Liked Songs.
-    pub fn reads_liked_songs(&self) -> bool {
-        self.scopes
-            .split_whitespace()
-            .any(|scope| scope == droppedneedle_providers::spotify::LIKED_SONGS_SCOPE)
+    /// Fork: whether the link was granted every library scope (Liked
+    /// Songs, saved albums, followed artists). A link made before them
+    /// needs connecting again; its playlists stay.
+    pub fn has_library_scopes(&self) -> bool {
+        let granted: Vec<&str> = self.scope.split_whitespace().collect();
+        droppedneedle_providers::spotify::LIBRARY_SCOPES
+            .iter()
+            .all(|scope| granted.contains(scope))
     }
 }
 
@@ -77,7 +79,7 @@ impl std::fmt::Debug for SpotifyConnection {
             .field("expires_at_unix", &self.expires_at_unix)
             .field("username", &self.username)
             .field("spotify_user_id", &self.spotify_user_id)
-            .field("scopes", &self.scopes)
+            .field("scope", &self.scope)
             .finish()
     }
 }

@@ -14,8 +14,19 @@ use serde::{Deserialize, Serialize};
 use crate::RequestPriority;
 use crate::client::decode;
 use crate::error::ProviderError;
+use crate::executor::Executor;
 use crate::itunes::ITunesClient;
 use crate::itunes::models::{SongHit, SongSearch};
+
+// Fork: the Deezer catalog the fork's stand-ins and matches read.
+mod catalog;
+mod fork_deezer;
+
+pub use self::catalog::{
+    ARTIST_ALBUMS_CAP, DeezerAlbum, DeezerAlbumHit, DeezerAlbumTrack, DeezerArtistAlbum,
+    DeezerArtistDetail, DeezerSearchHit, NamedRef,
+};
+pub use self::fork_deezer::{DEEZER, DEEZER_API_BASE, DEEZER_SPEC};
 
 /// Preview length stamped on every result.
 pub const PREVIEW_DURATION_S: u32 = 30;
@@ -157,13 +168,20 @@ fn dedup_top_tracks(hits: &[SongHit], strict_artist: Option<&str>, limit: usize)
 #[derive(Debug, Clone)]
 pub struct PreviewClient {
     itunes: ITunesClient,
+    /// Fork: the Deezer catalog leg.
+    deezer: fork_deezer::DeezerLeg,
 }
 
 impl PreviewClient {
-    /// The client sending preview and top-track lookups through `itunes`.
+    /// The client sending preview and top-track lookups through `itunes`,
+    /// and (fork) Deezer catalog reads through `deezer` to the origin at
+    /// `deezer_base`; an unusable base fails every Deezer read.
     #[must_use]
-    pub fn new(itunes: ITunesClient) -> Self {
-        Self { itunes }
+    pub fn new(itunes: ITunesClient, deezer: Executor, deezer_base: &str) -> Self {
+        Self {
+            itunes,
+            deezer: fork_deezer::DeezerLeg::new(deezer, deezer_base),
+        }
     }
 
     /// One iTunes song search, or `None` on a 404.

@@ -48,6 +48,7 @@ const held: HeldEntry = {
 	album_title: 'Tidewater',
 	created_at: 1,
 	expires_at: null,
+	reasons: [],
 	files: [file(1), file(2)]
 };
 

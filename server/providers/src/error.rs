@@ -313,6 +313,7 @@ pub fn display_name(provider: &'static str) -> &'static str {
         "acoustid" => "AcoustID",
         "discogs" => "Discogs",
         "itunes" => "iTunes",
+        "deezer" => "Deezer",
         "lrclib" | "lrclib-custom" => "LRCLIB",
         "wikidata" => "Wikidata",
         "youtube" => "YouTube",

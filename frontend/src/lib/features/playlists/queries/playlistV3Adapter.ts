@@ -75,7 +75,9 @@ export function toPageTrack(track: PlaylistTrackV3): PlaylistTrack {
 		library_file_id: track.library_file_id ?? null,
 		recording_mbid: track.recording_mbid ?? null,
 		local_album_id: track.local_album_id,
-		place: track.place
+		place: track.place,
+		spotify_track_id: track.spotify_track_id ?? null,
+		isrc: track.isrc ?? null
 	};
 }
 

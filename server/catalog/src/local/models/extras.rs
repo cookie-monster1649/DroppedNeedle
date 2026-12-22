@@ -43,7 +43,8 @@ pub struct StatsView {
     /// Albums to check, each once: a best guess, marked "Looks wrong" or
     /// with an open review.
     pub check_count: u64,
-    /// Albums with streamable tracks and no MusicBrainz identity.
+    /// Albums with streamable tracks, no MusicBrainz identity and no
+    /// accepted Deezer match.
     pub local_only_count: u64,
     /// When the last library scan finished successfully, unix seconds.
     pub last_scan_at: Option<f64>,

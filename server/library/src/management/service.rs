@@ -4754,13 +4754,19 @@ impl Management {
                     .release_mbid
                     .starts_with(super::custom::LOCAL_PREFIX)
             });
+        // Fork: a write from an accepted Deezer match is for an album
+        // nothing on MusicBrainz fits; the seal checks the match still holds.
+        let provider_write = snapshot
+            .intent()
+            .edition
+            .is_some_and(|pin| crate::provider_match::edition::is_edition_id(&pin.release_mbid));
         if let Some(reason) = gate {
-            let allowed = snapshot
-                .intent()
-                .tag_edit
-                .as_ref()
-                .is_some_and(|edit| edit.mode != super::models::TagEditMode::ResetCanonical)
-                || is_local_bundle;
+            let allowed =
+                provider_write
+                    || snapshot.intent().tag_edit.as_ref().is_some_and(|edit| {
+                        edit.mode != super::models::TagEditMode::ResetCanonical
+                    })
+                    || is_local_bundle;
             if !allowed {
                 return Err(reason.into());
             }

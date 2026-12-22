@@ -20,6 +20,7 @@ const recipe: QualityRecipeEntry[] = [
 const basePolicy: DownloadPolicySettings = {
 	quality_min: 'mp3_320',
 	quality_max: 'lossless',
+	upgrade_quality_max: 'lossless',
 	preflight_score_auto_accept: 0.7,
 	preflight_score_manual_min: 0.5,
 	download_stall_timeout_minutes: 30,

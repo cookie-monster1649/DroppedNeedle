@@ -44,6 +44,15 @@ pub struct TaskPlan {
     /// it is the right track.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub album_version: bool,
+    /// Fork: a playlist song (bulk or synced): its album's copy imports as
+    /// the song when its recording tag or length confirms it
+    /// (`landing::specs` proven_album_copy), instead of waiting for a person.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub playlist_song: bool,
+    /// Fork: sent by a bulk playlist request (`bulk_requests`): searched
+    /// straight away, never parked in the search review.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bulk_request: bool,
     /// For a single-track download: the album it was resolved to. The
     /// album's release, title and year are on the task row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -62,6 +71,11 @@ pub struct TaskPlan {
     /// `EditionMode` existed, which resolve via [`Self::edition_mode`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edition_mode: Option<EditionMode>,
+    /// Fork, retired: the download settings' mark a retry was started
+    /// under, from when a repeated outcome paused retries for a week.
+    /// Nothing reads it now; kept so stored plans that carry it decode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_mark: Option<i64>,
 }
 
 impl TaskPlan {
@@ -129,6 +143,8 @@ impl TaskPlan {
             album_version: self.album_version,
             release_preferred,
             edition_mode,
+            playlist_song: self.playlist_song,
+            bulk_request: self.bulk_request,
             ..Self::default()
         }
     }

@@ -1089,6 +1089,8 @@ describe('track failure reporting', () => {
 		it('keeps the song, its spot and the queue, and plays on once it answers', async () => {
 			await playThree();
 			serverAnswers = false;
+			// Fork: a song that "ends" unheard reloads transcoded, so this one plays first.
+			playFor(30);
 			say('ended');
 			await vi.advanceTimersByTimeAsync(0);
 			expect(loads()).toHaveLength(2);

@@ -543,6 +543,20 @@ impl Catalog {
     /// rejected. Library ids are shaped like MBIDs, so the library is asked
     /// first: one keyed read, and MusicBrainz is never asked for them.
     async fn album_id(&self, raw_id: &str) -> Result<String, CatalogError> {
+        // Fork: a stand-in linked to the MusicBrainz group it turned out to
+        // be opens that group's page.
+        if let Ok(id) = checked_mbid(raw_id, "album")
+            && droppedneedle_providers::virtual_ids::is_virtual(&id)
+        {
+            let linked = self
+                .local()
+                .linked_group(&id)
+                .await
+                .map_err(CatalogError::database)?;
+            if let Some(group) = linked {
+                return Ok(group);
+            }
+        }
         let local = raw_id.trim();
         if !local.is_empty() && local.len() <= 128 {
             let found = self
@@ -746,11 +760,18 @@ impl Catalog {
         // No pick while the preferences do not read: a default pick is
         // not the admin's choice.
         let prefs = self.upstream().settings().edition_preferences()?;
+        let common = droppedneedle_library::edition_prefs::common_track_count(
+            ranked.iter().map(|release| release.track_count),
+        );
         ranked
             .iter()
             .enumerate()
             .min_by_key(|(rank, release)| {
-                let facts = edition_facts_from_summary(release);
+                let mut facts = edition_facts_from_summary(release);
+                // Fork: an edition whose track count differs from the
+                // common one ranks below it.
+                facts.uncommon_track_count =
+                    common.is_some_and(|common| release.track_count != common);
                 (prefs.key(&facts), *rank)
             })
             .map(|(_, release)| release.id.clone())
@@ -1634,6 +1655,7 @@ fn edition_facts_from_summary(
             .map(String::as_str)
             .collect(),
         types: Vec::new(),
+        uncommon_track_count: false,
     }
 }
 
@@ -1653,6 +1675,7 @@ fn edition_facts_from_item(
             .map(String::as_str)
             .collect(),
         types: Vec::new(),
+        uncommon_track_count: false,
     }
 }
 
@@ -1821,6 +1844,7 @@ mod tests {
             acoustid: unused.clone(),
             discogs: unused.clone(),
             itunes: unused.clone(),
+            deezer: unused.clone(),
             lrclib: unused.clone(),
             wikidata: unused.clone(),
             wikipedia: "http://127.0.0.1:1/{lang}".to_owned(),

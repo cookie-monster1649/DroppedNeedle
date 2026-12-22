@@ -48,6 +48,7 @@
 				bind:scanIntervalHours={draft.background_upgrade_scan_interval_hours}
 				bind:maxPerRun={draft.background_upgrade_max_per_run}
 				bind:qualityCutoff={draft.quality_cutoff}
+				bind:upgradeQualityMax={draft.upgrade_quality_max}
 				minTier={range?.quality_min ?? 'mp3_320'}
 				maxTier={range?.quality_max ?? 'lossless'}
 				fieldError={policy.fieldError}

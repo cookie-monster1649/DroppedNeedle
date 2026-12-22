@@ -116,6 +116,12 @@ pub struct PlaylistTrack {
     /// person's own song `waiting` does not play until approved.
     #[serde(default)]
     pub place: Option<crate::local::models::LibraryPlace>,
+    /// Fork: the Spotify track id, when the entry came from Spotify.
+    #[serde(default)]
+    pub spotify_track_id: Option<String>,
+    /// Fork: the track's ISRC, when the provider gave one.
+    #[serde(default)]
+    pub isrc: Option<String>,
 }
 
 /// Where a playlist came from, as the server tells it.
