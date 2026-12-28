@@ -2922,8 +2922,12 @@ async fn playlist_entries_link_to_the_library_tracks_they_name() {
         String::leak(format!(
             "INSERT INTO download_tasks (id, user_id, download_type, release_group_mbid, \
              recording_mbid, artist_name, album_title, status, created_at, updated_at) \
-             VALUES ('dl-1', 'u1', 'track', '', '{key}', 'Aurora', '', 'completed', 1, 1); \
-             UPDATE local_tracks SET download_task_id = 'dl-1' WHERE id = 't2'"
+             VALUES ('dl-0', 'u1', 'track', '', '{key}', 'Aurora', '', 'completed', 1, 1), \
+             ('dl-1', 'u1', 'track', '', '{key}', 'Aurora', '', 'completed', 1, 1); \
+             UPDATE local_tracks SET download_task_id = 'dl-0', imported_at = 10 \
+             WHERE id = 't3'; \
+             UPDATE local_tracks SET download_task_id = 'dl-1', imported_at = 20 \
+             WHERE id = 't2'"
         )),
     )
     .await;
@@ -2935,7 +2939,22 @@ async fn playlist_entries_link_to_the_library_tracks_they_name() {
         .into_iter()
         .find(|track| track.track_name == "Unknown")
         .and_then(|track| track.library_file_id);
-    assert_eq!(unknown.as_deref(), Some("t2"));
+    assert_eq!(
+        unknown.as_deref(),
+        Some("t2"),
+        "the newest download of the want"
+    );
+
+    // A pass with nothing new writes no entry: it runs on a loop, under the
+    // write lane's time budget.
+    seed(
+        &fixture,
+        "CREATE TRIGGER idle_pass BEFORE UPDATE ON catalog_playlist_tracks \
+         BEGIN SELECT RAISE(ABORT, 'an idle pass wrote an entry'); END",
+    )
+    .await;
+    assert_eq!(store.link_library().await.unwrap(), 0);
+    seed(&fixture, "DROP TRIGGER idle_pass").await;
 
     // A file a person removes unlinks its entry and marks the song not to be
     // fetched again; putting the file back lifts the mark and links it.

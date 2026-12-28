@@ -11,7 +11,7 @@
 //! A held match links as it imports ([`link_after_match`]); the backfill
 //! job ([`spawn_stand_in_links`]) repairs albums handled before links
 //! existed, checks open stand-ins at MusicBrainz, and settles what was
-//! asked of every linked stand-in ([`settle_linked`]):
+//! still asked of a linked stand-in ([`settle_linked`]):
 //!
 //! - its group in the library: queued and retrying downloads stop as
 //!   already in the library, its request and watch settle, and its held
@@ -409,7 +409,7 @@ pub struct Pass {
 /// One backfill pass: make every link that is due, check open stand-ins
 /// nobody linked at MusicBrainz (barcode, then a confident artist, title
 /// and track-count match; at most [`CHECKS_PER_PASS`], paced), then settle
-/// what is asked of every linked stand-in ([`settle_linked`]).
+/// what is still asked of linked stand-ins ([`settle_linked`]).
 ///
 /// # Errors
 ///
@@ -490,7 +490,7 @@ pub async fn backfill_once(
             }
             let mut fulfilled = Vec::new();
             let mut settled = Settled::default();
-            for (stand_in, group) in links::every_link(tx)? {
+            for (stand_in, group) in links::unsettled(tx)? {
                 let (more, done) = settle_linked(tx, &stand_in, &group, now_ms)?;
                 fulfilled.extend(more);
                 settled.add(done);

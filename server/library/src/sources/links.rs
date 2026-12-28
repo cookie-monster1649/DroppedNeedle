@@ -230,13 +230,14 @@ pub fn open_unlinked(conn: &Connection) -> rusqlite::Result<Vec<String>> {
         .collect()
 }
 
-/// Fork: every link, as `(stand_in, musicbrainz_id)`.
+/// Fork: the links whose stand-in still has something to settle, as
+/// `(stand_in, musicbrainz_id)`.
 ///
 /// # Errors
 ///
 /// A store fault.
-pub fn every_link(conn: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
-    conn.prepare_cached(sql::EVERY_LINK.text())?
+pub fn unsettled(conn: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    conn.prepare_cached(sql::UNSETTLED_LINKS.text())?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect()
 }

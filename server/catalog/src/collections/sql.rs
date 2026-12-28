@@ -410,13 +410,15 @@ droppedneedle_kernel::sql! {
     pub(super) UNLINKED_BY_NAME = "SELECT id, artist_name, track_name \
          FROM catalog_playlist_tracks WHERE library_file_id IS NULL \
          AND COALESCE(recording_mbid, '') = ''";
-    /// Fork: the newest indexed track a download for want key `?1` landed
-    /// as (the request a playlist row's artist and title ask under).
-    pub(super) TRACK_OF_WANT = "SELECT t.id FROM download_tasks d \
+    /// Fork: every indexed track a download for a want key landed as (the
+    /// request a playlist row's artist and title ask under), newest first:
+    /// want key, track. Downloads have no index by want key, so a pass reads
+    /// them once here, never once per entry.
+    pub(super) WANTED_TRACKS = "SELECT d.recording_mbid, t.id FROM download_tasks d \
          CROSS JOIN local_tracks t ON t.download_task_id = d.id \
-         WHERE d.recording_mbid = ?1 AND t.download_task_id IS NOT NULL \
-         AND t.availability = 'indexed' \
-         ORDER BY t.imported_at DESC, t.id LIMIT 1";
+         WHERE d.recording_mbid >= 'want-' AND d.recording_mbid < 'want.' \
+         AND t.download_task_id IS NOT NULL AND t.availability = 'indexed' \
+         ORDER BY t.imported_at DESC, t.id";
     /// Fork: every entry still unlinked: id, playlist, artist, title.
     pub(super) UNLINKED_ENTRIES = "SELECT id, playlist_id, artist_name, track_name \
          FROM catalog_playlist_tracks WHERE library_file_id IS NULL";
@@ -448,22 +450,30 @@ droppedneedle_kernel::sql! {
     /// MusicBrainz ids of the album holding the file (so the row links where
     /// the album page is), and format and recording come from the file. An
     /// album or artist the library hasn't matched keeps what the entry had.
+    /// Only an entry this changes is written, so a pass with nothing new
+    /// writes nothing.
     pub(super) FILL_LINKED_LOCAL = "UPDATE catalog_playlist_tracks SET \
-         track_source_id = library_file_id, \
-         album_id = COALESCE((SELECT e.release_group_mbid FROM local_tracks t \
+         track_source_id = f.file, album_id = f.album, artist_id = f.artist, \
+         format = f.format, recording_mbid = f.recording \
+         FROM (SELECT id AS entry, library_file_id AS file, \
+         COALESCE((SELECT e.release_group_mbid FROM local_tracks t \
            JOIN local_album_external_identities e ON e.local_album_id = t.local_album_id \
            AND e.provider = 'musicbrainz' WHERE t.id = library_file_id \
-           AND COALESCE(e.release_group_mbid, '') != ''), NULLIF(album_id, '')), \
-         artist_id = COALESCE(NULLIF(artist_id, ''), (SELECT ae.provider_artist_id \
+           AND COALESCE(e.release_group_mbid, '') != ''), NULLIF(album_id, '')) AS album, \
+         COALESCE(NULLIF(artist_id, ''), (SELECT ae.provider_artist_id \
            FROM local_tracks t JOIN local_albums b ON b.id = t.local_album_id \
            JOIN local_artist_external_identities ae ON ae.local_artist_id = b.album_artist_id \
-           AND ae.provider = 'musicbrainz' WHERE t.id = library_file_id)), \
-         format = COALESCE(NULLIF(format, ''), (SELECT lower(t.file_format) \
-           FROM local_tracks t WHERE t.id = library_file_id)), \
-         recording_mbid = COALESCE(NULLIF(recording_mbid, ''), (SELECT i.recording_mbid \
+           AND ae.provider = 'musicbrainz' WHERE t.id = library_file_id)) AS artist, \
+         COALESCE(NULLIF(format, ''), (SELECT lower(t.file_format) \
+           FROM local_tracks t WHERE t.id = library_file_id)) AS format, \
+         COALESCE(NULLIF(recording_mbid, ''), (SELECT i.recording_mbid \
            FROM local_track_external_identities i WHERE i.local_track_id = library_file_id \
-           AND COALESCE(i.recording_mbid, '') != '' LIMIT 1)) \
-         WHERE library_file_id IS NOT NULL AND source_type = 'local'";
+           AND COALESCE(i.recording_mbid, '') != '' LIMIT 1)) AS recording \
+         FROM catalog_playlist_tracks \
+         WHERE library_file_id IS NOT NULL AND source_type = 'local') f \
+         WHERE catalog_playlist_tracks.id = f.entry \
+         AND (track_source_id, album_id, artist_id, catalog_playlist_tracks.format, \
+           recording_mbid) IS NOT (f.file, f.album, f.artist, f.format, f.recording)";
     /// Fork: a linked library entry with a MusicBrainz album shows that
     /// album's cover, as one added from the library does, not the remote
     /// image its import carried.

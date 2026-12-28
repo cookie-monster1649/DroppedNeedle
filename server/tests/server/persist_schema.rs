@@ -10855,7 +10855,8 @@ const FORK_DOWNLOAD_TASK_WALKS: &[&str] = &[
     "droppedneedle_acquire::stand_ins::sql::REPOINT_TASKS",
     "droppedneedle_library::sources::sql::ASKED_STAND_INS",
     "droppedneedle_library::sources::sql::OPEN_UNLINKED",
-    "droppedneedle_catalog::collections::sql::TRACK_OF_WANT",
+    "droppedneedle_library::sources::sql::UNSETTLED_LINKS",
+    "droppedneedle_catalog::collections::sql::WANTED_TRACKS",
 ];
 
 /// Fork: the playlist linker (`link_library`) walks the unlinked entries
@@ -15671,8 +15672,8 @@ const NO_VIEW: &[(&[&str], &str)] = &[
             "droppedneedle_catalog::collections::sql::FILL_LINKED_LOCAL",
             "droppedneedle_catalog::collections::sql::LINKED_REMOVED",
             "droppedneedle_catalog::collections::sql::LINK_LIBRARY",
-            "droppedneedle_catalog::collections::sql::TRACK_OF_WANT",
             "droppedneedle_catalog::collections::sql::UNDECLINE_RESTORED",
+            "droppedneedle_catalog::collections::sql::WANTED_TRACKS",
         ],
         "fork: the playlist linker links each song to any file the server holds, as the \
          playlist links do; the linked albums join the owner's library (`hold_listed_albums`)",

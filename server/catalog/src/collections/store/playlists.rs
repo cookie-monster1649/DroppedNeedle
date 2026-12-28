@@ -21,7 +21,7 @@
 //! order in two passes: first to negative slots, then to the final ones.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
@@ -1194,7 +1194,7 @@ impl PlaylistStore {
                         .prepare_cached(sql::LINK_ENTRY.text())?
                         .query_row(rusqlite::params![entry, track], |row| row.get(0))
                         .optional()?;
-                    Ok(playlist.map_or(false, |playlist| {
+                    Ok(playlist.is_some_and(|playlist| {
                         linked.entry(playlist).or_default().push(entry.to_owned());
                         true
                     }))
@@ -1205,19 +1205,25 @@ impl PlaylistStore {
                     .prepare_cached(sql::UNLINKED_BY_NAME.text())?
                     .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                     .collect::<Result<_, _>>()?;
-                let mut track_of = tx.prepare_cached(sql::TRACK_OF_WANT.text())?;
+                // Read once for the pass, newest first: the first track kept
+                // for a key is the one its want landed as last.
+                let mut landed: HashMap<String, String> = HashMap::new();
+                if !named.is_empty() {
+                    let mut stmt = tx.prepare_cached(sql::WANTED_TRACKS.text())?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(row) = rows.next()? {
+                        landed.entry(row.get(0)?).or_insert(row.get(1)?);
+                    }
+                }
                 for (entry, artist, title) in named {
                     if artist.trim().is_empty() || title.trim().is_empty() {
                         continue;
                     }
                     let key = droppedneedle_library::matching::strings::want_key(&artist, &title);
-                    let track: Option<String> =
-                        track_of.query_row([key], |row| row.get(0)).optional()?;
-                    if let Some(track) = track {
-                        link_entry(&entry, &track)?;
+                    if let Some(track) = landed.get(&key) {
+                        link_entry(&entry, track)?;
                     }
                 }
-                drop(track_of);
                 // Then by name: the library's best copy of the same song,
                 // whatever its edition, unless a person turned the song away.
                 let unlinked: Vec<(String, String, String, String)> = tx

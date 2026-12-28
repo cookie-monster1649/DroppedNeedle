@@ -213,3 +213,33 @@ async fn a_linked_stand_in_not_held_moves_to_its_group() {
         "weak_match:held"
     );
 }
+
+struct Quiet;
+
+impl TickSink for Quiet {
+    fn emit(&self, _kind: &str, _message: &str, _now: i64) {}
+}
+
+// The backfill settles a linked stand-in with something still asked of it,
+// and one with nothing left is not read again: the pass runs under the
+// write lane's time budget, whatever number of links are settled for good.
+#[tokio::test]
+async fn the_backfill_settles_only_links_with_something_asked() {
+    let (db, stand_in) = seeded(MB, true).await;
+    let unsettled = || async {
+        db.db()
+            .read("test.unsettled", |conn| {
+                links::unsettled(conn).map_err(DbError::from)
+            })
+            .await
+            .unwrap()
+    };
+    assert_eq!(unsettled().await, vec![(stand_in, MB.to_owned())]);
+    let misses = Misses::default();
+    let pass = backfill_once(db.db(), &Quiet, &LinkedOnly, &misses, 2)
+        .await
+        .unwrap();
+    assert_eq!(pass.settled.tasks_stopped, 2);
+    assert_eq!(pass.settled.held_owned, 1);
+    assert!(unsettled().await.is_empty());
+}

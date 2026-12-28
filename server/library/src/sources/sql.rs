@@ -271,8 +271,22 @@ droppedneedle_kernel::sql! {
            AND NOT EXISTS (SELECT 1 FROM source_links l WHERE l.stand_in = id) \
          ORDER BY id";
 
-    /// Fork: every link, stand-in and group.
-    pub(super) EVERY_LINK = "SELECT stand_in, musicbrainz_id FROM source_links ORDER BY stand_in";
+    /// Fork: the links whose stand-in still has something to settle (a
+    /// download that is queued or waits for a retry, a watch not yet
+    /// fulfilled, an open held album entry, or someone waiting for it),
+    /// stand-in and group. Most links are settled for good, and settling one
+    /// reads the unfinished downloads, so the backfill asks only for these.
+    pub(super) UNSETTLED_LINKS = "SELECT stand_in, musicbrainz_id FROM source_links \
+         WHERE stand_in IN ( \
+           SELECT lower(release_group_mbid) FROM download_tasks \
+             WHERE download_type = 'album' AND origin != 'upgrade' \
+             AND status IN ('queued', 'failed', 'partial') \
+           UNION ALL SELECT release_group_mbid_lower FROM wanted_watches \
+             WHERE state != 'fulfilled' \
+           UNION ALL SELECT lower(release_group_mbid) FROM acquire_held_entries \
+             WHERE state = 'held' AND COALESCE(recording_mbid, '') = '' \
+           UNION ALL SELECT request_key FROM acquire_album_waits) \
+         ORDER BY stand_in";
 
     /// The live albums holding files by the artist folded `?1` that have a
     /// MusicBrainz group: title, group.
