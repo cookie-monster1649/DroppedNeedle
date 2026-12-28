@@ -3242,3 +3242,78 @@ async fn note_attempt_failure_records_cooldown_for_all_peer_failure_reasons() {
     clock.advance(30 * 60 * 1_000 + 1);
     assert!(repo.active_cooldown_peers().is_empty());
 }
+
+/// slskd keeps listing finished downloads long after their files were
+/// imported and moved, so the mount check samples the newest ones. Older
+/// entries listed first must not read as a broken mount.
+#[tokio::test]
+async fn the_mount_check_samples_the_newest_finished_downloads() {
+    struct ListedHttp(Vec<serde_json::Value>);
+
+    impl SlskdHttp for ListedHttp {
+        async fn get(
+            &self,
+            path: &[&str],
+            _query: &[(&str, &str)],
+        ) -> Result<HttpReply, HttpFault> {
+            let body = if path == ["options"] {
+                serde_json::json!({ "directories": { "downloads": "/app/downloads" } })
+            } else {
+                serde_json::json!([{
+                    "username": "peer",
+                    "directories": [{ "directory": "Album", "files": self.0 }]
+                }])
+            };
+            Ok(HttpReply {
+                status: 200,
+                retry_after: None,
+                body: serde_json::to_vec(&body).expect("body"),
+            })
+        }
+
+        async fn post(&self, _path: &[&str], _body: Vec<u8>) -> Result<HttpReply, HttpFault> {
+            unreachable!("post unused")
+        }
+
+        async fn delete(
+            &self,
+            _path: &[&str],
+            _query: &[(&str, &str)],
+        ) -> Result<HttpReply, HttpFault> {
+            unreachable!("delete unused")
+        }
+    }
+
+    let mount = temp_mount("newest-finished");
+    std::fs::create_dir_all(mount.join("Album")).expect("album folder");
+    // Days 1 to 3 were imported and moved; days 4 to 6 are still on disk.
+    let listed = (1..=6)
+        .map(|day| {
+            if day > 3 {
+                std::fs::write(mount.join(format!("Album/0{day}.flac")), [0_u8; 100])
+                    .expect("finished file");
+            }
+            serde_json::json!({
+                "id": format!("t-{day}"), "username": "peer",
+                "filename": format!("Album\\0{day}.flac"),
+                "size": 100, "bytesTransferred": 100, "state": "Completed, Succeeded",
+                "endedAt": format!("2026-02-0{day}T12:00:00.000Z")
+            })
+        })
+        .collect();
+    let repo = SlskdRepository::new(
+        SlskdClient::new(ListedHttp(listed)),
+        "http://127.0.0.1:9",
+        MOCK_API_KEY,
+        mount.to_path_buf(),
+        test_policy(),
+        Arc::new(droppedneedle_kernel::clock::SystemClock),
+    );
+    let diagnosis = repo.diagnose_downloads_mount().await;
+    assert_eq!(diagnosis.completed_downloads, 6);
+    assert_eq!(diagnosis.sampled_downloads, 3);
+    assert_eq!(
+        diagnosis.resolvable_downloads, 3,
+        "the three newest are on disk"
+    );
+}

@@ -752,7 +752,7 @@ impl<T: SlskdHttp> SlskdRepository<T> {
                 };
             }
         };
-        let completed: Vec<&SlskdTransfer> = transfers
+        let mut completed: Vec<&SlskdTransfer> = transfers
             .iter()
             .filter(|transfer| state_flags(&transfer.state).contains("succeeded"))
             .collect();
@@ -768,7 +768,9 @@ impl<T: SlskdHttp> SlskdRepository<T> {
         }
         // Resolve a small sample under the mount: the cheap get_file_path
         // steps hit first for a correct mount, so only a misconfigured one
-        // pays the walk cost.
+        // pays the walk cost. The newest finished downloads are sampled:
+        // slskd keeps listing old ones whose files have since moved on.
+        completed.sort_by_key(|transfer| std::cmp::Reverse(transfer_recency(transfer)));
         let mut resolvable = 0;
         let sample: Vec<&&SlskdTransfer> = completed.iter().take(DIAGNOSIS_SAMPLE).collect();
         for transfer in &sample {
