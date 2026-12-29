@@ -7,11 +7,16 @@
 //! and nothing without a marker is ever removed. Files are made under a
 //! temporary name and renamed into place. Nothing is ever copied.
 //!
-//! A user [`WantedUser::listed`] gets `Artist - Title.ext` names with no
-//! number, and each playlist's order in `<playlist>.m3u8` beside the files
-//! (plain file names, one per line, relative to the list). A reorder then
-//! rewrites only the list and renames no file, so DJ software that keeps
-//! cues by path (rekordbox) keeps them.
+//! A user [`WantedUser::listed`] gets `NNN - Artist - Title.ext` names
+//! whose number never changes, and each playlist's order in
+//! `<playlist>.m3u8` beside the files (plain file names, one per line,
+//! relative to the list). The first time, numbers follow the playlist
+//! order; a song added later gets the next number, so the folder sorts in
+//! the order songs were added. A song that leaves keeps its number (a gap)
+//! and gets it back if it returns, and an entry with no file yet holds its
+//! number too. The numbers live in [`ORDER_FILE`] in the playlist folder.
+//! A reorder then rewrites only the list and renames no file, so DJ
+//! software that keeps cues by path (rekordbox) keeps them.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -32,6 +37,12 @@ const TEMP_PREFIX: &str = ".dn-tmp-";
 const PROBE_NAME: &str = ".dn-link-probe";
 /// Longest name, in bytes, extension included.
 const MAX_NAME_BYTES: usize = 150;
+/// In a listed user's playlist folder: each song's lasting number, one
+/// `number<TAB>Artist - Title` per line.
+pub const ORDER_FILE: &str = ".droppedneedle-order";
+/// Fewest digits in a lasting number, so a playlist passing 99 renames
+/// nothing.
+const ORDER_DIGITS: usize = 3;
 
 /// One user's wanted tree.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -55,6 +66,8 @@ pub struct WantedPlaylist {
     pub name: String,
     /// Every entry in playlist order; `None` where it has no local file.
     pub entries: Vec<Option<WantedEntry>>,
+    /// Every entry's `Artist - Title`, file or not, beside `entries`.
+    pub labels: Vec<String>,
 }
 
 /// One entry with a local file.
@@ -230,6 +243,93 @@ pub fn dedupe(names: &[String], taken: &HashSet<String>, keep_extension: bool) -
         .collect()
 }
 
+/// A file's extension as it goes in a link's name: `.flac`, or empty.
+fn extension(source: &Path) -> String {
+    source
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| sanitise(&ext.to_lowercase(), "", 10))
+        .filter(|ext| !ext.is_empty())
+        .map(|ext| format!(".{ext}"))
+        .unwrap_or_default()
+}
+
+/// Read `ORDER_FILE` in `dir`: song to number. When it is missing, the
+/// numbers already in the folder's names are taken back for the `songs`
+/// still wanted, so a lost file renames nothing (and an artist whose name
+/// is a number is not read as one).
+fn read_order(dir: &Path, songs: &[String]) -> HashMap<String, u64> {
+    if let Ok(text) = fs::read_to_string(dir.join(ORDER_FILE)) {
+        return text
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .filter_map(|(n, song)| Some((song.to_owned(), n.parse().ok()?)))
+            .collect();
+    }
+    let mut order = HashMap::new();
+    for item in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        let stem = name
+            .rfind('.')
+            .filter(|at| *at > 0)
+            .map_or(name.as_str(), |at| &name[..at]);
+        if let Some((n, song)) = stem.split_once(" - ")
+            && n.len() >= ORDER_DIGITS
+            && songs.iter().any(|wanted| wanted == song)
+            && n.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(n) = n.parse()
+        {
+            order.insert(song.to_owned(), n);
+        }
+    }
+    order
+}
+
+/// The names of a listed user's playlist: `NNN - Artist - Title.ext`, each
+/// song's number lasting (see the module notes), and `ORDER_FILE` in `dir`
+/// updated when a song gets a number. Only for entries with a file.
+pub fn numbered_names(dir: &Path, playlist: &WantedPlaylist) -> io::Result<Vec<(String, PathBuf)>> {
+    let songs: Vec<String> = playlist
+        .labels
+        .iter()
+        .map(|label| sanitise(label, "Untitled", MAX_NAME_BYTES - 20))
+        .collect();
+    let songs = dedupe(&songs, &HashSet::new(), false);
+    let mut order = read_order(dir, &songs);
+    let known = order.len();
+    let mut next = order.values().max().copied().unwrap_or(0) + 1;
+    for song in &songs {
+        if !order.contains_key(song) {
+            order.insert(song.clone(), next);
+            next += 1;
+        }
+    }
+    if order.len() != known || !dir.join(ORDER_FILE).exists() {
+        let mut lines: Vec<(&u64, &String)> = order.iter().map(|(song, n)| (n, song)).collect();
+        lines.sort();
+        let text: String = lines
+            .iter()
+            .map(|(n, song)| format!("{n}\t{song}\n"))
+            .collect();
+        let temp = dir.join(format!("{TEMP_PREFIX}{ORDER_FILE}"));
+        fs::write(&temp, text)?;
+        fs::rename(&temp, dir.join(ORDER_FILE))?;
+    }
+    let width = (next - 1).to_string().len().max(ORDER_DIGITS);
+    Ok(songs
+        .iter()
+        .zip(&playlist.entries)
+        .filter_map(|(song, entry)| {
+            let entry = entry.as_ref()?;
+            let n = order[song];
+            Some((
+                format!("{n:0width$} - {song}{}", extension(&entry.source)),
+                entry.source.clone(),
+            ))
+        })
+        .collect())
+}
+
 /// The file names of one playlist: `NN - Artist - Title.ext`, NN its place
 /// in the playlist (at least two digits), or `Artist - Title.ext` when
 /// not `numbered`; only for entries with a file.
@@ -239,14 +339,7 @@ pub fn file_names(entries: &[Option<WantedEntry>], numbered: bool) -> Vec<(Strin
     let mut sources = Vec::new();
     for (at, entry) in entries.iter().enumerate() {
         let Some(entry) = entry else { continue };
-        let ext = entry
-            .source
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .map(|ext| sanitise(&ext.to_lowercase(), "", 10))
-            .filter(|ext| !ext.is_empty())
-            .map(|ext| format!(".{ext}"))
-            .unwrap_or_default();
+        let ext = extension(&entry.source);
         let named = format!("{} - {}", entry.artist, entry.title);
         let stem = sanitise(
             &if numbered {
@@ -556,10 +649,18 @@ pub fn reconcile(
                         let Some(path) = dirs.get(&playlist.playlist_id) else {
                             continue;
                         };
-                        let files = file_names(&playlist.entries, !user.listed);
                         let list = user.listed.then(|| list_name(&playlist.name));
-                        let placed = place_files(path, &files, list.as_deref(), &mut changes)
-                            .and_then(|()| match &list {
+                        let placed = if user.listed {
+                            numbered_names(path, playlist)
+                        } else {
+                            Ok(file_names(&playlist.entries, true))
+                        };
+                        let placed = placed
+                            .and_then(|files| {
+                                place_files(path, &files, list.as_deref(), &mut changes)?;
+                                Ok(files)
+                            })
+                            .and_then(|files| match &list {
                                 Some(list) => write_list(path, list, &files),
                                 None => Ok(false),
                             });

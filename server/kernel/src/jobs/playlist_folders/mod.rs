@@ -354,9 +354,9 @@ impl PlaylistFolderJob {
 
     /// `users` with the non-MP3 entries of the users `mp3_names` names
     /// (by username) pointed at their MP3 copies, made here first within
-    /// [`mp3::CONVERT_BUDGET`], and those users' folders kept in order by
-    /// M3U8 lists rather than numbered names (DJ software keeps cues by
-    /// path). An entry whose copy is not made yet is a gap. On a `full`
+    /// [`mp3::CONVERT_BUDGET`], and those users' folders given lasting
+    /// numbers plus M3U8 lists for the playlist order (DJ software keeps
+    /// cues by path, so a reorder must rename nothing). An entry whose copy is not made yet is a gap. On a `full`
     /// tick, copies nobody wants any more are removed.
     fn point_at_mp3_copies(
         &self,
@@ -615,6 +615,7 @@ fn group(rows: Vec<sql::FolderEntryRow>) -> Vec<WantedUser> {
                 playlist_id: row.playlist_id.clone(),
                 name: row.playlist_name.clone(),
                 entries: Vec::new(),
+                labels: Vec::new(),
             });
         }
         let Some(playlist) = user.playlists.last_mut() else {
@@ -623,9 +624,12 @@ fn group(rows: Vec<sql::FolderEntryRow>) -> Vec<WantedUser> {
         if row.position.is_none() {
             continue;
         }
+        let artist = row.artist_name.unwrap_or_default();
+        let title = row.track_name.unwrap_or_default();
+        playlist.labels.push(format!("{artist} - {title}"));
         playlist.entries.push(row.file_path.map(|path| WantedEntry {
-            artist: row.artist_name.unwrap_or_default(),
-            title: row.track_name.unwrap_or_default(),
+            artist,
+            title,
             source: PathBuf::from(path),
             revision: (
                 row.file_size_bytes.unwrap_or(0),

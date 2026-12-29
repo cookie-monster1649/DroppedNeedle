@@ -528,9 +528,9 @@ fn copies(root: &Path) -> Vec<String> {
 /// one MP3 copy, an MP3 entry still links the library, a copy that fails
 /// is a gap and is not retried, an upgraded library file gets a fresh copy
 /// and the stale one is removed, and taking the user off the list brings
-/// the library files back and empties the cache. Their files carry no
-/// number: the order is in `<playlist>.m3u8`, so a reorder rewrites only
-/// the list. Everyone else keeps plain numbered links.
+/// the library files back and empties the cache. Their numbers last (see
+/// `listed_numbers_last`) and the order is in `<playlist>.m3u8`, so a
+/// reorder rewrites only the list. Everyone else keeps plain numbered links.
 #[test]
 fn mp3_users_get_mp3_copies_only() {
     let rig = Rig::new("pl-folders-mp3");
@@ -561,8 +561,8 @@ fn mp3_users_get_mp3_copies_only() {
     assert_eq!(
         rig.tree(),
         [
-            "JJ Monester/Set/Aurora - Opener.mp3",
-            "JJ Monester/Set/Aurora - Second.mp3",
+            "JJ Monester/Set/001 - Aurora - Opener.mp3",
+            "JJ Monester/Set/002 - Aurora - Second.mp3",
             "JJ Monester/Set/Set.m3u8",
             "admin/Set/01 - Aurora - Opener.flac",
             "admin/Set/02 - Aurora - Second.mp3",
@@ -574,17 +574,17 @@ fn mp3_users_get_mp3_copies_only() {
         .root
         .join(tree_mp3::CACHE_DIR)
         .join(&copies(&rig.root)[0]);
-    assert!(same_file(&jj.join("Aurora - Opener.mp3"), &copy));
+    assert!(same_file(&jj.join("001 - Aurora - Opener.mp3"), &copy));
     let list = || std::fs::read_to_string(jj.join("Set.m3u8")).unwrap();
     assert_eq!(
         list(),
-        "#EXTM3U\nAurora - Opener.mp3\nAurora - Second.mp3\n"
+        "#EXTM3U\n001 - Aurora - Opener.mp3\n002 - Aurora - Second.mp3\n"
     );
     assert_eq!(
         std::fs::read_to_string(&copy).unwrap(),
         "mp3 of audio of Opener"
     );
-    assert!(same_file(&jj.join("Aurora - Second.mp3"), &mp3));
+    assert!(same_file(&jj.join("002 - Aurora - Second.mp3"), &mp3));
     assert!(same_file(
         &rig.root.join("admin/Set/01 - Aurora - Opener.flac"),
         &flac
@@ -599,7 +599,7 @@ fn mp3_users_get_mp3_copies_only() {
     assert!(nothing_changed(&again));
 
     // A reorder rewrites the list only: every file keeps its name and inode.
-    let inode = std::fs::metadata(jj.join("Aurora - Opener.mp3"))
+    let inode = std::fs::metadata(jj.join("001 - Aurora - Opener.mp3"))
         .unwrap()
         .ino();
     rig.sql(
@@ -620,10 +620,10 @@ fn mp3_users_get_mp3_copies_only() {
     );
     assert_eq!(
         list(),
-        "#EXTM3U\nAurora - Second.mp3\nAurora - Opener.mp3\n"
+        "#EXTM3U\n002 - Aurora - Second.mp3\n001 - Aurora - Opener.mp3\n"
     );
     assert_eq!(
-        std::fs::metadata(jj.join("Aurora - Opener.mp3"))
+        std::fs::metadata(jj.join("001 - Aurora - Opener.mp3"))
             .unwrap()
             .ino(),
         inode
@@ -640,7 +640,7 @@ fn mp3_users_get_mp3_copies_only() {
     assert_eq!(after.len(), 1);
     assert_ne!(after, before);
     assert_eq!(
-        std::fs::read_to_string(jj.join("Aurora - Opener.mp3")).unwrap(),
+        std::fs::read_to_string(jj.join("001 - Aurora - Opener.mp3")).unwrap(),
         "mp3 of better audio"
     );
 
@@ -648,7 +648,125 @@ fn mp3_users_get_mp3_copies_only() {
     save(&[]);
     job.tick(true).unwrap();
     assert!(same_file(&jj.join("02 - Aurora - Opener.flac"), &flac));
-    assert!(!jj.join("Aurora - Opener.mp3").exists());
+    assert!(!jj.join("001 - Aurora - Opener.mp3").exists());
     assert!(!jj.join("Set.m3u8").exists());
     assert!(copies(&rig.root).is_empty());
+}
+
+/// A listed (MP3) user's numbers last. The first pass numbers in playlist
+/// order, an entry with no file holding its number; a song added later
+/// gets the next number wherever it sits; a song that leaves keeps its
+/// number and gets it back on return; a reorder renames nothing; and a
+/// lost order file is rebuilt from the names, renaming nothing.
+#[test]
+fn listed_numbers_last() {
+    let rig = Rig::new("pl-folders-numbers");
+    rig.sql("UPDATE auth_users SET username = 'jj-monester' WHERE id = 'u-jj';");
+    for (id, title) in [
+        ("ta", "Alpha"),
+        ("tb", "Bravo"),
+        ("tc", "Charlie"),
+        ("td", "Delta"),
+    ] {
+        rig.track(id, "Aurora", title, &format!("{id}.mp3"));
+    }
+    rig.track("tn", "311", "Amber", "tn.mp3");
+    rig.playlist("p1", "u-jj", "Set");
+    rig.entry("p1", 0, "Aurora", "Alpha", Some("ta"));
+    rig.entry("p1", 1, "Aurora", "Bravo", Some("tb"));
+    rig.entry("p1", 2, "Aurora", "Charlie", None);
+    rig.entry("p1", 3, "311", "Amber", Some("tn"));
+    rig.config
+        .save_blocking(PlaylistFolders {
+            path: rig.root.display().to_string(),
+            mp3_users: vec!["jj-monester".to_owned()],
+            ..PlaylistFolders::default()
+        })
+        .unwrap();
+    // The first pass numbers in playlist order (`311 - Amber` is not read
+    // as number 311).
+    let set = rig.root.join("JJ Monester/Set");
+    let job = rig.job().with_converter(fake_mp3);
+    job.tick(true).unwrap();
+    let files = || {
+        let mut names: Vec<String> = rig
+            .tree()
+            .into_iter()
+            .filter_map(|path| path.strip_prefix("JJ Monester/Set/").map(str::to_owned))
+            .filter(|name| !name.ends_with(".m3u8"))
+            .collect();
+        names.sort();
+        names
+    };
+    let list = || std::fs::read_to_string(set.join("Set.m3u8")).unwrap();
+    assert_eq!(
+        files(),
+        [
+            "001 - Aurora - Alpha.mp3",
+            "002 - Aurora - Bravo.mp3",
+            "004 - 311 - Amber.mp3"
+        ]
+    );
+    assert_eq!(
+        std::fs::read_to_string(set.join(tree::ORDER_FILE)).unwrap(),
+        "1\tAurora - Alpha\n2\tAurora - Bravo\n3\tAurora - Charlie\n4\t311 - Amber\n"
+    );
+    assert!(nothing_changed(&job.tick(true).unwrap()));
+
+    // Added at the top: the next number, the list puts it first, and no
+    // other file is touched.
+    rig.entry("p1", -1, "Aurora", "Delta", Some("td"));
+    let report = job.tick(true).unwrap();
+    let mine = &report.changes["u-jj"];
+    assert_eq!((mine.linked, mine.relinked, mine.removed_files), (1, 0, 0));
+    assert_eq!(
+        list(),
+        "#EXTM3U\n005 - Aurora - Delta.mp3\n001 - Aurora - Alpha.mp3\n\
+         002 - Aurora - Bravo.mp3\n004 - 311 - Amber.mp3\n"
+    );
+
+    // Alpha leaves, Charlie's file arrives: a gap, and Charlie takes 003.
+    rig.sql(
+        "DELETE FROM catalog_playlist_tracks WHERE id = 'p1-0'; \
+         UPDATE catalog_playlist_tracks SET library_file_id = 'tc' WHERE id = 'p1-2';",
+    );
+    let report = job.tick(true).unwrap();
+    let mine = &report.changes["u-jj"];
+    assert_eq!((mine.linked, mine.relinked, mine.removed_files), (1, 0, 1));
+    assert_eq!(
+        files(),
+        [
+            "002 - Aurora - Bravo.mp3",
+            "003 - Aurora - Charlie.mp3",
+            "004 - 311 - Amber.mp3",
+            "005 - Aurora - Delta.mp3"
+        ]
+    );
+
+    // Alpha comes back at the end: its old number, not a new one.
+    rig.entry("p1", 9, "Aurora", "Alpha", Some("ta"));
+    job.tick(true).unwrap();
+    assert!(set.join("001 - Aurora - Alpha.mp3").exists());
+    assert!(!set.join("006 - Aurora - Alpha.mp3").exists());
+
+    // A reorder rewrites the list only.
+    rig.sql("UPDATE catalog_playlist_tracks SET position = 20 WHERE id = 'p1-1';");
+    let report = job.tick(true).unwrap();
+    let mine = &report.changes["u-jj"];
+    assert_eq!(
+        (
+            mine.lists_written,
+            mine.linked,
+            mine.relinked,
+            mine.removed_files
+        ),
+        (1, 0, 0, 0)
+    );
+
+    // The order file lost: rebuilt from the names, nothing renamed.
+    let before = files();
+    std::fs::remove_file(set.join(tree::ORDER_FILE)).unwrap();
+    assert!(nothing_changed(&job.tick(true).unwrap()));
+    assert_eq!(files(), before);
+    assert!(set.join(tree::ORDER_FILE).exists());
 }
