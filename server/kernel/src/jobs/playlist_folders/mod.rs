@@ -29,7 +29,11 @@
 //! After a user's folder changes (or is removed), `<root>/.rescan/<folder>`
 //! is written for a host helper to ask the file share to rescan that
 //! folder. The server never talks to the file share itself.
+//!
+//! Users the setting's `mp3_users` names get folders of MP3s only: see
+//! [`mp3`] for the copies their non-MP3 entries link instead.
 
+pub mod mp3;
 pub(crate) mod sql;
 pub mod tree;
 
@@ -85,6 +89,10 @@ struct State {
     done: HashMap<String, u64>,
     /// Users waiting: last fingerprint seen and ticks waited.
     pending: HashMap<String, (u64, u32)>,
+    /// MP3 copies that failed this run, by cache name.
+    mp3_failed: HashSet<String>,
+    /// Whether the last fill stopped for want of space (logged once).
+    mp3_low_space: bool,
 }
 
 /// The loop's backend.
@@ -95,6 +103,8 @@ pub struct PlaylistFolderJob {
     import: Live<ImportFolder>,
     clock: Arc<dyn Clock>,
     link: LinkFn,
+    /// How MP3 copies are made.
+    convert: mp3::ConvertFn,
     /// The root used while the setting is empty ([`ROOT_ENV`]).
     fallback: String,
     state: Mutex<State>,
@@ -109,6 +119,8 @@ pub struct TickReport {
     pub changes: BTreeMap<String, tree::Changes>,
     /// Rescan requests written, by folder.
     pub rescans: Vec<String>,
+    /// The MP3 copies made this tick.
+    pub copies: mp3::Filled,
 }
 
 impl PlaylistFolderJob {
@@ -121,6 +133,7 @@ impl PlaylistFolderJob {
             import: config.live(),
             clock,
             link: |source, target| std::fs::hard_link(source, target),
+            convert: mp3::ffmpeg,
             fallback: std::env::var(ROOT_ENV).unwrap_or_default(),
             state: Mutex::default(),
         }
@@ -139,6 +152,13 @@ impl PlaylistFolderJob {
     #[must_use]
     pub fn with_probe_link(mut self, link: LinkFn) -> Self {
         self.link = link;
+        self
+    }
+
+    /// The same job with MP3 copies made by `convert` (tests: no ffmpeg).
+    #[must_use]
+    pub fn with_converter(mut self, convert: mp3::ConvertFn) -> Self {
+        self.convert = convert;
         self
     }
 
@@ -215,6 +235,12 @@ impl PlaylistFolderJob {
 
     /// One tick, blocking. `force` reconciles everyone.
     pub fn tick(&self, force: bool) -> Result<TickReport, String> {
+        self.tick_while(force, &|| true)
+    }
+
+    /// [`Self::tick`], making MP3 copies only while `going` holds (the
+    /// loop stops, or a heartbeat between copies).
+    pub fn tick_while(&self, force: bool, going: &dyn Fn() -> bool) -> Result<TickReport, String> {
         let root = match self.root() {
             Ok(Some(root)) => root,
             Ok(None) => {
@@ -227,13 +253,23 @@ impl PlaylistFolderJob {
             return Ok(TickReport::default());
         }
         let users = self.read_users().map_err(|error| error.to_string())?;
+        let identities = self.read_identities().map_err(|error| error.to_string())?;
+        let setting = self.setting.read();
+        let full = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.ticks += 1;
+            force || state.ticks % FULL_EVERY_TICKS == 1 || state.done.is_empty()
+        };
+        let mp3_names = setting
+            .as_ref()
+            .map_or(&[][..], |setting| &setting.mp3_users[..]);
+        let (users, copies) =
+            self.point_at_mp3_copies(&root, users, &identities, mp3_names, full, going)?;
         let prints: HashMap<String, u64> = users
             .iter()
             .map(|user| (user.user_id.clone(), fingerprint(user)))
             .collect();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.ticks += 1;
-        let full = force || state.ticks % FULL_EVERY_TICKS == 1 || state.done.is_empty();
         let mut due: HashSet<String> = HashSet::new();
         let known: HashSet<String> = state.done.keys().cloned().collect();
         let every: BTreeSet<&String> = known.iter().chain(prints.keys()).collect();
@@ -255,11 +291,17 @@ impl PlaylistFolderJob {
             }
         }
         if !full && due.is_empty() {
-            return Ok(TickReport::default());
+            return Ok(TickReport {
+                copies,
+                ..TickReport::default()
+            });
         }
         let only = (!full).then_some(&due);
         let reconciled = tree::reconcile(&root, &users, only).map_err(|error| error.to_string())?;
-        let mut report = TickReport::default();
+        let mut report = TickReport {
+            copies,
+            ..TickReport::default()
+        };
         let stamp = self.clock.now_ms();
         for user in &users {
             let id = &user.user_id;
@@ -277,19 +319,12 @@ impl PlaylistFolderJob {
             }
         }
         drop(state);
-        let overrides = self
-            .setting
-            .read()
+        let overrides = setting
             .map(|setting| setting.nextcloud_users.clone())
             .unwrap_or_default();
-        match self.read_identities() {
-            Ok(identities) => {
-                let manifest = manifest(&users, &reconciled, &identities, &overrides);
-                if let Err(error) = tree::write_manifest(&root, &manifest) {
-                    tracing::warn!(%error, "playlist folders: users manifest not written");
-                }
-            }
-            Err(error) => tracing::warn!(%error, "playlist folders: users manifest not read"),
+        let manifest = manifest(&users, &reconciled, &identities, &overrides);
+        if let Err(error) = tree::write_manifest(&root, &manifest) {
+            tracing::warn!(%error, "playlist folders: users manifest not written");
         }
         let root_changes = &reconciled.root;
         let mut rescan: BTreeSet<&str> = reconciled.gone.iter().map(String::as_str).collect();
@@ -315,6 +350,110 @@ impl PlaylistFolderJob {
             report.changes.insert(String::new(), root_changes.clone());
         }
         Ok(report)
+    }
+
+    /// `users` with the non-MP3 entries of the users `mp3_names` names
+    /// (by username) pointed at their MP3 copies, made here first within
+    /// [`mp3::CONVERT_BUDGET`], and those users' folders kept in order by
+    /// M3U8 lists rather than numbered names (DJ software keeps cues by
+    /// path). An entry whose copy is not made yet is a gap. On a `full`
+    /// tick, copies nobody wants any more are removed.
+    fn point_at_mp3_copies(
+        &self,
+        root: &Path,
+        mut users: Vec<WantedUser>,
+        identities: &[sql::IdentityRow],
+        mp3_names: &[String],
+        full: bool,
+        going: &dyn Fn() -> bool,
+    ) -> Result<(Vec<WantedUser>, mp3::Filled), String> {
+        let names: HashSet<&str> = mp3_names.iter().map(|name| name.trim()).collect();
+        let ids: HashSet<&str> = identities
+            .iter()
+            .filter(|row| {
+                row.username
+                    .as_deref()
+                    .is_some_and(|name| names.contains(name))
+            })
+            .map(|row| row.user_id.as_str())
+            .collect();
+        if ids.is_empty() && !root.join(mp3::CACHE_DIR).is_dir() {
+            return Ok((users, mp3::Filled::default()));
+        }
+        let mut cache =
+            mp3::Cache::open(root).map_err(|error| format!("MP3 copies folder: {error}"))?;
+        let mut todo: Vec<(String, PathBuf)> = Vec::new();
+        let mut wanted: HashSet<String> = HashSet::new();
+        let theirs = |user: &WantedUser| ids.contains(user.user_id.as_str());
+        for user in users.iter().filter(|user| theirs(user)) {
+            for entry in user
+                .playlists
+                .iter()
+                .flat_map(|p| p.entries.iter().flatten())
+            {
+                if mp3::needs_copy(&entry.source) {
+                    let name = mp3::cache_name(&entry.source, entry.revision);
+                    if wanted.insert(name.clone()) {
+                        todo.push((name, entry.source.clone()));
+                    }
+                }
+            }
+        }
+        let mut failed = std::mem::take(
+            &mut self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .mp3_failed,
+        );
+        let filled = cache.fill(&todo, self.convert, mp3::CONVERT_BUDGET, &mut failed, going);
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.mp3_failed = failed;
+            if filled.low_space && !state.mp3_low_space {
+                tracing::warn!(
+                    floor_bytes = mp3::FREE_FLOOR,
+                    "playlist folders: MP3 copies paused, the disk is nearly full"
+                );
+            }
+            state.mp3_low_space = filled.low_space;
+        }
+        if filled.made + filled.failed > 0 {
+            tracing::info!(
+                made = filled.made,
+                failed = filled.failed,
+                left = filled.left,
+                "playlist folders: MP3 copies"
+            );
+        }
+        if full {
+            let removed = cache.sweep(&wanted);
+            if removed > 0 {
+                tracing::info!(
+                    removed,
+                    "playlist folders: MP3 copies no playlist wants removed"
+                );
+            }
+        }
+        for user in users.iter_mut().filter(|user| theirs(user)) {
+            user.listed = true;
+            for entry in user.playlists.iter_mut().flat_map(|p| p.entries.iter_mut()) {
+                let copy = entry
+                    .as_ref()
+                    .filter(|entry| mp3::needs_copy(&entry.source))
+                    .map(|entry| cache.path(&mp3::cache_name(&entry.source, entry.revision)));
+                match copy {
+                    None => {}
+                    Some(None) => *entry = None,
+                    Some(Some(path)) => {
+                        if let Some(entry) = entry.as_mut() {
+                            entry.source = path;
+                        }
+                    }
+                }
+            }
+        }
+        Ok((users, filled))
     }
 
     /// Probe the root once per root. `Ok(false)` while it is disabled.
@@ -461,6 +600,7 @@ fn group(rows: Vec<sql::FolderEntryRow>) -> Vec<WantedUser> {
                 user_id: row.user_id.clone(),
                 name: row.display_name.clone(),
                 playlists: Vec::new(),
+                listed: false,
             });
         }
         let Some(user) = users.last_mut() else {
@@ -517,8 +657,12 @@ pub fn spawn_on(
     job: Arc<PlaylistFolderJob>,
     schedule: Schedule,
 ) -> Result<(), AlreadyRunning> {
-    supervisor.periodic_blocking(JOB_NAME, schedule, move |_| {
-        job.tick(false)
+    supervisor.periodic_blocking(JOB_NAME, schedule, move |ctx| {
+        let going = || {
+            ctx.heartbeat();
+            !ctx.token().is_cancelled()
+        };
+        job.tick_while(false, &going)
             .map(|_| Next::Continue)
             .map_err(|why| TickError::new(FAILED, why))
     })

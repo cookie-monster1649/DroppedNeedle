@@ -174,6 +174,8 @@ RUN --mount=type=cache,id=droppedneedle-sccache,target=/sccache,sharing=locked \
 # The lists cover what the scan accepts and plugins may spool: a format the
 # server should transcode is added here with a transcode in
 # server/scripts/e2e-container.sh.
+# Fork: the mjpeg parser and decoder only size a song's JPEG cover, so the
+# playlist folders' MP3 copies can carry an M4A's cover (never re-encoded).
 FROM debian:bookworm-slim AS ffmpeg
 
 ARG FFMPEG_VERSION=9.0.2
@@ -199,8 +201,8 @@ RUN curl -fsSL --retry 3 -o "ffmpeg-${FFMPEG_VERSION}.tar.xz" "https://ffmpeg.or
         --enable-libmp3lame --enable-libopus \
         --enable-protocol=file,pipe \
         --enable-demuxer=aac,flac,matroska,mov,mp3,ogg,wav \
-        --enable-parser=aac,flac,mpegaudio,opus,vorbis \
-        --enable-decoder=aac,adpcm_ima_wav,adpcm_ms,alac,flac,mp3,mp3float,opus,pcm_alaw,pcm_f32le,pcm_f64le,pcm_mulaw,pcm_s16le,pcm_s24le,pcm_s32le,pcm_u8,vorbis \
+        --enable-parser=aac,flac,mjpeg,mpegaudio,opus,vorbis \
+        --enable-decoder=aac,adpcm_ima_wav,adpcm_ms,alac,flac,mjpeg,mp3,mp3float,opus,pcm_alaw,pcm_f32le,pcm_f64le,pcm_mulaw,pcm_s16le,pcm_s24le,pcm_s32le,pcm_u8,vorbis \
         --enable-encoder=aac,flac,libmp3lame,libopus \
         --enable-muxer=flac,mp3,mpegts,ogg \
         --enable-filter=aformat,anull,aresample,atrim \

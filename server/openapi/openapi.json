@@ -81295,6 +81295,14 @@
         "type": "object",
         "description": "The folder each user's playlists are mirrored into as hardlinks to the\nlibrary files. An empty path turns it off.",
         "properties": {
+          "mp3_users": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "DroppedNeedle usernames whose folders hold only MP3s: every file\nthat is not MP3 is converted (320k) and the copy linked instead, and\neach playlist's order is kept in an M3U8 list, not numbered names, for\nplayers such as rekordbox and DJ gear.",
+            "default": []
+          },
           "nextcloud_users": {
             "type": "object",
             "description": "Optional explicit Nextcloud user per DroppedNeedle username, written\ninto the folders' `.users.json` for the host helper; it wins over\nmatching by email or SSO identity.",

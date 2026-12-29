@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use droppedneedle_kernel::db::{Db, DbError, Lane};
+use droppedneedle_kernel::jobs::playlist_folders::mp3 as tree_mp3;
 use droppedneedle_kernel::jobs::playlist_folders::tree;
 use droppedneedle_kernel::jobs::playlist_folders::{PlaylistFolderJob, Status, TickReport};
 use droppedneedle_kernel::runtime_config::secret_sections::TypedLibrary;
@@ -492,6 +493,7 @@ fn the_users_manifest_lists_folders_and_identities() {
         .save_blocking(PlaylistFolders {
             path: rig.root.display().to_string(),
             nextcloud_users: [("jj-monester".to_owned(), "jj.nc".to_owned())].into(),
+            ..PlaylistFolders::default()
         })
         .unwrap();
     job.tick(true).unwrap();
@@ -500,4 +502,153 @@ fn the_users_manifest_lists_folders_and_identities() {
     rig.sql("DELETE FROM catalog_playlists WHERE id = 'p1';");
     job.tick(true).unwrap();
     assert_eq!(read(), serde_json::json!([]));
+}
+
+/// A stand-in for ffmpeg: the copy names its source, and a source called
+/// `broken.flac` fails.
+fn fake_mp3(source: &Path, target: &Path) -> std::io::Result<()> {
+    if source.ends_with("broken.flac") {
+        return Err(std::io::Error::other("cannot decode"));
+    }
+    let audio = std::fs::read_to_string(source)?;
+    std::fs::write(target, format!("mp3 of {audio}"))
+}
+
+/// The cache's copies, by name.
+fn copies(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(root.join(tree_mp3::CACHE_DIR))
+        .unwrap()
+        .map(|item| item.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// An `mp3_users` member's folders hold only MP3s: a FLAC entry links its
+/// one MP3 copy, an MP3 entry still links the library, a copy that fails
+/// is a gap and is not retried, an upgraded library file gets a fresh copy
+/// and the stale one is removed, and taking the user off the list brings
+/// the library files back and empties the cache. Their files carry no
+/// number: the order is in `<playlist>.m3u8`, so a reorder rewrites only
+/// the list. Everyone else keeps plain numbered links.
+#[test]
+fn mp3_users_get_mp3_copies_only() {
+    let rig = Rig::new("pl-folders-mp3");
+    rig.sql("UPDATE auth_users SET username = 'jj-monester' WHERE id = 'u-jj';");
+    let flac = rig.track("t1", "Aurora", "Opener", "opener.flac");
+    let mp3 = rig.track("t2", "Aurora", "Second", "second.mp3");
+    rig.track("t3", "Aurora", "Broken", "broken.flac");
+    for (playlist, user) in [("p1", "u-jj"), ("p2", "u-admin")] {
+        rig.playlist(playlist, user, "Set");
+        rig.entry(playlist, 0, "Aurora", "Opener", Some("t1"));
+        rig.entry(playlist, 1, "Aurora", "Second", Some("t2"));
+        rig.entry(playlist, 2, "Aurora", "Broken", Some("t3"));
+    }
+    let save = |users: &[&str]| {
+        rig.config
+            .save_blocking(PlaylistFolders {
+                path: rig.root.display().to_string(),
+                mp3_users: users.iter().map(|name| (*name).to_owned()).collect(),
+                ..PlaylistFolders::default()
+            })
+            .unwrap();
+    };
+    save(&["jj-monester"]);
+    let job = rig.job().with_converter(fake_mp3);
+
+    let report = job.tick(true).unwrap();
+    assert_eq!((report.copies.made, report.copies.failed), (1, 1));
+    assert_eq!(
+        rig.tree(),
+        [
+            "JJ Monester/Set/Aurora - Opener.mp3",
+            "JJ Monester/Set/Aurora - Second.mp3",
+            "JJ Monester/Set/Set.m3u8",
+            "admin/Set/01 - Aurora - Opener.flac",
+            "admin/Set/02 - Aurora - Second.mp3",
+            "admin/Set/03 - Aurora - Broken.flac",
+        ]
+    );
+    let jj = rig.root.join("JJ Monester/Set");
+    let copy = rig
+        .root
+        .join(tree_mp3::CACHE_DIR)
+        .join(&copies(&rig.root)[0]);
+    assert!(same_file(&jj.join("Aurora - Opener.mp3"), &copy));
+    let list = || std::fs::read_to_string(jj.join("Set.m3u8")).unwrap();
+    assert_eq!(
+        list(),
+        "#EXTM3U\nAurora - Opener.mp3\nAurora - Second.mp3\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&copy).unwrap(),
+        "mp3 of audio of Opener"
+    );
+    assert!(same_file(&jj.join("Aurora - Second.mp3"), &mp3));
+    assert!(same_file(
+        &rig.root.join("admin/Set/01 - Aurora - Opener.flac"),
+        &flac
+    ));
+
+    let again = job.tick(true).unwrap();
+    assert_eq!(
+        again.copies,
+        tree_mp3::Filled::default(),
+        "no retry, nothing new"
+    );
+    assert!(nothing_changed(&again));
+
+    // A reorder rewrites the list only: every file keeps its name and inode.
+    let inode = std::fs::metadata(jj.join("Aurora - Opener.mp3"))
+        .unwrap()
+        .ino();
+    rig.sql(
+        "UPDATE catalog_playlist_tracks SET position = 9 WHERE id = 'p1-0'; \
+         UPDATE catalog_playlist_tracks SET position = 0 WHERE id = 'p1-1'; \
+         UPDATE catalog_playlist_tracks SET position = 1 WHERE id = 'p1-0';",
+    );
+    let report = job.tick(true).unwrap();
+    let mine = &report.changes["u-jj"];
+    assert_eq!(
+        (
+            mine.lists_written,
+            mine.linked,
+            mine.relinked,
+            mine.removed_files
+        ),
+        (1, 0, 0, 0)
+    );
+    assert_eq!(
+        list(),
+        "#EXTM3U\nAurora - Second.mp3\nAurora - Opener.mp3\n"
+    );
+    assert_eq!(
+        std::fs::metadata(jj.join("Aurora - Opener.mp3"))
+            .unwrap()
+            .ino(),
+        inode
+    );
+
+    // An upgrade: the library file changes, so its copy is made afresh and
+    // the stale one goes.
+    let before = copies(&rig.root);
+    std::fs::write(&flac, "better audio").unwrap();
+    rig.sql("UPDATE local_tracks SET file_size_bytes = 2 WHERE id = 't1';");
+    let report = job.tick(true).unwrap();
+    assert_eq!(report.copies.made, 1);
+    let after = copies(&rig.root);
+    assert_eq!(after.len(), 1);
+    assert_ne!(after, before);
+    assert_eq!(
+        std::fs::read_to_string(jj.join("Aurora - Opener.mp3")).unwrap(),
+        "mp3 of better audio"
+    );
+
+    // Off the list: numbered library links back, list and copies gone.
+    save(&[]);
+    job.tick(true).unwrap();
+    assert!(same_file(&jj.join("02 - Aurora - Opener.flac"), &flac));
+    assert!(!jj.join("Aurora - Opener.mp3").exists());
+    assert!(!jj.join("Set.m3u8").exists());
+    assert!(copies(&rig.root).is_empty());
 }

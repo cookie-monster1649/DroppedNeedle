@@ -6,6 +6,12 @@
 //! marker file naming its user or playlist id, so a rename follows the id
 //! and nothing without a marker is ever removed. Files are made under a
 //! temporary name and renamed into place. Nothing is ever copied.
+//!
+//! A user [`WantedUser::listed`] gets `Artist - Title.ext` names with no
+//! number, and each playlist's order in `<playlist>.m3u8` beside the files
+//! (plain file names, one per line, relative to the list). A reorder then
+//! rewrites only the list and renames no file, so DJ software that keeps
+//! cues by path (rekordbox) keeps them.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -36,6 +42,8 @@ pub struct WantedUser {
     pub name: String,
     /// Playlists in a stable order.
     pub playlists: Vec<WantedPlaylist>,
+    /// Files named without their place, the order kept in an M3U8 list.
+    pub listed: bool,
 }
 
 /// One playlist's wanted folder.
@@ -78,6 +86,8 @@ pub struct Changes {
     pub removed_dirs: u64,
     /// Folders renamed.
     pub renamed_dirs: u64,
+    /// M3U8 lists written.
+    pub lists_written: u64,
     /// Entries whose library file is not there.
     pub missing_sources: u64,
     /// Operations that failed (logged).
@@ -93,6 +103,7 @@ impl Changes {
             + self.created_dirs
             + self.removed_dirs
             + self.renamed_dirs
+            + self.lists_written
             > 0
     }
 }
@@ -220,8 +231,9 @@ pub fn dedupe(names: &[String], taken: &HashSet<String>, keep_extension: bool) -
 }
 
 /// The file names of one playlist: `NN - Artist - Title.ext`, NN its place
-/// in the playlist (at least two digits), only for entries with a file.
-pub fn file_names(entries: &[Option<WantedEntry>]) -> Vec<(String, PathBuf)> {
+/// in the playlist (at least two digits), or `Artist - Title.ext` when
+/// not `numbered`; only for entries with a file.
+pub fn file_names(entries: &[Option<WantedEntry>], numbered: bool) -> Vec<(String, PathBuf)> {
     let width = entries.len().to_string().len().max(2);
     let mut names = Vec::new();
     let mut sources = Vec::new();
@@ -235,8 +247,13 @@ pub fn file_names(entries: &[Option<WantedEntry>]) -> Vec<(String, PathBuf)> {
             .filter(|ext| !ext.is_empty())
             .map(|ext| format!(".{ext}"))
             .unwrap_or_default();
+        let named = format!("{} - {}", entry.artist, entry.title);
         let stem = sanitise(
-            &format!("{:0width$} - {} - {}", at + 1, entry.artist, entry.title),
+            &if numbered {
+                format!("{:0width$} - {named}", at + 1)
+            } else {
+                named
+            },
             &format!("{:0width$}", at + 1),
             MAX_NAME_BYTES - ext.len(),
         );
@@ -379,8 +396,41 @@ fn place_dirs(
     Ok(placed)
 }
 
-/// Bring one playlist folder's links in line with `files`.
-fn place_files(dir: &Path, files: &[(String, PathBuf)], changes: &mut Changes) -> io::Result<()> {
+/// The M3U8 list's name for a playlist.
+pub fn list_name(playlist: &str) -> String {
+    format!(
+        "{}.m3u8",
+        sanitise(playlist, "Playlist", MAX_NAME_BYTES - 5)
+    )
+}
+
+/// Write `files`' names in order as the M3U8 list `name` in `dir`, via a
+/// temporary name, only when its bytes change. Returns whether it was
+/// written.
+fn write_list(dir: &Path, name: &str, files: &[(String, PathBuf)]) -> io::Result<bool> {
+    let mut text = String::from("#EXTM3U\n");
+    for (file, _) in files {
+        text.push_str(file);
+        text.push('\n');
+    }
+    let path = dir.join(name);
+    if fs::read(&path).is_ok_and(|old| old == text.as_bytes()) {
+        return Ok(false);
+    }
+    let temp = dir.join(format!("{TEMP_PREFIX}{name}"));
+    fs::write(&temp, text)?;
+    fs::rename(&temp, &path)?;
+    Ok(true)
+}
+
+/// Bring one playlist folder's links in line with `files`, leaving the
+/// file named `list` alone.
+fn place_files(
+    dir: &Path,
+    files: &[(String, PathBuf)],
+    list: Option<&str>,
+    changes: &mut Changes,
+) -> io::Result<()> {
     let wanted: HashMap<&str, &Path> = files
         .iter()
         .map(|(name, source)| (name.as_str(), source.as_path()))
@@ -392,7 +442,7 @@ fn place_files(dir: &Path, files: &[(String, PathBuf)], changes: &mut Changes) -
             let _ = fs::remove_file(item.path());
             continue;
         }
-        if name.starts_with('.') || !item.file_type()?.is_file() {
+        if name.starts_with('.') || !item.file_type()?.is_file() || list == Some(name.as_str()) {
             continue;
         }
         if !wanted.contains_key(name.as_str()) {
@@ -506,9 +556,17 @@ pub fn reconcile(
                         let Some(path) = dirs.get(&playlist.playlist_id) else {
                             continue;
                         };
-                        if let Err(error) =
-                            place_files(path, &file_names(&playlist.entries), &mut changes)
-                        {
+                        let files = file_names(&playlist.entries, !user.listed);
+                        let list = user.listed.then(|| list_name(&playlist.name));
+                        let placed = place_files(path, &files, list.as_deref(), &mut changes)
+                            .and_then(|()| match &list {
+                                Some(list) => write_list(path, list, &files),
+                                None => Ok(false),
+                            });
+                        if let Ok(true) = placed {
+                            changes.lists_written += 1;
+                        }
+                        if let Err(error) = placed {
                             tracing::warn!(%error, dir = %path.display(), "playlist folders: playlist failed");
                             changes.failures += 1;
                         }

@@ -27632,6 +27632,14 @@ export interface components {
          */
         PlaylistFolders: {
             /**
+             * @description DroppedNeedle usernames whose folders hold only MP3s: every file
+             *     that is not MP3 is converted (320k) and the copy linked instead, and
+             *     each playlist's order is kept in an M3U8 list, not numbered names, for
+             *     players such as rekordbox and DJ gear.
+             * @default []
+             */
+            mp3_users: string[];
+            /**
              * @description Optional explicit Nextcloud user per DroppedNeedle username, written
              *     into the folders' `.users.json` for the host helper; it wins over
              *     matching by email or SSO identity.
