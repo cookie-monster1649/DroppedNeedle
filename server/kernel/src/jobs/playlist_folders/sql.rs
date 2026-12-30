@@ -1,8 +1,12 @@
 //! Fork: the statements of the live playlist folders loop.
 
 crate::sql! {
-    /// Every owned playlist with its owner and entries in order, each entry
-    /// with its indexed local file when it has one.
+    /// Every playlist a person keeps themselves, with its owner and entries
+    /// in order, each entry with its indexed local file when it has one.
+    /// Lists the app writes for them are left out: the Weekly Mix
+    /// (`personal-mix:`), the lists on rotation (Added recently, Never
+    /// played, ...) and the lists Discover keeps (`discover-list:`, the
+    /// Daily Mixes named "Artist and more").
     pub(super) FOLDER_ENTRIES = "SELECT p.user_id AS user_id, u.display_name AS display_name, \
         p.id AS playlist_id, p.name AS playlist_name, pt.position AS position, \
         COALESCE(t.artist_name, pt.artist_name) AS artist_name, \
@@ -11,6 +15,9 @@ crate::sql! {
         FROM catalog_playlists p JOIN auth_users u ON u.id = p.user_id \
         LEFT JOIN catalog_playlist_tracks pt ON pt.playlist_id = p.id \
         LEFT JOIN local_tracks t ON t.id = pt.library_file_id AND t.availability = 'indexed' \
+        WHERE substr(COALESCE(p.source_ref, ''), 1, 13) <> 'personal-mix:' \
+        AND substr(COALESCE(p.source_ref, ''), 1, 14) <> 'discover-list:' \
+        AND NOT EXISTS (SELECT 1 FROM catalog_rotation_lists rl WHERE rl.playlist_id = p.id) \
         ORDER BY p.user_id, p.name, p.id, pt.position";
     /// One indexed library file a playlist links, for the link probe
     /// (reached by key; CROSS JOIN keeps the entries first).

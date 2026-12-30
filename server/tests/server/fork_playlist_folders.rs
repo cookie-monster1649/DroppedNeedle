@@ -770,3 +770,54 @@ fn listed_numbers_last() {
     assert_eq!(files(), before);
     assert!(set.join(tree::ORDER_FILE).exists());
 }
+
+#[test]
+fn only_lists_people_keep_get_folders() {
+    let rig = Rig::new("pl-folders-own-lists");
+    rig.track("t1", "Aurora", "Opener", "opener.mp3");
+    // Their own list, a Spotify copy and Liked Songs are theirs.
+    rig.playlist("own", "u-jj", "Road Trip");
+    rig.playlist("spot", "u-jj", "From Spotify");
+    rig.playlist("liked", "u-jj", "Liked Songs");
+    rig.sql(
+        "UPDATE catalog_playlists SET source_ref = 'spotify:playlist:abc' WHERE id = 'spot'; \
+         UPDATE catalog_playlists SET source_ref = 'spotify:liked' WHERE id = 'liked';",
+    );
+    // The app writes these for them.
+    rig.playlist("mix", "u-jj", "Your Weekly Mix");
+    rig.playlist("daily", "u-jj", "Aurora and more");
+    rig.playlist("rot", "u-jj", "Added recently");
+    rig.sql(
+        "UPDATE catalog_playlists SET source_ref = 'personal-mix:u-jj' WHERE id = 'mix'; \
+         UPDATE catalog_playlists SET source_ref = 'discover-list:mix:1' WHERE id = 'daily'; \
+         INSERT INTO catalog_rotation_lists (user_id, idea, playlist_id) \
+         VALUES ('u-jj', 'added_recently', 'rot');",
+    );
+    for list in ["own", "spot", "liked", "mix", "daily", "rot"] {
+        rig.entry(list, 0, "Aurora", "Opener", Some("t1"));
+    }
+    let job = rig.job();
+    job.tick(true).unwrap();
+    assert_eq!(
+        rig.tree(),
+        vec![
+            "JJ Monester/From Spotify/01 - Aurora - Opener.mp3",
+            "JJ Monester/Liked Songs/01 - Aurora - Opener.mp3",
+            "JJ Monester/Road Trip/01 - Aurora - Opener.mp3",
+        ]
+    );
+
+    // A folder made before a list was the app's goes on the next pass.
+    rig.sql(
+        "INSERT INTO catalog_rotation_lists (user_id, idea, playlist_id) \
+         VALUES ('u-jj', 'lossless', 'own');",
+    );
+    job.tick(true).unwrap();
+    assert_eq!(
+        rig.tree(),
+        vec![
+            "JJ Monester/From Spotify/01 - Aurora - Opener.mp3",
+            "JJ Monester/Liked Songs/01 - Aurora - Opener.mp3",
+        ]
+    );
+}
