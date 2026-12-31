@@ -9,6 +9,25 @@ import { fakeApi, type FakeRoutes, type RouteData } from '$lib/test/api';
 import { signInAs } from '$lib/test/fixtures';
 import { renderWithQuery } from '$lib/test/render';
 
+// Fork: each song's row status reads through its own helper; nothing is missing here.
+vi.mock('$lib/api/playlists', async (importOriginal) => ({
+	...(await importOriginal<typeof import('$lib/api/playlists')>()),
+	requestMissingTracks: vi.fn(),
+	fetchPlaylistRows: vi.fn(() => Promise.resolve(new Map()))
+}));
+
+// Fork: the Spotify import status the page waits on, set per test before render.
+const importStatus = {
+	data: { state: 'none' } as { state: string; message?: string },
+	refetch: vi.fn(() => Promise.resolve({ data: importStatus.data }))
+};
+const mockReimport = vi.fn();
+vi.mock('$lib/features/playlists/queries/spotify.svelte', () => ({
+	IMPORT_POLL_MS: 10,
+	getSpotifyImportStatusQuery: () => importStatus,
+	createImportSpotifyPlaylistMutation: () => ({ mutateAsync: mockReimport, isPending: false })
+}));
+
 const mockPlayQueue = vi.fn();
 const mockAddToQueue = vi.fn();
 const mockPlayNext = vi.fn();
@@ -97,9 +116,6 @@ function servePlaylist(detail: PlaylistDetailV3, overrides: FakeRoutes = {}) {
 			import: null,
 			track_request_job: null
 		} as unknown as RouteData<'GET /api/v3/playlists/{playlist_id}/request-state'>,
-		'GET /api/v3/playlists/{playlist_id}/sync': {
-			configured: false
-		} as unknown as RouteData<'GET /api/v3/playlists/{playlist_id}/sync'>,
 		'GET /api/v3/me/shares': {
 			can_share: false,
 			shares: []
@@ -126,6 +142,9 @@ describe('Playlist detail page', () => {
 		mockAddToQueue.mockReset();
 		mockPlayNext.mockReset();
 		mockGoto.mockReset();
+		importStatus.data = { state: 'none' };
+		mockReimport.mockReset();
+		mockReimport.mockResolvedValue({ playlist_id: 'pl-1' });
 		try {
 			localStorage.clear();
 		} catch {
@@ -422,5 +441,43 @@ describe('Playlist detail page', () => {
 		await expect.element(sourcePickerButton).toBeVisible();
 		await sourcePickerButton.click();
 		await expect.element(page.getByRole('button', { name: 'Jellyfin' })).toBeVisible();
+	});
+
+	it('waits on a running Spotify import with a loading state, not an empty list', async () => {
+		servePlaylist(makePlaylist({ source_ref: 'spotify:abc123', track_count: 0, tracks: [] }));
+		importStatus.data = { state: 'running' };
+		await renderDetail('pl-1');
+
+		await expect.element(page.getByText('Fetching tracklist from Spotify…')).toBeVisible();
+		await expect.element(page.getByText(/not in your library/)).not.toBeInTheDocument();
+		await expect.element(page.getByText(/Couldn't fetch the tracklist/)).not.toBeInTheDocument();
+	});
+
+	it('shows a failed import with its reason and a retry that imports again', async () => {
+		servePlaylist(makePlaylist({ source_ref: 'spotify:abc123', track_count: 0, tracks: [] }));
+		importStatus.data = { state: 'failed', message: 'Failed to fetch playlist from Spotify' };
+		await renderDetail('pl-1');
+
+		await expect
+			.element(page.getByText(/Couldn't fetch the tracklist from Spotify: Failed to fetch/))
+			.toBeVisible();
+		await expect
+			.element(page.getByText('Fetching tracklist from Spotify…'))
+			.not.toBeInTheDocument();
+		await page.getByRole('button', { name: 'Retry' }).click();
+		await vi.waitFor(() =>
+			expect(mockReimport).toHaveBeenCalledWith({ id: 'abc123', name: 'My Playlist' })
+		);
+	});
+
+	it('shows the tracklist once the import is done', async () => {
+		servePlaylist(makePlaylist({ source_ref: 'spotify:abc123' }));
+		importStatus.data = { state: 'done' };
+		await renderDetail('pl-1');
+
+		await expect.element(page.getByText('First Track')).toBeVisible();
+		await expect
+			.element(page.getByText('Fetching tracklist from Spotify…'))
+			.not.toBeInTheDocument();
 	});
 });

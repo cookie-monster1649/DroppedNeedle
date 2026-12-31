@@ -194,6 +194,7 @@ async fn album_genre_override_clears_track_overrides_and_undoes_cleanly() {
                         absolute_position: (i + 1) as u32,
                         length_ms: t.duration_secs.map(|s| s * 1000),
                         isrcs: vec![],
+                        links: Vec::new(),
                         genres: vec![],
                     })
                     .collect(),
@@ -1248,6 +1249,7 @@ async fn album_genre_editor_reads_cache_only_and_fetches_on_demand() {
                         absolute_position: (i + 1) as u32,
                         length_ms: t.duration_secs.map(|s| s * 1000),
                         isrcs: vec![],
+                        links: Vec::new(),
                         genres: vec![],
                     })
                     .collect(),

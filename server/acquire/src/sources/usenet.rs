@@ -11,6 +11,7 @@ use super::{
     automatic_blocklist, blocklist, check_before_enqueue, resolve_target, task_row, tried_releases,
     usenet_error,
 };
+use crate::dispatch::DispatchOrigin;
 use crate::downloads::journal::Journal;
 use crate::downloads::plan::ExpectedTrack;
 use crate::downloads::quarantine::{Blocklist, QUARANTINE_TTL_SECONDS, QuarantineReason};
@@ -385,12 +386,14 @@ impl UsenetSource {
             !automatic.blocks(&identity) && !tried.contains(&identity)
         };
         let mut pacing = Pacing::default();
+        // Fork: an upgrade is judged against the capped recipe and band.
+        let policy = self.policy.for_task(task.origin == DispatchOrigin::Upgrade);
         let mut album_hits = if let Some(search) = prefetched_albums {
-            partition_candidates(search, &self.policy, &IndexerQuery::Album(&target), &target)
+            partition_candidates(search, &policy, &IndexerQuery::Album(&target), &target)
         } else if target.has_album() {
             let query = IndexerQuery::Album(&target);
             let search = self.listed(&query, RequestPriority::BackgroundSync).await;
-            partition_candidates(search, &self.policy, &query, &target)
+            partition_candidates(search, &policy, &query, &target)
         } else {
             UsenetCandidates {
                 allowed: Vec::new(),
@@ -428,7 +431,7 @@ impl UsenetSource {
                 duration_seconds: track.duration_seconds,
             };
             let search = self.listed(&query, RequestPriority::BackgroundSync).await;
-            let track_hits = partition_candidates(search, &self.policy, &query, &target);
+            let track_hits = partition_candidates(search, &policy, &query, &target);
             album_hits.complete &= track_hits.complete;
             album_hits.refused.extend(track_hits.refused);
             album_hits.not_upgrade.extend(track_hits.not_upgrade);

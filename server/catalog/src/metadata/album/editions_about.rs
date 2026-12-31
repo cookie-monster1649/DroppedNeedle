@@ -760,6 +760,7 @@ pub(super) fn edition_facts_from_summary(
             .map(String::as_str)
             .collect(),
         types: Vec::new(),
+        uncommon_track_count: false,
     }
 }
 
@@ -779,6 +780,7 @@ pub(super) fn edition_facts_from_item(
             .map(String::as_str)
             .collect(),
         types: Vec::new(),
+        uncommon_track_count: false,
     }
 }
 

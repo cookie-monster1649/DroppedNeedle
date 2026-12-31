@@ -47,6 +47,20 @@ pub enum ImageFetch {
     Failed,
 }
 
+/// Fork: download one image by URL behind a trait, so stand-in covers
+/// (`source_covers`) can be tested with a fake.
+pub trait RemoteImages: Send + Sync {
+    /// Fetch `url` at `priority`. Only https URLs on the allowed image
+    /// hosts are fetched.
+    fn fetch<'a>(&'a self, url: &'a str, priority: RequestPriority) -> BoxFuture<'a, ImageFetch>;
+}
+
+impl RemoteImages for ImageClient {
+    fn fetch<'a>(&'a self, url: &'a str, priority: RequestPriority) -> BoxFuture<'a, ImageFetch> {
+        Box::pin(fetch_image(self, url, priority))
+    }
+}
+
 /// Download one artist image or AudioDB thumbnail by URL at `priority`.
 /// Only https URLs on the allowed image hosts are fetched.
 pub(crate) async fn fetch_image(

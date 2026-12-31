@@ -311,6 +311,15 @@ mod tests {
             release: Arc::clone(&release),
         });
         let limiter = Arc::new(RateLimiter::new(RatePolicy::new(100.0, 100)));
+        // Fork: the Deezer leg is only asked when iTunes misses; here it
+        // never does, so it shares the wire.
+        let deezer = Executor::new(
+            &droppedneedle_providers::preview::DEEZER_SPEC,
+            Arc::clone(&limiter),
+            Arc::clone(&wire) as _,
+            Arc::new(ServiceHealth::default()),
+            Arc::new(SystemClock),
+        );
         let executor = Executor::new(
             &itunes::SPEC,
             limiter,
@@ -318,10 +327,11 @@ mod tests {
             Arc::new(ServiceHealth::default()),
             Arc::new(SystemClock),
         );
-        let previews = Arc::new(LivePreviews::new(PreviewClient::new(ITunesClient::new(
-            executor,
-            "https://itunes.example.test/search",
-        ))));
+        let previews = Arc::new(LivePreviews::new(PreviewClient::new(
+            ITunesClient::new(executor, "https://itunes.example.test/search"),
+            deezer,
+            "https://deezer.example.test",
+        )));
 
         let p1 = Arc::clone(&previews);
         let first = tokio::spawn(async move { p1.track_preview("Radiohead", "Creep").await });

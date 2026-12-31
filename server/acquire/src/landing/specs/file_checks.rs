@@ -578,7 +578,13 @@ impl ImportSpec for RecipeListed {
             if !names_format(recipe, format) {
                 return Verdict::hold(
                     Reason::FormatNotListed,
-                    format!("{} isn't in your quality settings", format.to_uppercase()),
+                    crate::landing::quality_words::not_listed_sentence(
+                        recipe,
+                        format,
+                        file.header.bitrate_kbps,
+                        file.header.bit_depth,
+                        file.header.sample_rate,
+                    ),
                 );
             }
             let fit = recipe_fit(
@@ -595,9 +601,12 @@ impl ImportSpec for RecipeListed {
             if fit == RecipeFit::Outside {
                 return Verdict::hold(
                     Reason::FormatNotListed,
-                    format!(
-                        "{} at this quality isn't in your quality settings",
-                        format.to_uppercase()
+                    crate::landing::quality_words::not_listed_sentence(
+                        recipe,
+                        format,
+                        file.header.bitrate_kbps,
+                        file.header.bit_depth,
+                        file.header.sample_rate,
                     ),
                 );
             }

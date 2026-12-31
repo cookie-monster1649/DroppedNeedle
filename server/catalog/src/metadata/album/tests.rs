@@ -73,6 +73,7 @@ mod cases {
             acoustid: unused.clone(),
             discogs: unused.clone(),
             itunes: unused.clone(),
+            deezer: unused.clone(),
             lrclib: unused.clone(),
             wikidata: unused.clone(),
             wikipedia: "http://127.0.0.1:1/{lang}".to_owned(),

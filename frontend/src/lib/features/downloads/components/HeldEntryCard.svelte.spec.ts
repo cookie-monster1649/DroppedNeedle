@@ -53,6 +53,7 @@ const leftover: HeldEntry = {
 	expires_at: null,
 	is_loose_unit: false,
 	bulk_importable: false,
+	reasons: [],
 	files: [file(1), file(2)]
 };
 
@@ -116,6 +117,7 @@ describe('held file evidence copy', () => {
 			recording_mbid: null,
 			drop_item_id: null,
 			artist_name: 'The Jimi Hendrix Experience',
+			reasons: [],
 			album_title: 'Electric Ladyland',
 			created_at: 1,
 			expires_at: null,
@@ -276,6 +278,7 @@ describe('held file audio format and quality specs', () => {
 			bulk_importable: files.some(
 				(f) => f.actions.includes('import') || f.actions.includes('use_this_file')
 			),
+			reasons: [],
 			files
 		};
 	}
@@ -738,5 +741,46 @@ describe('the owner label on a held entry', () => {
 		const member = await renderWithQuery(HeldEntryCard, { entry: other });
 		await expect.element(page.getByText('For Bob', { exact: false })).not.toBeInTheDocument();
 		member.unmount();
+	});
+});
+describe('fork: reasons said for the whole entry', () => {
+	it('shows the server summary with its action, and no track number for an unpaired file', async () => {
+		fakeApi({});
+		const mixed: HeldEntry = {
+			...leftover,
+			id: 480,
+			origin: 'download',
+			artist_name: 'Jack Johnson',
+			album_title: 'On and On',
+			reasons: [
+				{
+					reason: 'weak_match',
+					count: 2,
+					text: 'These files don’t line up with On and On by Jack Johnson. Their tags name: John Mayer (2).',
+					action: 'Listen, then Import the files that really are On and On.'
+				}
+			],
+			files: [
+				{
+					...file(1),
+					reason: 'weak_match',
+					track_number: 4,
+					track_title: 'Your Body Is a Wonderland'
+				},
+				{ ...file(2), reason: 'weak_match', track_number: 8, track_title: 'Daughters' }
+			]
+		};
+		await renderWithQuery(HeldEntryCard, { entry: mixed });
+		await expect
+			.element(page.getByText('Their tags name: John Mayer (2).', { exact: false }))
+			.toBeVisible();
+		await expect
+			.element(page.getByText('Listen, then Import the files that really are On and On.'))
+			.toBeVisible();
+		await page.getByRole('button', { name: 'Show 2 files' }).click();
+		await expect
+			.element(page.getByText('Your Body Is a Wonderland', { exact: true }))
+			.toBeVisible();
+		await expect.element(page.getByText('4. Your Body Is a Wonderland')).not.toBeInTheDocument();
 	});
 });

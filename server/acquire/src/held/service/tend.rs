@@ -1,5 +1,6 @@
 //! Held-list background recovery, tending, retry/expiry loops, and shared helpers.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,6 +27,12 @@ const PRUNE_BATCH: i64 = 200;
 
 /// Entries one pass retries at most; the rest wait for the next.
 const RETRY_BATCH: i64 = 20;
+/// Fork: held wants checked against their ask per pass. A file that
+/// does not agree stays unpaired, so a small batch would check the same
+/// first entries forever.
+const UNPAIRED_BATCH: i64 = 500;
+/// Fork: weak album matches the app tries by itself per pass.
+const WEAK_BATCH: i64 = 20;
 
 impl HeldService {
     /// Startup, before any action can run: remember the entries an action
@@ -95,7 +102,11 @@ impl HeldService {
         self.finish_cut_off().await;
         let expired = self.expire_due().await;
         self.forget_vanished().await;
+        self.discard_superseded().await;
+        self.pair_wants().await;
         self.retry_due().await;
+        self.match_weak_albums().await;
+        self.match_no_release_albums().await;
         expired
     }
 
@@ -189,6 +200,398 @@ impl HeldService {
                 }
             }
         }
+    }
+
+    /// Fork: album downloads held as weak matches are matched by the app
+    /// itself, as a person's Match would match them to the requested
+    /// album, keeping only the best copy of each track and only when the
+    /// match is clear (`clear_album_match`). Each entry is tried once per
+    /// set of held files.
+    async fn match_weak_albums(&self) {
+        let entries = match self
+            .read("held.weak_albums", |rows| rows.weak_albums(WEAK_BATCH))
+            .await
+        {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(%error, "held weak albums unreadable");
+                return;
+            }
+        };
+        self.match_albums_by_itself(entries, false).await;
+    }
+
+    /// Fork: stand-in album downloads held because the landing found no
+    /// release to check them against (the stand-in's Deezer tracklist was
+    /// not offered then) are scored against it now, and imported only on a
+    /// clear match (`clear_album_match`). Each entry is tried once per set
+    /// of held files.
+    async fn match_no_release_albums(&self) {
+        let entries = match self
+            .read("held.no_release_albums", |rows| {
+                rows.no_release_albums(WEAK_BATCH)
+            })
+            .await
+        {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(%error, "held no-release albums unreadable");
+                return;
+            }
+        };
+        self.match_albums_by_itself(entries, true).await;
+    }
+
+    /// Match each entry to its own album as a person's Match would, by
+    /// itself. `unscored` entries' files were never scored against a
+    /// release; the others are only worth scoring again with copies to
+    /// set aside.
+    async fn match_albums_by_itself(
+        &self,
+        entries: Vec<(i64, Option<String>, i64)>,
+        unscored: bool,
+    ) {
+        for (entry_id, owner, files) in entries {
+            {
+                let mut tried = self.weak_tried.lock().unwrap_or_else(|p| p.into_inner());
+                if tried.get(&entry_id) == Some(&files) {
+                    continue;
+                }
+                tried.insert(entry_id, files);
+            }
+            let viewer = Viewer {
+                user_id: owner.clone().unwrap_or_default(),
+                admin: owner.is_none(),
+            };
+            let entry = match self.claim(&viewer, entry_id).await {
+                Ok(entry) => entry,
+                Err(_) => {
+                    self.forget_weak(entry_id);
+                    continue;
+                }
+            };
+            let result = match entry.release_group_mbid.clone() {
+                Some(_) if !unscored && !holds_copies(&entry.files) => Ok(Acted::default()),
+                Some(group) => {
+                    let held: Vec<HeldFile> = entry.files.clone();
+                    let mode = if unscored {
+                        AutoMatch::Unscored
+                    } else {
+                        AutoMatch::Copies
+                    };
+                    self.match_download(
+                        &entry,
+                        held,
+                        &group.to_ascii_lowercase(),
+                        None,
+                        false,
+                        Some(mode),
+                    )
+                    .await
+                }
+                None => Ok(Acted::default()),
+            };
+            self.release(entry_id).await;
+            match result {
+                Ok(acted) => {
+                    tracing::info!(
+                        entry_id,
+                        imported = acted.imported,
+                        owned = acted.owned,
+                        "held album matched by itself"
+                    );
+                }
+                Err(HeldError::Busy(_) | HeldError::Unavailable(_)) => self.forget_weak(entry_id),
+                Err(error) => {
+                    tracing::info!(entry_id, %error, "held album still waits for a person");
+                }
+            }
+        }
+    }
+
+    fn forget_weak(&self, entry_id: i64) {
+        self.weak_tried
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&entry_id);
+    }
+
+    /// Fork: discard the held copies a download's own task has since made
+    /// redundant: another copy of the same request imported everything it
+    /// asked for. Only copies in the app's held folder go; a copy that
+    /// could not be removed stays listed, and the next prune tries again.
+    async fn discard_superseded(&self) -> usize {
+        let claim = match self
+            .write("held.superseded_claim", |rows, _| {
+                Ok(rows.claim_superseded(PRUNE_BATCH)?)
+            })
+            .await
+        {
+            Ok(claim) => claim,
+            Err(error) => {
+                tracing::warn!(%error, "superseded held copies not claimed");
+                return 0;
+            }
+        };
+        if claim.claimed.is_empty() {
+            return 0;
+        }
+        let mut gone: Vec<i64> = Vec::with_capacity(claim.files.len());
+        for (file, _, path) in &claim.files {
+            if crate::held::remove_copy(&self.folders.held, path).await {
+                gone.push(*file);
+            }
+        }
+        let now = self.now();
+        let (entries, removed) = (claim.claimed.clone(), gone.len());
+        let finished = self
+            .write("held.superseded", move |rows, _| {
+                for file in &gone {
+                    rows.resolve_claimed(*file, FileState::Discarded, now)?;
+                }
+                for entry in &entries {
+                    rows.release(*entry, now)?;
+                }
+                Ok(())
+            })
+            .await;
+        match finished {
+            Ok(()) => {
+                tracing::info!(
+                    entries = claim.claimed.len(),
+                    files = removed,
+                    "held copies discarded: their request imported another copy in full"
+                );
+                removed
+            }
+            Err(error) => {
+                tracing::warn!(%error, "superseded held copies not finished; a restart finishes them");
+                for entry in claim.claimed {
+                    self.remember_cut_off(entry);
+                }
+                0
+            }
+        }
+    }
+
+    /// Fork: check a want's files nothing paired yet (held before the
+    /// landing compared them with the ask) against the ask, as the landing
+    /// now does (`landing::want::agrees`): the provider's title, artist and
+    /// length. A file that agrees is paired to the ask, and the retry
+    /// below files it; one that does not stays for a person.
+    async fn pair_wants(&self) {
+        let entries = match self
+            .read("held.unpaired_wants", |rows| {
+                rows.unpaired_wants(UNPAIRED_BATCH)
+            })
+            .await
+        {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(%error, "held wants to check unreadable");
+                return;
+            }
+        };
+        for entry_id in entries {
+            let Ok(Some(entry)) = self
+                .read("held.want_entry", move |rows| rows.entry(entry_id))
+                .await
+            else {
+                continue;
+            };
+            let Some(key) = entry.recording_mbid.clone() else {
+                continue;
+            };
+            // One song is one file: an entry with a paired copy already
+            // waits for nothing more. Fork: a recording id a file's own tag
+            // carried (a Deezer or Spotify id, as some rippers write) pairs
+            // it with nothing; only a release track or the ask does.
+            if entry.files.iter().any(paired_for_want) {
+                continue;
+            }
+            for file in entry
+                .files
+                .iter()
+                .filter(|file| file.reason == Reason::NoRelease && !paired_for_want(file))
+            {
+                let Ok((_, Some(mut target))) = self.task_target(file).await else {
+                    continue;
+                };
+                // A task made before plans kept the asked length: read it
+                // from the want's request row.
+                if target.want_seconds.is_none() {
+                    let asked = key.clone();
+                    target.want_seconds = self
+                        .journal
+                        .read("held.want_duration", move |store| {
+                            store.want_duration(&asked)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                }
+                if crate::landing::want::want_key(&target) != Some(key.as_str()) {
+                    continue;
+                }
+                let Ok(Some(path)) = self.on_disk(&entry, file).await else {
+                    continue;
+                };
+                let Some(landed) = probe_held(&path).await else {
+                    continue;
+                };
+                let heard = if crate::landing::want::agrees(&target, &landed) {
+                    None
+                } else {
+                    match self.heard_as_ask(file.id, &target, &landed).await {
+                        Some(heard) => Some(heard),
+                        None => {
+                            // Fork: AcoustID answered and did not hear the
+                            // ask, and the tags name plainly another song:
+                            // nothing for a person; the copy goes and the
+                            // download tries its next source.
+                            let answered = self
+                                .heard_asked
+                                .lock()
+                                .map(|set| set.contains(&file.id))
+                                .unwrap_or(false);
+                            if answered
+                                && let Some(why) =
+                                    crate::landing::want::plainly_other(&target, &landed)
+                            {
+                                let viewer = Viewer {
+                                    user_id: entry.user_id.clone().unwrap_or_default(),
+                                    admin: entry.user_id.is_none(),
+                                };
+                                match self.discard(&viewer, entry_id, Some(vec![file.id])).await {
+                                    Ok(_) => tracing::info!(
+                                        entry_id,
+                                        file_id = file.id,
+                                        why,
+                                        "held want file discarded: plainly another song"
+                                    ),
+                                    Err(error) => tracing::warn!(
+                                        entry_id,
+                                        file_id = file.id,
+                                        %error,
+                                        "held want file not discarded"
+                                    ),
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                };
+                // Fork: a file AcoustID placed on a MusicBrainz release
+                // files onto it, as a track of that album.
+                let pairing = heard.unwrap_or_else(|| Pairing {
+                    recording_mbid: Some(key.clone()),
+                    track_number: Some(1),
+                    disc_number: Some(1),
+                    track_title: target.track_title.clone(),
+                    expected_duration_seconds: target.want_seconds,
+                    ..Pairing::default()
+                });
+                let file_id = file.id;
+                match self
+                    .write("held.pair_want", move |rows, _| {
+                        Ok(rows.pair(file_id, &pairing)?)
+                    })
+                    .await
+                {
+                    Ok(()) => {
+                        tracing::info!(entry_id, file_id, "held want file agrees with the ask");
+                        break;
+                    }
+                    Err(error) => {
+                        tracing::warn!(entry_id, file_id, %error, "held want file not paired")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fork: whether AcoustID hears the asked song in a held want file:
+    /// the recordings heard in it are looked up on the releases it is
+    /// heard on, and one whose title and artists agree with the ask
+    /// (`landing::want::heard_agrees`) pairs it. Each file is asked once
+    /// per service (`heard_asked`).
+    async fn heard_as_ask(
+        &self,
+        file_id: i64,
+        target: &crate::landing::specs::Target,
+        landed: &LandedFile,
+    ) -> Option<Pairing> {
+        let asked = &self.heard_asked;
+        if !asked
+            .lock()
+            .map(|mut set| set.insert(file_id))
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let library = self.library();
+        let files = vec![("0".to_owned(), landed.path.clone())];
+        let priority = RequestPriority::BackgroundSync;
+        let Ok(recordings) = library.fingerprints(files.clone(), priority).await else {
+            // AcoustID unreachable: ask again on a later pass.
+            if let Ok(mut set) = asked.lock() {
+                set.remove(&file_id);
+            }
+            return None;
+        };
+        let heard: HashSet<String> = recordings
+            .values()
+            .flatten()
+            .map(|id| id.to_ascii_lowercase())
+            .collect();
+        if heard.is_empty() {
+            return None;
+        }
+        let Ok(releases) = library.fingerprint_releases(files, priority).await else {
+            return None;
+        };
+        let mut ids: Vec<String> = releases.values().flatten().cloned().collect();
+        ids.dedup();
+        for id in ids.into_iter().take(5) {
+            let Ok(Some(release)) = library.release(&id, priority).await else {
+                continue;
+            };
+            for track in &release.tracks {
+                if !heard.contains(&track.recording_id.to_ascii_lowercase()) {
+                    continue;
+                }
+                let credits = if track.artists.is_empty() {
+                    &release.artists
+                } else {
+                    &track.artists
+                };
+                let names: Vec<String> = credits.iter().map(|artist| artist.name.clone()).collect();
+                if crate::landing::want::heard_agrees(
+                    target,
+                    &track.title,
+                    &names,
+                    landed.header.duration_seconds,
+                ) {
+                    tracing::info!(
+                        file_id,
+                        heard_title = %track.title,
+                        heard_artist = %names.join(", "),
+                        "held want file: AcoustID hears the asked song"
+                    );
+                    return Some(Pairing {
+                        release_mbid: Some(release.id.clone()),
+                        release_track_mbid: Some(track.id.clone()),
+                        recording_mbid: Some(track.recording_id.clone()),
+                        disc_number: Some(i64::from(track.disc.max(1))),
+                        track_number: Some(i64::from(track.position)),
+                        track_title: Some(track.title.clone()),
+                        expected_duration_seconds: track.length_ms.map(|ms| ms as f64 / 1000.0),
+                    });
+                }
+            }
+        }
+        tracing::info!(file_id, "held want file: AcoustID hears another song");
+        None
     }
 
     /// Retry each due entry's files held for a library reason, exactly as
@@ -754,6 +1157,41 @@ pub(super) async fn probe_held(path: &Path) -> Option<LandedFile> {
     }
 }
 
+/// Fork: what a want asked for: the request's names (the provider's
+/// spelling), else the held entry's and the task's.
+pub(super) fn want_ask(
+    entry: &Entry,
+    target: Option<&crate::landing::specs::Target>,
+    asked: Option<crate::held::store::WantAsk>,
+) -> crate::held::want_shape::Ask {
+    let asked = asked.unwrap_or_default();
+    let named = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
+    crate::held::want_shape::Ask {
+        artist: named(asked.artist)
+            .or_else(|| named(entry.artist_name.clone()))
+            .or_else(|| target.map(|target| target.artist_name.clone()))
+            .unwrap_or_default(),
+        title: named(asked.title)
+            .or_else(|| target.and_then(|target| target.track_title.clone()))
+            .unwrap_or_default(),
+        // The entry's album title is the song for a want; only the request
+        // knows the album.
+        number: asked
+            .track_number
+            .and_then(|track| u32::try_from(track).ok())
+            .filter(|track| *track > 0)
+            .map(|track| {
+                let disc = asked
+                    .disc_number
+                    .and_then(|disc| u32::try_from(disc).ok())
+                    .unwrap_or(1);
+                (disc.max(1), track)
+            }),
+        album: named(asked.album),
+        length_ms: None,
+    }
+}
+
 /// The track of `release` a held file was paired to: by release track,
 /// else by recording.
 pub(super) fn track_on(release: &Release, pairing: &Pairing) -> Option<usize> {
@@ -801,6 +1239,15 @@ pub fn imports_in_bulk(entry: &Entry, file: &HeldFile) -> bool {
     }
 }
 
+/// Fork: whether an entry holds a download of a song asked for by name.
+pub(super) fn is_want_entry(entry: &Entry) -> bool {
+    entry.origin == EntryOrigin::Download
+        && entry
+            .recording_mbid
+            .as_deref()
+            .is_some_and(crate::requests::ledger::is_want_key)
+}
+
 /// Whether a reason's hold is retried as it is ("Retry") rather than
 /// imported past the check that held it.
 pub fn is_retry(reason: Reason) -> bool {
@@ -822,12 +1269,34 @@ pub(super) fn settles_as_automatic(file: &HeldFile) -> bool {
 /// nothing is paired and nothing has resolved yet.
 pub fn retries_by_itself(entry: &Entry, file: &HeldFile) -> bool {
     if file.is_paired() {
-        is_retry(file.reason) || settles_as_automatic(file)
+        // Fork: or a want's file agreeing with the ask.
+        is_retry(file.reason) || settles_as_automatic(file) || agrees_with_ask(file)
     } else {
         is_retry(file.reason)
             && matches!(file.root, HeldRoot::Drop | HeldRoot::Import)
             && is_unpaired_local_retry_entry(entry)
     }
+}
+
+/// Fork: whether a want's held file is paired: to a release track, or to
+/// the ask itself. A recording id alone came from the file's own tag.
+pub(super) fn paired_for_want(file: &HeldFile) -> bool {
+    file.pairing
+        .release_track_mbid
+        .as_deref()
+        .is_some_and(|id| !id.is_empty())
+        || agrees_with_ask(file)
+}
+
+/// Fork: a want's file the landing found agreeing with the ask by name and
+/// length is held paired to the ask (`landing::want`), and files as tagged.
+pub(super) fn agrees_with_ask(file: &HeldFile) -> bool {
+    file.reason == Reason::NoRelease
+        && file
+            .pairing
+            .recording_mbid
+            .as_deref()
+            .is_some_and(crate::requests::ledger::is_want_key)
 }
 
 /// The held list's loop runs every five minutes, the first pass a minute
@@ -865,5 +1334,73 @@ pub(crate) fn spawn_held_prune(
         drain_held.close_actions();
         drain_held.wait_for_actions().await;
         Ok(())
+    })
+}
+
+/// Fork: why the app matches a held album by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AutoMatch {
+    /// Weak-match files with copies of a track to set aside.
+    Copies,
+    /// Files never scored against a release (held as `no_release`).
+    Unscored,
+}
+
+pub(super) fn clear_album_match(
+    summary: &crate::landing::matching::MatchSummary,
+) -> Result<(), &'static str> {
+    use crate::landing::matching::MatchState;
+    use droppedneedle_library::matching::decide::{ACCEPT_ALBUM, ACCEPT_TRACK};
+    if summary.state != MatchState::Matched {
+        return Err("no conflict-free edition");
+    }
+    let Some(found) = summary.best() else {
+        return Err("no edition found");
+    };
+    let scored = &found.scored;
+    if scored.pairs.is_empty() {
+        return Err("no file pairs with a track");
+    }
+    if !scored.names_agree {
+        return Err("the album title or artist does not agree");
+    }
+    if !scored.conflicts.is_empty() || !scored.disputed.is_empty() {
+        return Err("the files' ids or audio dispute the edition");
+    }
+    if scored.worst_track() > ACCEPT_TRACK {
+        return Err("a file is too far from its track");
+    }
+    let distance = scored.library_distance();
+    if distance > ACCEPT_ALBUM {
+        return Err("the album distance is above the automatic threshold");
+    }
+    Ok(())
+}
+
+/// Fork: whether held rows look like two copies of one track (the same
+/// title, letters and digits only, and lengths within two seconds), the
+/// only held sets the app scores again by itself; the files themselves
+/// decide once read.
+pub(super) fn holds_copies(files: &[HeldFile]) -> bool {
+    let key = |file: &HeldFile| {
+        let title: String = droppedneedle_library::matching::strings::fold(
+            file.pairing
+                .track_title
+                .as_deref()
+                .or(file.evidence_title.as_deref())
+                .unwrap_or_default(),
+        )
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .collect();
+        (!title.is_empty())
+            .then_some(title)
+            .zip(file.duration_seconds)
+    };
+    let keys: Vec<(String, f64)> = files.iter().filter_map(key).collect();
+    keys.iter().enumerate().any(|(index, (title, seconds))| {
+        keys[index + 1..]
+            .iter()
+            .any(|(other, length)| other == title && (length - seconds).abs() <= 2.0)
     })
 }

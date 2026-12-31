@@ -38,6 +38,9 @@ pub struct AdvancedSettings {
     pub unheld_songs_auto_recycle_enabled: bool,
     /// Grace period in days before unheld songs move to the recycle bin (1..=3650).
     pub unheld_songs_retention_days: i64,
+    /// Fork: search Deezer beside MusicBrainz, adding the albums and
+    /// artists MusicBrainz does not have.
+    pub deezer_search_enabled: bool,
 }
 
 impl Default for AdvancedSettings {
@@ -53,6 +56,7 @@ impl Default for AdvancedSettings {
             store_prune_interval_hours: 6,
             unheld_songs_auto_recycle_enabled: false,
             unheld_songs_retention_days: 30,
+            deezer_search_enabled: true,
         }
     }
 }

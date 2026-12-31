@@ -912,6 +912,7 @@ mod tests {
                 absolute_position: 1,
                 length_ms,
                 isrcs: Vec::new(),
+                links: Vec::new(),
                 genres: Vec::new(),
             }],
             ..Release::default()

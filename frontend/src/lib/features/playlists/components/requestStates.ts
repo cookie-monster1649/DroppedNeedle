@@ -1,5 +1,4 @@
 import type {
-	ImportFailureReasonV3,
 	PlaylistEntryStateV3,
 	PlaylistRequestStateV3,
 	TrackRequestFailureReasonV3
@@ -24,17 +23,6 @@ export const ENTRY_CHIPS: Record<PlaylistEntryStateV3, { label: string; tone: To
 	queued: { label: 'Queued', tone: 'neutral' }
 };
 
-/** The one line a failed Spotify import shows, by why it failed. */
-export const IMPORT_FAILURES: Record<ImportFailureReasonV3, string> = {
-	not_linked: 'The Spotify import failed: link Spotify again in your profile.',
-	unavailable: "The Spotify import failed: Spotify didn't answer.",
-	forbidden:
-		'The Spotify import failed: Spotify only lets this server read playlists you own or have joined.',
-	rate_limited: 'The Spotify import failed: Spotify is limiting requests.',
-	save_failed: "The Spotify import failed: the playlist couldn't be saved.",
-	other: "The Spotify import didn't finish."
-};
-
 /** The one line a failed background song request shows, by why it failed. */
 export const TRACK_JOB_FAILURES: Record<TrackRequestFailureReasonV3, string> = {
 	unavailable: "Couldn't finish requesting songs: MusicBrainz didn't answer.",
@@ -47,7 +35,9 @@ export const TRACK_JOB_FAILURES: Record<TrackRequestFailureReasonV3, string> = {
 export function importLine(state: PlaylistRequestStateV3 | undefined): string | null {
 	const job = state?.import;
 	if (!job) return null;
-	return job.state === 'running' ? 'Importing from Spotify...' : IMPORT_FAILURES[job.reason];
+	return job.state === 'running'
+		? 'Importing from Spotify...'
+		: `The Spotify import failed: ${job.message}.`;
 }
 
 /** The failure line a background song request shows when it did not finish. */

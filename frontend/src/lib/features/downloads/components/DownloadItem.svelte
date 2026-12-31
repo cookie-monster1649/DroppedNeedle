@@ -37,12 +37,14 @@
 	import Button from '$lib/ui/Button.svelte';
 	import Card from '$lib/ui/Card.svelte';
 	import StatusChip from '$lib/ui/StatusChip.svelte';
-	import { albumHref, artistHref } from '$lib/utils/entityRoutes';
+	import { artistHref } from '$lib/utils/entityRoutes';
+	import { taskAlbumHref } from '../taskAlbumHref';
 	import {
 		EMPTY_STATE_COPY,
 		classifyEmptyState
 	} from '$lib/features/downloads/components/acquisitionLabels';
 
+	import TaskSampleButton from './TaskSampleButton.svelte';
 	import DownloadProgressBar from './DownloadProgressBar.svelte';
 	import DownloadReasonNote from './DownloadReasonNote.svelte';
 	import DownloadSourceStatus from './DownloadSourceStatus.svelte';
@@ -200,7 +202,7 @@
 
 		<div class="row__main">
 			<h3 class="row__title">
-				<a href={albumHref(task.release_group_mbid)} class="row__link">{task.album_title}</a>
+				<a href={taskAlbumHref(task)} class="row__link">{task.album_title}</a>
 			</h3>
 			<p class="row__by">
 				{#if task.artist_mbid}
@@ -213,6 +215,7 @@
 					</span>{task.year}{/if}
 				{#if task.download_type === 'track' && task.track_title}
 					<span class="text-muted" aria-hidden="true">&nbsp;·&nbsp;</span>{task.track_title}
+					<TaskSampleButton {task} />
 				{/if}
 			</p>
 			<div class="row__chips">
@@ -396,7 +399,7 @@
 					variant="ghost"
 					size="sm"
 					icon={ExternalLink}
-					href={albumHref(task.release_group_mbid)}
+					href={taskAlbumHref(task)}
 					aria-label="View in library"
 				>
 					View in Library

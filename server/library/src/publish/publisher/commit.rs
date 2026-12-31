@@ -274,6 +274,7 @@ pub(in crate::publish) fn commit_bundle(
                     None => held_for.push((holders, vec![song])),
                 }
             }
+            crate::identity::link_track(conn, &track.track_id, &adoption.links, now)?;
             if let Some(identity) = &track.identity {
                 imported.push(crate::identity::ImportedFile {
                     track_id: &track.track_id,

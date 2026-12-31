@@ -191,6 +191,15 @@ pub trait ReleaseSource: Send + Sync {
     /// it now names, with the requested id in [`Release::old_ids`].
     fn release<'a>(&'a self, mbid: &'a str) -> BoxFuture<'a, Result<Option<Release>, SourceError>>;
 
+    /// Fork: releases that carry a recording with this ISRC. A source
+    /// without a recording index finds none.
+    fn search_isrc<'a>(
+        &'a self,
+        _isrc: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ReleaseHit>, SourceError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     /// The id a recording MBID resolves to after merges.
     fn canonical_recording<'a>(
         &'a self,

@@ -60,6 +60,7 @@ const download: HeldEntry = {
 	created_at: 1,
 	expires_at: DOWNLOAD_EXPIRES,
 	bulk_importable: true,
+	reasons: [],
 	files: [file(1), file(2)]
 };
 
@@ -78,6 +79,7 @@ const upload: HeldEntry = {
 	created_at: 2,
 	expires_at: UPLOAD_EXPIRES,
 	bulk_importable: true,
+	reasons: [],
 	files: [
 		file(3, { source: 'upload', source_task_id: null }),
 		file(4, { source: 'upload', source_task_id: null })
@@ -162,6 +164,15 @@ function heldPage(items: RouteData<'GET /api/v3/held'>['items'] = []) {
 
 function serve(overrides: FakeRoutes = {}) {
 	return fakeApi({
+		// Fork: the queue reads its counts from the activity summary.
+		'GET /api/v3/downloads/activity-summary': {
+			revision: 1,
+			active_count: 0,
+			held_count: 0,
+			failed_count: 0,
+			queued_count: 0,
+			landed_release_group_mbids: []
+		},
 		'GET /api/v3/downloads/tasks': tasksPage(),
 		'GET /api/v3/held': heldPage(),
 		...overrides

@@ -34,6 +34,16 @@ pub struct Corrections {
 }
 
 impl Corrections {
+    /// Fork: the database, for `auto_merge`.
+    pub(super) fn db(&self) -> &Db {
+        &self.db
+    }
+
+    /// Fork: wall time in unix seconds, for `auto_merge`'s live-work guard.
+    pub(super) fn now_secs(&self) -> f64 {
+        self.clock.now_secs()
+    }
+
     pub fn new(
         db: Db,
         signer: LibrarySettings,

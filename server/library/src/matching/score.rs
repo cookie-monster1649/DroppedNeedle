@@ -417,7 +417,7 @@ fn score(
 
     let mut distance = Distance::default();
     if !various && !local.artist.trim().is_empty() {
-        distance.add("artist", artist_dist(&local.artist, &release.artist_text()));
+        distance.add("artist", release_artist_dist(&local.artist, release));
     }
     if !local.title.trim().is_empty() {
         distance.add_string("album", &local.title, &release.title);
@@ -619,17 +619,40 @@ fn names_agree(local: &LocalAlbum, release: &Release, various: bool, pairs: &[Tr
                 .iter()
                 .any(|pair| pair.local == index && pair.support == Support::EmbeddedId)
         });
-    let title_ok = string_dist(
+    let title_named = string_dist(
         &strip_edition_words(&local.title),
         &strip_edition_words(&release.title),
-    ) <= NAME_GATE
-        || proven;
-    let release_artist = release.artist_text();
+    ) <= NAME_GATE;
+    let title_ok = title_named || proven;
+    // Fork: a joint album ("Anderson .Paak & Cordae") whose files credit
+    // one of its artists agrees when the album title does and every file
+    // pairs with a track, as it does when embedded ids prove the files.
+    let whole = !local.tracks.is_empty()
+        && (0..local.tracks.len()).all(|index| pairs.iter().any(|pair| pair.local == index));
     let artist_ok = various
         || local.artist.trim().is_empty()
-        || artist_dist(&local.artist, &release_artist) <= NAME_GATE
-        || (proven && artist_subset(&local.artist, &release_artist));
+        || release_artist_dist(&local.artist, release) <= NAME_GATE
+        || ((proven || (title_named && whole)) && release_artist_subset(&local.artist, release));
     title_ok && artist_ok
+}
+
+/// Fork: how far an artist name is from the release's credit, as credited
+/// or as the artists' own names ([`Release::artist_own_text`]).
+pub fn release_artist_dist(artist: &str, release: &Release) -> f64 {
+    let credited = artist_dist(artist, &release.artist_text());
+    match release.artist_own_text() {
+        Some(own) => credited.min(artist_dist(artist, &own)),
+        None => credited,
+    }
+}
+
+/// Fork: [`artist_subset`] against the release's credit, as credited or as
+/// the artists' own names.
+pub fn release_artist_subset(artist: &str, release: &Release) -> bool {
+    artist_subset(artist, &release.artist_text())
+        || release
+            .artist_own_text()
+            .is_some_and(|own| artist_subset(artist, &own))
 }
 
 /// Most recording MBIDs looked up for merges per album: one per file of

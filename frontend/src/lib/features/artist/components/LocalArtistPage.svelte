@@ -41,9 +41,7 @@
 	const albumsQuery = getLibraryArtistAlbumsQuery(() => artistId);
 	const artist = $derived(artistQuery.data);
 	const albums = $derived(albumsQuery.data?.items ?? []);
-	const contributionAlbums = $derived(
-		albums.filter((album) => album.identity_state === 'local_only')
-	);
+	const contributionAlbums = $derived(albums.filter((album) => album.identity_state !== 'linked'));
 	const contributing = $derived(authStore.isTrusted && contributionAlbums.length > 0);
 	const contributionMutation = createLibraryContributionMutation();
 	const ratingsQuery = getRatingsQuery(() => (artist ? { artistIds: [artist.id] } : null));
@@ -157,7 +155,19 @@
 							Open in MusicBrainz
 						</Button>
 					{/if}
-					{#if contributing && loadedArtist.identity_state === 'local_only'}
+					{#if !loadedArtist.artist_mbid && loadedArtist.provider?.url}
+						<Button
+							variant="outline"
+							icon={ExternalLink}
+							iconPosition="end"
+							href={loadedArtist.provider.url}
+							target="_blank"
+							rel="noreferrer"
+						>
+							Open on Deezer
+						</Button>
+					{/if}
+					{#if contributing && loadedArtist.identity_state !== 'linked'}
 						<Button variant="outline" icon={FileSearch} href="#musicbrainz-albums">
 							Find existing MusicBrainz artist
 						</Button>
@@ -172,6 +182,13 @@
 						className="max-w-xl"
 					/>
 					<ArtistMusicBrainzLink artistId={loadedArtist.id} />
+					{#if !loadedArtist.artist_mbid && loadedArtist.provider?.genres.length}
+						<ul class="flex flex-wrap gap-1.5" aria-label="Genres">
+							{#each loadedArtist.provider.genres as genre (genre)}
+								<li class="badge badge-ghost badge-sm">{genre}</li>
+							{/each}
+						</ul>
+					{/if}
 				{/snippet}
 			</ArtistHero>
 

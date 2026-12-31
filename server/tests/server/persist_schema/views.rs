@@ -405,6 +405,31 @@ const NO_VIEW: &[(&[&str], &str)] = &[
          person's LibraryView in discover/page/library.rs",
     ),
     (
+        &[
+            "droppedneedle_acquire::held::sql::LIBRARY_ALBUM_YEAR",
+            "droppedneedle_acquire::held::sql::TRACK_QUALITY",
+            "droppedneedle_acquire::requests::source_leftovers::sql::HELD_POSITIONS",
+        ],
+        "fork: filing a held download reads the server's album and file by id, for no person",
+    ),
+    (
+        &[
+            "droppedneedle_acquire::playlist_import::sql::INDEXED_TRACK_PATHS",
+            "droppedneedle_catalog::collections::sql::FILL_LINKED_LOCAL",
+            "droppedneedle_catalog::collections::sql::LINKED_REMOVED",
+            "droppedneedle_catalog::collections::sql::LINK_LIBRARY",
+            "droppedneedle_catalog::collections::sql::UNDECLINE_RESTORED",
+            "droppedneedle_catalog::collections::sql::WANTED_TRACKS",
+        ],
+        "fork: the playlist linker links each song to any file the server holds, as the \
+         playlist links do; the linked albums join the owner's library (`hold_listed_albums`)",
+    ),
+    (
+        &["droppedneedle_catalog::metadata::source_artist::sql::SOURCE_ARTIST_ALBUMS"],
+        "fork: a stand-in artist's held albums, marked held by the server and placed for the \
+         reader (`album_flags`)",
+    ),
+    (
         &["droppedneedle_catalog::search::"],
         "search lists every hit the server holds, ranked as before, and marks where each stands \
          (`search/places.rs`)",

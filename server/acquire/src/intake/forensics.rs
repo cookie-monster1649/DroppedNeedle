@@ -130,11 +130,13 @@ impl EffectiveModes {
                     transcode: cap_hold(policy.lossless_transcode_check),
                     dr: cap_hold(policy.protect_dynamic_range),
                 },
-                Origin::Upload { .. } | Origin::Folder { .. } => Self {
-                    md5: ForensicGateMode::Off,
-                    transcode: ForensicGateMode::Off,
-                    dr: cap_hold(policy.protect_dynamic_range),
-                },
+                Origin::Upload { .. } | Origin::Folder { .. } | Origin::PlaylistFolder { .. } => {
+                    Self {
+                        md5: ForensicGateMode::Off,
+                        transcode: ForensicGateMode::Off,
+                        dr: cap_hold(policy.protect_dynamic_range),
+                    }
+                }
             },
             Gate::Automatic => match origin {
                 // Hand-picked sources from "Pick a source" cap forensic and DR
@@ -158,11 +160,13 @@ impl EffectiveModes {
                 },
                 // Uploads and import-folder batches are exempt from download-only
                 // Reject policies and keep existing behavior unless explicitly held.
-                Origin::Upload { .. } | Origin::Folder { .. } => Self {
-                    md5: ForensicGateMode::Off,
-                    transcode: ForensicGateMode::Off,
-                    dr: ForensicGateMode::Off,
-                },
+                Origin::Upload { .. } | Origin::Folder { .. } | Origin::PlaylistFolder { .. } => {
+                    Self {
+                        md5: ForensicGateMode::Off,
+                        transcode: ForensicGateMode::Off,
+                        dr: ForensicGateMode::Off,
+                    }
+                }
             },
         }
     }
@@ -222,7 +226,9 @@ fn confinement_of(origin: &Origin) -> Option<ForensicConfinement> {
             held_dir: None,
             ..
         } => None,
-        Origin::Folder { folders, .. } => Some(ForensicConfinement::Real(folders.clone())),
+        Origin::Folder { folders, .. } | Origin::PlaylistFolder { folders, .. } => {
+            Some(ForensicConfinement::Real(folders.clone()))
+        }
         Origin::Upload { .. } => None,
     }
 }

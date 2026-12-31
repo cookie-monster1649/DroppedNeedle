@@ -89,6 +89,8 @@ pub async fn seed_artists(
 pub fn statement_files() -> Vec<StatementFile> {
     vec![
         crate::artwork::sql::registered(),
+        // Fork: the source cover fallback.
+        crate::artwork::source_covers::sql::registered(),
         crate::collections::sql::registered(),
         crate::collections::rating_sharing::sql::registered(),
         crate::collections::rotation::sql::registered(),
@@ -118,6 +120,8 @@ pub fn statement_files() -> Vec<StatementFile> {
         crate::local::view::tallies::sql::registered(),
         crate::local::view::tracks::sql::registered(),
         crate::metadata::sql::registered(),
+        // Fork: artist pages on stand-in ids.
+        crate::metadata::source_artist::sql::registered(),
         crate::search::sql::registered(),
         crate::sound::sql::registered(),
         crate::year::sql::registered(),
@@ -149,7 +153,12 @@ pub fn artwork(platform: &Platform, providers: &Providers) -> ArtworkService {
             Arc::clone(&platform.clock),
         ),
         LocalArtwork::new(platform.db.clone(), platform.config.manual_covers_dir()),
-        Arc::new(providers.coverart.clone()),
+        // Fork: stand-in ids take their source's cover.
+        Arc::new(crate::artwork::source_covers::SourceCovers::new(
+            Arc::new(providers.coverart.clone()),
+            Arc::new(providers.images.clone()),
+            platform.db.clone(),
+        )),
         platform.settings.live(),
         Arc::new(providers.images.clone()),
         Arc::new(NoArtistImages),

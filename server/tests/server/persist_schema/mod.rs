@@ -19,7 +19,7 @@ type SchemaRow = (String, String, String, Option<String>);
 
 /// A fresh database from the baseline, in memory.
 fn migrated() -> Connection {
-    migrate(Connection::open_in_memory().unwrap(), &CHAIN).unwrap()
+    droppedneedle_kernel::schema::migrate_all(Connection::open_in_memory().unwrap()).unwrap()
 }
 
 /// One number a statement answers.
@@ -105,7 +105,9 @@ fn query_plan_lines(connection: &Connection, sql: &str) -> Vec<String> {
 fn fresh_migrate_marks_version_and_seeds() {
     let connection = migrated();
     assert_eq!(scalar(&connection, "PRAGMA user_version"), latest_version());
-    assert_eq!(table_names(&connection).len(), 249);
+    // Upstream's tables, plus the extension ledger and the catalogue
+    // extension's tables (fork).
+    assert_eq!(table_names(&connection).len(), 273);
     assert_eq!(
         scalar(
             &connection,
@@ -359,6 +361,8 @@ fn sqlite_is_built_without_stat4() {
 #[rustfmt::skip]
 const FOREIGN_KEYS: &[(&str, &str, &str, &str)] = &[
     ("acquire_album_waits", "user_id", "auth_users", "CASCADE"),
+    ("acquire_bulk_items", "run_id", "acquire_bulk_runs", "CASCADE"),
+    ("acquire_bulk_runs", "user_id", "auth_users", "CASCADE"),
     ("acquire_discovery_batch_items", "batch_id", "acquire_discovery_batches", "CASCADE"),
     ("acquire_discovery_batches", "user_id", "auth_users", "CASCADE"),
     ("acquire_edition_acquires", "task_id", "download_tasks", "CASCADE"),
@@ -640,6 +644,18 @@ const FOREIGN_KEYS: &[(&str, &str, &str, &str)] = &[
     ("user_quotas", "user_id", "auth_users", "CASCADE"),
     ("wanted_seen_candidates", "release_group_mbid_lower", "wanted_watches", "CASCADE"),
     ("wanted_watches", "user_id", "auth_users", "CASCADE"),
+    ("catalog_playlist_declines", "playlist_id", "catalog_playlists", "CASCADE"),
+    ("library_album_provider_matches", "local_album_id", "local_albums", "CASCADE"),
+    ("library_artist_suggestions", "local_artist_id", "local_artists", "CASCADE"),
+    ("source_edition_checks", "local_album_id", "local_albums", "CASCADE"),
+    ("source_promotion_checks", "local_album_id", "local_albums", "CASCADE"),
+    ("catalog_playlist_entry_identities", "entry_id", "catalog_playlist_tracks", "CASCADE"),
+    ("acquire_spotify_followed_artists", "user_id", "auth_users", "CASCADE"),
+    ("acquire_spotify_library", "user_id", "auth_users", "CASCADE"),
+    ("acquire_spotify_liked_hearts", "user_id", "auth_users", "CASCADE"),
+    ("acquire_spotify_listed_playlists", "user_id", "auth_users", "CASCADE"),
+    ("acquire_spotify_playlist_syncs", "playlist_id", "catalog_playlists", "CASCADE"),
+    ("acquire_spotify_saved_albums", "user_id", "auth_users", "CASCADE"),
 ];
 
 /// Every foreign key in the schema is listed in [`FOREIGN_KEYS`] with its

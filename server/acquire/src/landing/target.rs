@@ -60,6 +60,7 @@ pub fn target_for(task: &TaskRow, details: &TaskDetails, plan: &TaskPlan) -> Tar
         origin: task.origin.as_str().to_owned(),
         album_version: task.download_type == "track" && plan.album_version,
         album_copy_proven: false,
+        playlist_song: task.download_type == "track" && plan.playlist_song,
         album_positions: plan.track_album.as_ref().map(|album| {
             (
                 plan.release_mbid
@@ -82,6 +83,12 @@ pub fn target_for(task: &TaskRow, details: &TaskDetails, plan: &TaskPlan) -> Tar
         writes_tags: false,
         expected_track_count,
         expected_single_title,
+        want_seconds: task
+            .recording_mbid
+            .as_deref()
+            .filter(|key| crate::requests::ledger::is_want_key(key.trim()))
+            .and_then(|_| plan.expected_tracks.first())
+            .and_then(|track| track.duration_seconds),
     }
 }
 
@@ -316,6 +323,14 @@ pub(super) async fn decide_hearing(
             } else {
                 return (unheard, None);
             }
+        }
+        // Fork: a track whose only hold is that it names another album may be
+        // the requested recording from another release; AcoustID can show it.
+        Some(check)
+            if check.spec == "close_album_match"
+                && specs::album_version(target, landing, found).is_some() =>
+        {
+            HearingReason::ArtistEvidence
         }
         _ => return (unheard, None),
     };
@@ -646,6 +661,7 @@ pub(super) fn hold_item(
     target: &Target,
     file: &LandedFile,
     paired: Option<(&FoundRelease, usize)>,
+    verify: Option<&droppedneedle_library::matching::Release>,
     root: &Path,
     code: Reason,
     detail: &str,
@@ -670,17 +686,23 @@ pub(super) fn hold_item(
             pairing: HeldPairing {
                 release_mbid: track
                     .map(|(release, _)| release.id.clone())
+                    .filter(|id| !id.is_empty())
                     .or_else(|| target.release_mbid.clone()),
-                release_track_mbid: track.map(|(_, track)| track.id.clone()),
+                release_track_mbid: track
+                    .map(|(_, track)| track.id.clone())
+                    .filter(|id| !id.is_empty()),
                 recording_mbid: track
                     .map(|(_, track)| track.recording_id.clone())
                     .or_else(|| tag.musicbrainz_recording_id.clone()),
                 disc_number: Some(i64::from(
                     track.map_or(tag.disc_number.max(1), |(_, track)| track.disc.max(1)),
                 )),
-                track_number: Some(i64::from(
-                    track.map_or(tag.track_number, |(_, track)| track.position),
-                ))
+                // Fork: a file paired to no track shows its own number only
+                // when the release's track at that number is its song.
+                track_number: match track {
+                    Some((_, track)) => Some(i64::from(track.position)),
+                    None => super::foreign::trusted_number(verify, file),
+                }
                 .filter(|number| *number > 0),
                 track_title: track
                     .map(|(_, track)| track.title.clone())

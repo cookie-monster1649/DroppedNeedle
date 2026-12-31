@@ -250,6 +250,8 @@ pub(super) fn track_from_row(row: &Row<'_>) -> rusqlite::Result<PlaylistTrack> {
         recording_mbid: row.get(18)?,
         local_album_id: row.get(19)?,
         place: None,
+        spotify_track_id: row.get(20)?,
+        isrc: row.get(21)?,
     })
 }
 
@@ -802,6 +804,17 @@ fn insert_parked(
             entry.recording_mbid,
             entry.isrc,
         ])?;
+        if entry.spotify_track_id.is_some() || entry.isrc.is_some() {
+            tx.execute(
+                sql::INSERT_ENTRY_IDENTITY.text(),
+                params![
+                    id,
+                    entry.spotify_track_id,
+                    entry.isrc,
+                    entry.spotify_album_id
+                ],
+            )?;
+        }
         added.push(id);
     }
     Ok(added)

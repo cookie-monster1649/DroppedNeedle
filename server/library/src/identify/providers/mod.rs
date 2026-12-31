@@ -222,6 +222,9 @@ pub struct LiveProviders<R, F> {
     cpu: BlockingPool,
 }
 
+/// Fork: at most this many ISRC lookups per album.
+const ISRC_ASKS: usize = 3;
+
 impl<R: ReleaseSource, F: FingerprintSource> LiveProviders<R, F> {
     pub fn new(
         releases: Prioritised<R>,
@@ -646,6 +649,20 @@ impl<R: ReleaseSource, F: FingerprintSource> Recall<'_, R, F> {
                 .collect();
             if !fuzzy_hits.is_empty() {
                 return Ok(fuzzy_hits);
+            }
+        }
+        // Fork: a song asked for by name carries its ISRC; the releases
+        // of the recordings that carry it are the candidates. Each ISRC
+        // is asked once; the first that finds anything answers.
+        let mut asked: Vec<&str> = Vec::new();
+        for isrc in facts.tracks.iter().flat_map(|track| &track.isrcs) {
+            if asked.contains(&isrc.as_str()) || asked.len() >= ISRC_ASKS {
+                continue;
+            }
+            asked.push(isrc);
+            let hits = self.releases.search_isrc(isrc).await?;
+            if !hits.is_empty() {
+                return Ok(hits);
             }
         }
         if artist.is_empty() && !per_track {

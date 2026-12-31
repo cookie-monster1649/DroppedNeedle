@@ -20,8 +20,10 @@ use super::error::ConfigError;
 mod access;
 mod acquisition;
 mod appearance;
+// Fork: live playlist folders.
 mod backups;
 mod custom_cards;
+mod fork_playlist_folders;
 mod library;
 mod listening;
 mod management;
@@ -34,6 +36,7 @@ pub use acquisition::*;
 pub use appearance::*;
 pub use backups::*;
 pub use custom_cards::*;
+pub use fork_playlist_folders::*;
 pub use library::*;
 pub use listening::*;
 pub use management::*;

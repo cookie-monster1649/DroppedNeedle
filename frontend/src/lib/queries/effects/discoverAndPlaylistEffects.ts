@@ -104,7 +104,8 @@ export const DISCOVER_AND_PLAYLIST_EFFECTS = {
 	],
 	/** The caller's Spotify playlists. */
 	spotifyPlaylistsChanged: (userId: UserId): Sweep[] => [
-		{ key: SpotifyQueryKeyFactory.playlists(userId) }
+		{ key: SpotifyQueryKeyFactory.playlists(userId) },
+		{ key: SpotifyQueryKeyFactory.importStatusRoot(userId) }
 	],
 	/** One playlist's Spotify sync, its inline list warning, and what its missing songs wait for. */
 	playlistSyncChanged: (userId: UserId, playlistId: string): Sweep[] => [

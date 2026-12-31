@@ -52,6 +52,9 @@ pub struct RequestsState {
     pub events: droppedneedle_kernel::events::EventHub,
     /// Wake signal for the zero-polling scheduled-requests supervisor loop.
     pub scheduled_wake: Arc<watch::Sender<u64>>,
+    /// Fork: the MusicBrainz check a request for a stand-in album runs
+    /// first ([`crate::stand_ins::LinkedOnly`] reads only links made).
+    pub stand_ins: Arc<dyn crate::stand_ins::StandInCheck>,
 }
 
 /// What the Weekly Mix routes read: the requests state and the mix
@@ -91,6 +94,8 @@ pub struct RequestsPorts {
     pub albums: droppedneedle_library::removal::Mutations,
     /// See [`RequestsState::events`].
     pub events: droppedneedle_kernel::events::EventHub,
+    /// See [`RequestsState::stand_ins`].
+    pub stand_ins: Arc<dyn crate::stand_ins::StandInCheck>,
 }
 
 impl RequestsState {
@@ -118,6 +123,7 @@ impl RequestsState {
             albums: ports.albums,
             events: ports.events,
             scheduled_wake: Arc::new(watch::channel(0_u64).0),
+            stand_ins: ports.stand_ins,
         }
     }
 

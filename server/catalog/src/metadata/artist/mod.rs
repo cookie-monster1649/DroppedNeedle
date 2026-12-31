@@ -405,6 +405,16 @@ impl Catalog {
             self.artist_relationship(view, &info.musicbrainz_id).await;
         let sections = [&mut info.albums, &mut info.singles, &mut info.eps];
         self.flag_releases(view, sections).await;
+        // Fork: a stand-in artist leads the albums its source credits it.
+        if droppedneedle_providers::virtual_ids::is_virtual(&info.musicbrainz_id) {
+            info.in_library = info.in_library
+                || info
+                    .albums
+                    .iter()
+                    .chain(&info.eps)
+                    .chain(&info.singles)
+                    .any(|item| item.in_library);
+        }
         if let Some(follow) = self
             .follows()
             .status(view.user_id(), &info.musicbrainz_id)
@@ -467,13 +477,25 @@ impl Catalog {
                 });
             }
         };
-        let images = self
-            .cached_artist_images(&detail.mbid)
-            .await
-            .unwrap_or_default();
+        // Fork: a stand-in artist has no browse or AudioDB images: the
+        // library's discography and the source's picture stand in.
+        let stand_in = droppedneedle_providers::virtual_ids::is_virtual(&detail.mbid);
+        let images = if stand_in {
+            self.source_artist_images(&detail.mbid).await
+        } else {
+            self.cached_artist_images(&detail.mbid).await
+        }
+        .unwrap_or_default();
         // The discography decorates the header; a failed browse leaves the
         // sections empty with the outage noted, never fails the header.
         let (discography, release_group_count) = match list {
+            _ if stand_in => {
+                let discography = self.source_discography(mbid).await?;
+                let count = (discography.albums.len()
+                    + discography.singles.len()
+                    + discography.eps.len()) as u64;
+                (discography, count)
+            }
             Ok(list) => (self.discography(&list), list.total),
             Err(error) => {
                 record_mb_down(&error);

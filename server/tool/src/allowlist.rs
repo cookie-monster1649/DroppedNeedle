@@ -313,6 +313,8 @@ mod tests {
             "library_import_folder",
             "library_sound_analysis",
             "appearance",
+            // Fork: live playlist folders, v3 only.
+            "fork_playlist_folders",
             "deemix",
             "backups",
             "personalization",

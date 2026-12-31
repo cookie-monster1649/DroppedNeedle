@@ -249,7 +249,9 @@ impl Catalog {
                 .collect();
             Ok(found_hits(items))
         };
-        self.remote_bucket(key, Policy::SEARCH, deadline, fetch)
+        // Fork: Deezer's artists MusicBrainz lacks, beside it.
+        let musicbrainz = self.remote_bucket(key, Policy::SEARCH, deadline, fetch);
+        self.merge_source_hits(RemoteKind::Artist, query, offset, deadline, musicbrainz)
             .await
     }
 
@@ -364,7 +366,9 @@ impl Catalog {
                 .collect();
             Ok(found_hits(items))
         };
-        self.remote_bucket(key, Policy::SEARCH, deadline, fetch)
+        // Fork: Deezer's albums MusicBrainz lacks, beside it.
+        let musicbrainz = self.remote_bucket(key, Policy::SEARCH, deadline, fetch);
+        self.merge_source_hits(RemoteKind::Album, query, offset, deadline, musicbrainz)
             .await
     }
 

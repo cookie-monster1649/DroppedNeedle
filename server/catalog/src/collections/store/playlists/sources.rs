@@ -1,10 +1,13 @@
 //! Playlist store source-song, linking, and scoped-handle entrypoints.
 
+use std::collections::HashMap;
+
 use rusqlite::{OptionalExtension, params};
 
 use super::super::super::db::{CollectionsDb, StoreError};
 use super::super::super::models::FiledKind;
 use super::super::super::sql;
+use super::super::listed::hold_listed_albums;
 use super::helpers::source_songs;
 use super::models::{
     EditablePlaylists, EntrySourceAlbum, KeptEntry, MovedSong, OpenSourceSong, OwnedPlaylists,
@@ -17,6 +20,143 @@ impl PlaylistStore {
     /// Store over one database.
     pub fn new(db: CollectionsDb) -> Self {
         Self { db }
+    }
+
+    /// Fork: link every entry the library can now play to its track
+    /// ([`sql::LINK_LIBRARY`]), across all playlists. Answers how many
+    /// entries were linked. Runs on the linker loop and after an import
+    /// fills a playlist, so a download that lands shows on its playlists
+    /// without anyone adding it by hand.
+    pub async fn link_library(&self) -> Result<usize, StoreError> {
+        let now = i64::try_from(self.db.now_epoch()).unwrap_or(i64::MAX);
+        let now_ms = self.db.now_ms();
+        self.db
+            .write("playlists.link_library", move |tx| {
+                // A file put back lifts its marks; a file a person removed
+                // unlinks its entries and marks their songs not to fetch.
+                tx.execute(sql::UNDECLINE_RESTORED.text(), [])?;
+                let removed: Vec<RemovedLink> = tx
+                    .prepare_cached(sql::LINKED_REMOVED.text())?
+                    .query_map([], |row| {
+                        Ok(RemovedLink {
+                            entry: row.get(0)?,
+                            playlist: row.get(1)?,
+                            artist: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                            title: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                            spotify: row.get(4)?,
+                            file: row.get(5)?,
+                        })
+                    })?
+                    .collect::<Result<_, _>>()?;
+                for link in removed {
+                    let key = droppedneedle_library::matching::strings::want_key(
+                        &link.artist,
+                        &link.title,
+                    );
+                    tx.execute(
+                        sql::DECLINE.text(),
+                        rusqlite::params![link.playlist, key, link.spotify, link.file, now],
+                    )?;
+                    tx.execute(sql::UNLINK_REMOVED.text(), [&link.entry])?;
+                }
+                // Fork: what each pass linked, by playlist, so the albums
+                // join the owner's library as upstream's links do
+                // (`hold_listed_albums`).
+                let mut linked: std::collections::BTreeMap<String, Vec<String>> =
+                    std::collections::BTreeMap::new();
+                {
+                    let mut link = tx.prepare_cached(sql::LINK_LIBRARY.text())?;
+                    let mut rows = link.query([])?;
+                    while let Some(row) = rows.next()? {
+                        linked.entry(row.get(1)?).or_default().push(row.get(0)?);
+                    }
+                }
+                let mut link_entry = |entry: &str, track: &str| -> rusqlite::Result<bool> {
+                    let playlist: Option<String> = tx
+                        .prepare_cached(sql::LINK_ENTRY.text())?
+                        .query_row(rusqlite::params![entry, track], |row| row.get(0))
+                        .optional()?;
+                    Ok(playlist.is_some_and(|playlist| {
+                        linked.entry(playlist).or_default().push(entry.to_owned());
+                        true
+                    }))
+                };
+                // An entry asked for by name links to the track its want's
+                // download landed as, whatever that file's tags say.
+                let named: Vec<(String, String, String)> = tx
+                    .prepare_cached(sql::UNLINKED_BY_NAME.text())?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                    .collect::<Result<_, _>>()?;
+                // Read once for the pass, newest first: the first track kept
+                // for a key is the one its want landed as last.
+                let mut landed: HashMap<String, String> = HashMap::new();
+                if !named.is_empty() {
+                    let mut stmt = tx.prepare_cached(sql::WANTED_TRACKS.text())?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(row) = rows.next()? {
+                        landed.entry(row.get(0)?).or_insert(row.get(1)?);
+                    }
+                }
+                for (entry, artist, title) in named {
+                    if artist.trim().is_empty() || title.trim().is_empty() {
+                        continue;
+                    }
+                    let key = droppedneedle_library::matching::strings::want_key(&artist, &title);
+                    if let Some(track) = landed.get(&key) {
+                        link_entry(&entry, track)?;
+                    }
+                }
+                // Then by name: the library's best copy of the same song,
+                // whatever its edition, unless a person turned the song away.
+                let unlinked: Vec<(String, String, String, String)> = tx
+                    .prepare_cached(sql::UNLINKED_ENTRIES.text())?
+                    .query_map([], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                            row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                        ))
+                    })?
+                    .collect::<Result<_, _>>()?;
+                for (entry, playlist, artist, title) in unlinked {
+                    if artist.trim().is_empty() || title.trim().is_empty() {
+                        continue;
+                    }
+                    let key = droppedneedle_library::matching::strings::want_key(&artist, &title);
+                    // A mark names the copy a person removed or unlinked:
+                    // that copy never links again, but another copy of the
+                    // song does, and lifts the mark. A mark with no file
+                    // keeps the entry unlinked.
+                    let declined: Option<Option<String>> = tx
+                        .prepare_cached(sql::DECLINED_FILE.text())?
+                        .query_row(rusqlite::params![playlist, key], |row| row.get(0))
+                        .optional()?;
+                    let except = match &declined {
+                        Some(None) => continue,
+                        Some(Some(file)) => Some(file.as_str()),
+                        None => None,
+                    };
+                    if let Some(track) = droppedneedle_library::identity::reads::held_copy_except(
+                        tx, &artist, &title, except,
+                    )? {
+                        let made = link_entry(&entry, &track)?;
+                        if made && declined.is_some() {
+                            tx.execute(sql::UNDECLINE.text(), rusqlite::params![playlist, key])?;
+                        }
+                    }
+                }
+                tx.execute(sql::MARK_LINKED_LOCAL.text(), [])?;
+                tx.execute(sql::FILL_LINKED_LOCAL.text(), [])?;
+                tx.execute(sql::FILL_LINKED_COVER.text(), [])?;
+                let mut count = 0;
+                for (playlist, entries) in &linked {
+                    count += entries.len();
+                    hold_listed_albums(tx, playlist, entries, now_ms)?;
+                }
+                Ok(count)
+            })
+            .await
     }
 
     /// Every playlist, as (owner, playlist), holding an entry with no
@@ -515,4 +655,14 @@ impl PlaylistStore {
     pub fn strays(&self, _admin: &Admin) -> StrayPlaylists<'_> {
         StrayPlaylists { store: self }
     }
+}
+
+/// Fork: an entry linked to a file a person removed.
+struct RemovedLink {
+    entry: String,
+    playlist: String,
+    artist: String,
+    title: String,
+    spotify: Option<String>,
+    file: String,
 }

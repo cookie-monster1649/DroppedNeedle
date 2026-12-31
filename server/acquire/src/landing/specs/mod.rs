@@ -40,7 +40,7 @@ mod tests;
 pub(crate) use self::artist_proof::has_unwanted_tribute_marker;
 pub use self::artist_proof::{
     ArtistMismatchProof, ArtistProof, album_version, artist_mismatch_proof, artist_only_mismatch,
-    artist_proof, checked_pairs,
+    artist_proof, checked_pairs, heard_requested,
 };
 pub(super) use self::artist_proof::{file_artist_tag, normalized_isrcs};
 pub(crate) use self::file_checks::{EditionMarkerSeverity, preflight_edition_marker};
@@ -50,7 +50,7 @@ use self::file_checks::{
 };
 pub(crate) use self::match_checks::words_within;
 use self::match_checks::{
-    ArtistEvidence, CloseAlbumMatch, CloseTrackMatch, FilesAccountedFor, IdsAgree,
+    ArtistEvidence, CloseAlbumMatch, CloseTrackMatch, FilesAccountedFor, ForeignArtists, IdsAgree,
     NotAlreadyImported, OwnArtist, PinnedEdition, ReleaseFound, RightTrack,
 };
 pub use self::match_checks::{artist_conflict, artist_conflicts};
@@ -162,6 +162,9 @@ pub struct Target {
     /// song on an album of that name by the artist). Without it the file
     /// is a weak match and the next source is tried.
     pub album_copy_proven: bool,
+    /// Fork: a playlist song; its album's copy may stand for it on proof
+    /// ([`proven_album_copy`]).
+    pub playlist_song: bool,
     /// For a track download: the album release acquisition resolved the
     /// track to and the track's (disc, track) position on it.
     pub album_positions: Option<(String, Vec<crate::downloads::TrackPosition>)>,
@@ -191,6 +194,10 @@ pub struct Target {
     pub expected_track_count: Option<usize>,
     /// Expected track title when the download plan holds a single expected track.
     pub expected_single_title: Option<String>,
+    /// Fork: for a want (asked for by name), the asked length in seconds,
+    /// from the provider that named the track. A file agreeing with the
+    /// ask by name and this length lands by itself (`landing::want`).
+    pub want_seconds: Option<f64>,
 }
 
 impl Target {
@@ -215,6 +222,34 @@ pub struct QualityPolicy {
     /// True when the owned album has a corrupt FLAC MD5 or unmeasurable track,
     /// allowing an equal-tier clean copy to pass the upgrade floor.
     pub has_corrupt_owned: bool,
+}
+
+impl QualityPolicy {
+    /// Fork: drop every recipe entry above `cap` and lower the band's
+    /// ceiling to match. Left as is when the cap is not below the ceiling or
+    /// would leave no entry (warned).
+    pub fn cap_for_upgrade(&mut self, cap: &str) {
+        use droppedneedle_kernel::runtime_config::sections::{recipe_within, tier_rank};
+        let (Some(cap_rank), Some(max_rank)) = (tier_rank(cap), tier_rank(&self.quality_max))
+        else {
+            return;
+        };
+        if cap_rank >= max_rank {
+            return;
+        }
+        let Some(recipe) = recipe_within(&self.quality_recipe, cap) else {
+            tracing::warn!(
+                cap,
+                "upgrade_quality_max leaves no recipe entry; using the full recipe"
+            );
+            return;
+        };
+        self.quality_recipe = recipe;
+        cap.clone_into(&mut self.quality_max);
+        if tier_rank(&self.quality_min).is_some_and(|min| min > cap_rank) {
+            cap.clone_into(&mut self.quality_min);
+        }
+    }
 }
 
 impl Default for QualityPolicy {
@@ -267,6 +302,7 @@ pub fn match_specs() -> Vec<Box<dyn ImportSpec>> {
         Box::new(ReleaseFound),
         Box::new(PinnedEdition),
         Box::new(IdsAgree),
+        Box::new(ForeignArtists),
         Box::new(CloseAlbumMatch),
         Box::new(ArtistEvidence),
         Box::new(OwnArtist),

@@ -79,6 +79,7 @@ fn release() -> Release {
                 position: index as u32 + 1,
                 absolute_position: index as u32 + 1,
                 length_ms: None,
+                links: Vec::new(),
             })
             .collect(),
         ..Release::default()
@@ -3150,6 +3151,7 @@ mod loose_songs {
                     absolute_position: (idx + 1) as u32,
                     length_ms: *length_ms,
                     isrcs: Vec::new(),
+                    links: Vec::new(),
                     genres: Vec::new(),
                 })
                 .collect(),

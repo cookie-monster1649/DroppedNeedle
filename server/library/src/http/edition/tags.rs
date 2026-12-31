@@ -4,7 +4,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use droppedneedle_auth::Curator;
+use droppedneedle_auth::{Admin, Curator};
 use droppedneedle_kernel::error::ApiError;
 use droppedneedle_kernel::extract::ValidJson;
 use serde::{Deserialize, Serialize};
@@ -30,9 +30,14 @@ impl From<EditionTagsError> for ApiError {
 /// Preview the edition's tags in the album's files.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct EditionTagsBody {
-    /// The album's edition, as the edition status showed it.
+    /// The album's edition, as the edition status showed it. Fork: for an
+    /// album with an accepted Deezer match and no MusicBrainz link,
+    /// `deezer:` and the match's `provider_album_id`, which writes the
+    /// match's album, album artist, artist, title, track number, date,
+    /// ISRC and label, and no MusicBrainz id.
     pub release_mbid: String,
-    /// The `identity_revision` the edition status showed.
+    /// The `identity_revision` the edition status showed; 0 for a
+    /// `deezer:` edition.
     pub expected_identity_revision: i64,
 }
 
@@ -417,4 +422,181 @@ pub async fn undo_edition_tags(
     })
     .await?;
     Ok(Json(handle.into()))
+}
+
+/// Fork: the MusicBrainz artist an artist suggestion links.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SuggestedMusicBrainzArtistView {
+    pub musicbrainz_artist_id: String,
+    pub name: String,
+    /// MusicBrainz's short note on who this is.
+    pub disambiguation: Option<String>,
+}
+
+/// Fork: the library artist an artist suggestion merges into.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SuggestedMergeView {
+    pub artist_id: String,
+    pub name: String,
+    /// The revision the merge names.
+    pub artist_revision: i64,
+    /// Its MusicBrainz link, which the merge keeps.
+    pub musicbrainz_artist_id: Option<String>,
+}
+
+/// Fork: an artist with no MusicBrainz link, and what to do about it.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ArtistSuggestionView {
+    pub artist_id: String,
+    pub name: String,
+    /// The revision a link or merge names.
+    pub artist_revision: i64,
+    /// Albums the artist leads.
+    pub album_count: i64,
+    /// Indexed tracks crediting the artist.
+    pub track_count: i64,
+    /// Link the artist to this MusicBrainz artist; null when a merge is
+    /// suggested instead.
+    pub musicbrainz: Option<SuggestedMusicBrainzArtistView>,
+    /// Merge the artist into this one.
+    pub merge: Option<SuggestedMergeView>,
+    /// The artist's page on Deezer, whose picture the artist shows.
+    pub deezer_url: Option<String>,
+    /// Deezer fans, a hint of who this is.
+    pub fans: Option<i64>,
+    /// Why nothing settled it yet, one short line (fork: the evidence
+    /// ladder); null until the ladder checked it.
+    pub open_reason: Option<String>,
+}
+
+impl From<crate::artist_match::ArtistSuggestion> for ArtistSuggestionView {
+    fn from(found: crate::artist_match::ArtistSuggestion) -> Self {
+        Self {
+            artist_id: found.artist_id,
+            name: found.name,
+            artist_revision: found.artist_revision,
+            album_count: found.album_count,
+            track_count: found.track_count,
+            musicbrainz: found.musicbrainz.map(|(id, name, disambiguation)| {
+                SuggestedMusicBrainzArtistView {
+                    musicbrainz_artist_id: id,
+                    name,
+                    disambiguation,
+                }
+            }),
+            merge: found.merge.map(|target| SuggestedMergeView {
+                artist_id: target.artist_id,
+                name: target.name,
+                artist_revision: target.artist_revision,
+                musicbrainz_artist_id: target.musicbrainz_artist_id,
+            }),
+            deezer_url: found.deezer_url,
+            fans: found.fans,
+            open_reason: found.open_reason,
+        }
+    }
+}
+
+/// Fork: every open artist suggestion.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ArtistSuggestionsView {
+    pub items: Vec<ArtistSuggestionView>,
+}
+
+/// Fork: artists with no MusicBrainz link, each with a library artist that
+/// is plainly the same to merge into or the MusicBrainz artist of the same
+/// name to link. Taking one goes through the artist merge or the
+/// MusicBrainz link routes.
+#[utoipa::path(
+    get,
+    tag = "library management",
+    path = "/api/v3/library/artist-suggestions",
+    responses(
+        (status = 200, description = "Every open suggestion", body = ArtistSuggestionsView),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Curator role required"),
+    )
+)]
+pub async fn list_artist_suggestions(
+    State(suggestions): State<crate::artist_match::ArtistSuggestions>,
+    _caller: Curator,
+) -> Result<Json<ArtistSuggestionsView>, ApiError> {
+    let found = blocking(move || suggestions.open()).await?;
+    Ok(Json(ArtistSuggestionsView {
+        items: found.into_iter().map(Into::into).collect(),
+    }))
+}
+
+/// Fork: an artist's suggestion is not them ("Not it"). It is not offered
+/// again.
+#[utoipa::path(
+    delete,
+    tag = "library management",
+    path = "/api/v3/library/artists/{id}/suggestion",
+    params(("id" = String, Path, description = "Local artist id")),
+    responses(
+        (status = 204, description = "Turned down"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Curator role required"),
+        (status = 404, description = "The artist has no open suggestion (NO_ARTIST_SUGGESTION)"),
+    )
+)]
+pub async fn decline_artist_suggestion(
+    State(suggestions): State<crate::artist_match::ArtistSuggestions>,
+    caller: Curator,
+    Path(artist_id): Path<String>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    let user = caller.user_id().to_owned();
+    blocking(move || suggestions.decline(&artist_id, &user)).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+/// Fork: what "Accept all exact-name best guesses" covers or did.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ExactGuessesView {
+    /// Guesses it covers (GET), or linked (POST).
+    pub count: usize,
+    /// Guesses left because another record holds the artist (POST only).
+    pub left: usize,
+}
+
+/// Fork: how many open best guesses are exact-name and the only
+/// MusicBrainz artist of their name. Ambiguous names are never counted.
+#[utoipa::path(
+    get,
+    tag = "library management",
+    path = "/api/v3/library/artist-suggestions/exact-name",
+    responses(
+        (status = 200, description = "Guesses the bulk accept covers", body = ExactGuessesView),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Admin role required"),
+    )
+)]
+pub async fn count_exact_guesses(
+    State(suggestions): State<crate::artist_match::ArtistSuggestions>,
+    _caller: Admin,
+) -> Result<Json<ExactGuessesView>, ApiError> {
+    let count = blocking(move || suggestions.exact_guesses().map(|found| found.len())).await?;
+    Ok(Json(ExactGuessesView { count, left: 0 }))
+}
+
+/// Fork: link every exact-name best guess that is the only MusicBrainz
+/// artist of its name, as the calling admin.
+#[utoipa::path(
+    post,
+    tag = "library management",
+    path = "/api/v3/library/artist-suggestions/exact-name",
+    responses(
+        (status = 200, description = "Guesses linked", body = ExactGuessesView),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Admin role required"),
+    )
+)]
+pub async fn accept_exact_guesses(
+    State(suggestions): State<crate::artist_match::ArtistSuggestions>,
+    caller: Admin,
+) -> Result<Json<ExactGuessesView>, ApiError> {
+    let user = caller.user_id().to_owned();
+    let (count, left) = blocking(move || suggestions.accept_exact_guesses(&user)).await?;
+    Ok(Json(ExactGuessesView { count, left }))
 }

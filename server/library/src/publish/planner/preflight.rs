@@ -263,7 +263,11 @@ pub fn seal_rows(
             .identity
             .release_mbid
             .starts_with(crate::management::custom::LOCAL_PREFIX);
-        let album_release_group_mbid = if is_local {
+        // Fork: an album written from its accepted Deezer match has no
+        // MusicBrainz identity either; its seal holds none.
+        let is_provider =
+            crate::provider_match::edition::is_edition_id(&item.identity.release_mbid);
+        let album_release_group_mbid = if is_local || is_provider {
             row.album_release_group_mbid.clone().unwrap_or_default()
         } else {
             row.album_release_group_mbid.clone().ok_or_else(changed)?

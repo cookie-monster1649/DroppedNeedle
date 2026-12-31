@@ -1,7 +1,7 @@
 <!--
 	One playlist in the Playlists page's lists: a small cover, the name, the
-	song count, where it came from when it was imported, the owner on a
-	shared one, and a warning only while its sync needs a look. The
+	song count, where it came from when it was imported and the owner on a
+	shared one. The
 	whole row opens the playlist. Play and Shuffle show on hover and on
 	keyboard focus; a touch screen leaves them to the playlist's page.
 -->
@@ -9,7 +9,6 @@
 	import type { PlaylistSummary } from '$lib/api/playlists';
 	import { getSourceColor, getSourceLabel, playlistSourceType } from '$lib/utils/sources';
 	import { withBasePath } from '$lib/utils/basePath';
-	import { TriangleAlert } from 'lucide-svelte';
 	import JellyfinIcon from '$lib/media/icons/JellyfinIcon.svelte';
 	import ListenBrainzIcon from '$lib/media/icons/ListenBrainzIcon.svelte';
 	import NavidromeIcon from '$lib/media/icons/NavidromeIcon.svelte';
@@ -17,7 +16,6 @@
 	import SpotifyIcon from '$lib/media/icons/SpotifyIcon.svelte';
 	import PlaylistMosaic from '$lib/media/PlaylistMosaic.svelte';
 	import PlaylistPlayButtons from './PlaylistPlayButtons.svelte';
-	import { syncAttentionLine } from './syncStates';
 	import type { Attachment } from 'svelte/attachments';
 
 	interface Props {
@@ -31,15 +29,6 @@
 	let sourceType = $derived(playlistSourceType(playlist));
 	let sourceLabel = $derived(sourceType ? getSourceLabel(sourceType) : null);
 	let sourceColor = $derived(sourceType ? getSourceColor(sourceType) : null);
-
-	// Only the owner's Spotify and ListenBrainz lists carry inline sync attention from the list read.
-	let syncWarning = $derived(
-		playlist.is_owner &&
-			playlist.sync_attention &&
-			(sourceType === 'spotify' || sourceType === 'listenbrainz')
-			? syncAttentionLine(playlist.sync_attention, sourceType)
-			: null
-	);
 
 	let songs = $derived(`${playlist.track_count} song${playlist.track_count === 1 ? '' : 's'}`);
 	let owner = $derived(
@@ -83,13 +72,6 @@
 			{/if}
 			{#if owner}
 				<span>{owner}</span>
-			{/if}
-			{#if syncWarning}
-				<span class="pl-row__warn" title={syncWarning.text}>
-					<TriangleAlert class="size-3" aria-hidden="true" />
-					<span>{syncWarning.short}</span>
-					<span class="sr-only">: {syncWarning.text}</span>
-				</span>
 			{/if}
 		</p>
 	</a>
@@ -173,8 +155,7 @@
 	.pl-row__meta > span {
 		white-space: nowrap;
 	}
-	.pl-row__source,
-	.pl-row__warn {
+	.pl-row__source {
 		display: inline-flex;
 		flex: none;
 		align-items: center;
@@ -182,9 +163,6 @@
 	}
 	.pl-row__source {
 		color: var(--pl-source);
-	}
-	.pl-row__warn {
-		color: var(--color-warning);
 	}
 
 	.pl-row__actions {

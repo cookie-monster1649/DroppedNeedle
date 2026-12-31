@@ -35,6 +35,7 @@ mod choose;
 
 pub(super) use self::choose::file_name_parts;
 pub(crate) use self::choose::is_various;
+pub use self::choose::set_aside_copies;
 pub use self::choose::{
     FilePlan, album_copy_proven, album_tag, album_tag_str, choose, heard_own_album_recording,
     merged_recordings, plan, plan_holding, position_in_name, song_from_another_edition,
@@ -175,24 +176,32 @@ impl FoundRelease {
                     .any(|at| at.disc == track.disc && at.track == track.position)
             })
         };
+        // Fork: a song from another release of it (another edition, a
+        // soundtrack, a compilation) carries another recording id and sits
+        // at another position: its title still names it. The length check
+        // (`wrong_track`) guards the title match.
+        let by_title = || {
+            let title = target.track_title.as_deref()?;
+            self.scored
+                .pairs
+                .iter()
+                .filter(|pair| string_dist(&track_of(pair).title, title) <= 0.2)
+                .min_by(|a, b| a.distance.total_cmp(&b.distance))
+        };
         if let Some(recording) = target.recording_mbid.as_deref() {
             return self
                 .scored
                 .pairs
                 .iter()
                 .find(|pair| track_of(pair).recording_id.eq_ignore_ascii_case(recording))
-                .or_else(by_position);
+                .or_else(by_position)
+                .or_else(by_title);
         }
         if let Some(pair) = by_position() {
             return Some(pair);
         }
-        if let Some(title) = target.track_title.as_deref() {
-            return self
-                .scored
-                .pairs
-                .iter()
-                .filter(|pair| string_dist(&track_of(pair).title, title) <= 0.2)
-                .min_by(|a, b| a.distance.total_cmp(&b.distance));
+        if target.track_title.is_some() {
+            return by_title();
         }
         match self.scored.pairs.as_slice() {
             [only] => Some(only),

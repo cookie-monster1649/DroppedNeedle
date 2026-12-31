@@ -111,7 +111,12 @@ pub fn artwork(
     ArtworkService::new(
         cache,
         LocalArtwork::new(platform.db.clone(), platform.config.manual_covers_dir()),
-        Arc::new(inputs.providers.coverart.clone()),
+        // Fork: stand-in ids take their source's cover.
+        Arc::new(art::source_covers::SourceCovers::new(
+            Arc::new(inputs.providers.coverart.clone()),
+            Arc::new(inputs.providers.images.clone()),
+            platform.db.clone(),
+        )),
         platform.settings.live(),
         Arc::new(inputs.providers.images.clone()),
         Arc::new(metadata::precache::CatalogArtistImages(artists)),

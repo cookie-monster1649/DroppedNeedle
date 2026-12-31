@@ -1700,3 +1700,38 @@ fn flattened_multidisc_deezer_album_aligns_in_preferred_and_song_modes_while_pin
         Ok(1)
     );
 }
+
+/// Fork: with upgrade_quality_max at mp3_320 an upgrade takes MP3 320
+/// even when FLAC is offered, while a request still takes FLAC.
+#[test]
+fn upgrade_quality_max_holds_upgrades_below_flac() {
+    let mut saved = droppedneedle_kernel::runtime_config::sections::DownloadPolicy {
+        quality_cutoff: "mp3_320".to_owned(),
+        upgrade_quality_max: "mp3_320".to_owned(),
+        ..Default::default()
+    };
+    saved.quality_recipe = recipe_for_range("mp3_320", "lossless", &[]);
+    let policy = UsenetPolicy::from_saved(&saved);
+    let paid = AccountFlags {
+        can_stream_lossless: Some(true),
+        can_stream_hq: Some(true),
+    };
+    let request = AddFor::default();
+    let upgrade = AddFor {
+        upgrade: true,
+        ..AddFor::default()
+    };
+    assert_eq!(choose_bitrate(paid, &policy, request), Some(Bitrate::Flac));
+    assert_eq!(
+        choose_bitrate(paid, &policy, upgrade),
+        Some(Bitrate::Mp3At320)
+    );
+    // At the default cap of lossless an upgrade still takes FLAC.
+    let open = UsenetPolicy::from_saved(
+        &droppedneedle_kernel::runtime_config::sections::DownloadPolicy {
+            upgrade_quality_max: "lossless".to_owned(),
+            ..saved
+        },
+    );
+    assert_eq!(choose_bitrate(paid, &open, upgrade), Some(Bitrate::Flac));
+}

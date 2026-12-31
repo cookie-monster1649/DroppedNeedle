@@ -40,6 +40,7 @@ fn release(group: &str, title: &str, count: usize) -> Release {
                 absolute_position: index as u32 + 1,
                 length_ms: Some(200_000),
                 isrcs: Vec::new(),
+                links: Vec::new(),
             })
             .collect(),
         ..Release::default()
@@ -95,10 +96,17 @@ fn thresholds_and_gates() {
             Verdict::Identified(0),
         ),
         (
-            "lone candidate, one plain track of two",
+            "lone candidate, one plain track of two, album named otherwise",
+            local(1, 0, false),
+            vec![release("group-a", "Harbour Lights", 2)],
+            Verdict::Insufficient,
+        ),
+        // Fork: one file of a longer release the album names exactly.
+        (
+            "lone candidate, one plain track of two, album named exactly",
             local(1, 0, false),
             vec![night(2)],
-            Verdict::Insufficient,
+            Verdict::Identified(0),
         ),
         (
             "lone candidate, one tagged track",
@@ -891,6 +899,7 @@ fn pressing(id: &str, country: &str, count: usize, track_ms: u64) -> Release {
             absolute_position: index as u32 + 1,
             length_ms: Some(track_ms),
             isrcs: Vec::new(),
+            links: Vec::new(),
         })
         .collect();
     release
@@ -1281,4 +1290,25 @@ fn edition_preferences_match_release_disambiguation() {
         Verdict::Identified(1),
         "release.disambiguation should mark deluxe edition for original-album preference"
     );
+}
+
+#[test]
+fn same_recording_words_tells_pressings_from_recordings() {
+    assert!(same_recording_words(
+        "Night Shift",
+        "Night Shift (Deluxe Edition)"
+    ));
+    assert!(same_recording_words(
+        "Night Shift [Remastered]",
+        "Night Shift"
+    ));
+    assert!(!same_recording_words("Night Shift", "Night Shift (Live)"));
+    assert!(!same_recording_words(
+        "Night Shift (Demos)",
+        "Night Shift (Deluxe)"
+    ));
+    assert!(same_recording_words(
+        "Live at Leeds",
+        "Live at Leeds (Deluxe)"
+    ));
 }

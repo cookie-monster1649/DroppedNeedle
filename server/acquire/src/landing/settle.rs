@@ -247,7 +247,16 @@ impl LandingService {
         self.record_wrong_product(task, target, &held, imported_tracks.len())
             .await;
         let attempted_hold = held.len();
-        let held_count = self.hold(task, target, landing, Some(found), held).await;
+        let held_count = self
+            .hold(
+                task,
+                target,
+                landing,
+                Some(found),
+                Some(&found.release),
+                held,
+            )
+            .await;
         let unheld = attempted_hold.saturating_sub(held_count);
 
         // What the release still lacks after this landing: the next
@@ -354,6 +363,7 @@ impl LandingService {
             local_only,
             imported_sources,
             format_set_held: false,
+            whole_copy: false,
             note: None,
             partial_upgrade,
         }
@@ -404,6 +414,7 @@ impl LandingService {
         target: &Target,
         landing: &Landing,
         found: Option<&FoundRelease>,
+        verify: Option<&droppedneedle_library::matching::Release>,
         held: Vec<Held<'_>>,
     ) -> usize {
         if held.is_empty() {
@@ -419,6 +430,7 @@ impl LandingService {
                     target,
                     item.file,
                     paired,
+                    verify,
                     &root,
                     item.code,
                     &item.detail,
@@ -466,6 +478,7 @@ impl LandingService {
             local_only,
             imported_sources,
             format_set_held,
+            whole_copy,
             note,
             partial_upgrade: _,
         } = acted;
@@ -570,6 +583,44 @@ impl LandingService {
             files_unheld: unheld,
             local_only,
             format_set_held,
+            whole_copy,
         }
     }
+}
+
+/// Fork: a want held for want of a release, with a file that agrees with
+/// the ask: that file lands by itself, so no other copy is fetched.
+pub(super) fn want_agreed(target: &Target, landing: &Landing, decision: &Decision) -> bool {
+    matches!(
+        &decision.outcome,
+        Outcome::Hold {
+            code: Reason::NoRelease,
+            ..
+        }
+    ) && super::want::want_key(target).is_some()
+        && landing
+            .audio
+            .iter()
+            .any(|file| super::want::agrees(target, file))
+}
+
+/// Fork: a weak-match hold on the album's names alone. The files pair with
+/// every track of the matched release, carry nothing beyond it, and are
+/// close enough as a whole to import but for the album title or artist.
+/// Files that name other tracks are far from the release and are not this.
+pub(super) fn whole_copy(decision: &Decision, matched: &MatchSummary) -> bool {
+    matches!(
+        &decision.outcome,
+        Outcome::Hold {
+            code: Reason::WeakMatch,
+            ..
+        }
+    ) && matched.best().is_some_and(|found| {
+        !found.scored.names_agree
+            && !found.scored.pairs.is_empty()
+            && found.scored.missing.is_empty()
+            && found.scored.unmatched.is_empty()
+            && found.scored.library_distance()
+                <= droppedneedle_library::matching::decide::ACCEPT_ALBUM
+    })
 }

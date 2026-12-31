@@ -61,6 +61,8 @@ use super::views::label_items;
 /// indexed track across configured roots when an admin opens the overview or
 /// builds a Review updates plan.
 const TRACK_WALKS: &[&str] = &[
+    // The link loop reads every indexed path once per pass, off the request path.
+    "droppedneedle_acquire::playlist_import::sql::INDEXED_TRACK_PATHS",
     "droppedneedle_catalog::collections::rotation::sql::ADDED_RECENTLY",
     "droppedneedle_catalog::collections::rotation::sql::NEVER_PLAYED",
     "droppedneedle_catalog::collections::rotation::sql::LOSSLESS",
@@ -208,12 +210,18 @@ const GUARDED_SCAN_TABLES: &[(&str, &[&str], &[Allowlist])] = &[
             TRACK_ROOT_LONG_READS,
             TRACK_ROOT_ADMIN_READS,
             TRACK_WRITE_BREAKS,
+            FORK_TRACK_WALKS,
         ],
     ),
     (
         "local_albums",
         &["root_id"],
-        &[ALBUM_WALKS, VIEW_ALBUM_WALKS, ALBUM_ROOT_ADMIN_READS],
+        &[
+            ALBUM_WALKS,
+            VIEW_ALBUM_WALKS,
+            ALBUM_ROOT_ADMIN_READS,
+            FORK_ALBUM_WALKS,
+        ],
     ),
     ("library_play_history", &[], &[PLAY_HISTORY_WALKS]),
     ("media_imported_listens", &[], &[IMPORTED_LISTENS_WALKS]),
@@ -225,9 +233,14 @@ const GUARDED_SCAN_TABLES: &[(&str, &[&str], &[Allowlist])] = &[
             DOWNLOAD_LIVE_TASK_READS,
             DOWNLOAD_SETTLED_TASK_READS,
             DOWNLOAD_WRITE_BREAKS,
+            FORK_DOWNLOAD_TASK_WALKS,
         ],
     ),
-    ("catalog_playlist_tracks", &[], &[PLAYLIST_TRACK_WALKS]),
+    (
+        "catalog_playlist_tracks",
+        &[],
+        &[PLAYLIST_TRACK_WALKS, FORK_PLAYLIST_TRACK_WALKS],
+    ),
     (
         "library_identify_jobs",
         &["state", "priority"],
@@ -404,6 +417,48 @@ const IDENTIFY_FINISHED_JOB_READS: &[&str] = &[];
 /// relinking.
 const PLAYLIST_TRACK_WALKS: &[&str] =
     &["droppedneedle_catalog::collections::sql::PLAYLISTS_TO_LINK"];
+
+/// Fork: background passes the fork ran before upstream added this gate,
+/// unchanged since: the import's occupant check over one root's tracks.
+const FORK_TRACK_WALKS: &[&str] = &["droppedneedle_library::import::sql::OCCUPANT_AVAILABILITY"];
+
+/// Fork: album walks of the fork's background and admin passes: the
+/// continuation corrections' same-folder and same-release checks, the
+/// catalogue's held albums and artist groups, and Check albums' waiting
+/// list (the fork's best-guess rules make the upstream statement a walk).
+const FORK_ALBUM_WALKS: &[&str] = &[
+    "droppedneedle_library::corrections::sql::SAME_FOLDER_ALBUMS",
+    "droppedneedle_library::corrections::sql::SAME_RELEASE_ALBUMS",
+    "droppedneedle_library::edition::sql::WAITING_ALBUM_COUNT",
+    "droppedneedle_library::edition::sql::WAITING_ALBUM_PAGE",
+    "droppedneedle_library::sources::sql::CATALOGUE_HELD",
+    "droppedneedle_library::sources::sql::ARTIST_ALBUM_GROUPS",
+];
+
+/// Fork: download task reads of the fork's background passes (Spotify
+/// imports' open wants, source leftovers, stand-in repoints, the catalogue
+/// linker and the playlist linker's want lookup), by status or ask.
+const FORK_DOWNLOAD_TASK_WALKS: &[&str] = &[
+    "droppedneedle_acquire::imports::sql::OPEN_WANTS",
+    "droppedneedle_acquire::requests::source_leftovers::sql::SETTLED_SOURCE_TASKS",
+    "droppedneedle_acquire::stand_ins::sql::STOP_OWNED_TASKS",
+    "droppedneedle_acquire::stand_ins::sql::REPOINT_TASKS",
+    "droppedneedle_library::sources::sql::ASKED_STAND_INS",
+    "droppedneedle_library::sources::sql::OPEN_UNLINKED",
+    "droppedneedle_library::sources::sql::UNSETTLED_LINKS",
+    "droppedneedle_catalog::collections::sql::WANTED_TRACKS",
+];
+
+/// Fork: the playlist linker (`link_library`) walks the unlinked entries
+/// on its loop, and a held song's want looks up its playlist position by
+/// name.
+const FORK_PLAYLIST_TRACK_WALKS: &[&str] = &[
+    "droppedneedle_catalog::collections::sql::LINK_LIBRARY",
+    "droppedneedle_catalog::collections::sql::UNLINKED_BY_NAME",
+    "droppedneedle_catalog::collections::sql::UNLINKED_ENTRIES",
+    "droppedneedle_catalog::collections::sql::LINKED_REMOVED",
+    "droppedneedle_acquire::held::sql::WANT_ASK",
+];
 
 /// Before the first ANALYZE (a fresh install) the planner has no
 /// statistics, and an index led by `availability` can look as good as a

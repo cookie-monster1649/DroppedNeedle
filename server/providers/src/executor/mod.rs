@@ -138,6 +138,23 @@ pub struct Request {
     pub peer_policy: PeerPolicy,
 }
 
+impl Request {
+    /// Fork: true when the URL or body holds a stand-in id.
+    pub(super) fn carries_virtual_id(&self) -> bool {
+        crate::virtual_ids::mentions_virtual(self.url.as_str())
+            || match &self.body {
+                Body::Empty => false,
+                Body::Form(fields) => fields.iter().any(|(key, value)| {
+                    crate::virtual_ids::mentions_virtual(key)
+                        || crate::virtual_ids::mentions_virtual(value)
+                }),
+                Body::Json(bytes) => {
+                    crate::virtual_ids::mentions_virtual(&String::from_utf8_lossy(bytes))
+                }
+            }
+    }
+}
+
 impl std::fmt::Debug for Request {
     // The path or query can hold a key, so only the method and host show.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -485,6 +502,18 @@ impl Reply {
     #[must_use]
     pub(crate) fn provider(&self) -> &'static str {
         self.provider
+    }
+
+    /// Fork: a reply built by a test, for a classifier test.
+    #[cfg(test)]
+    pub(crate) fn for_test(provider: &'static str, status: u16, body: &str) -> Self {
+        Self {
+            provider,
+            status,
+            headers: Vec::new(),
+            body: body.as_bytes().to_vec(),
+            peer_public: None,
+        }
     }
 
     /// The status code.

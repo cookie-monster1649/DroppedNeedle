@@ -31,7 +31,7 @@ use super::models::{
 };
 use super::{PlaylistRequestError, PlaylistRequests, count, missing_album};
 use crate::dispatch::DispatchOrigin;
-use crate::imports::spotify_albums::same_title;
+use crate::imports::file_albums::same_title;
 use crate::requests::auth::auto_approves;
 use crate::requests::batches::BatchFiling;
 use crate::requests::batches::models::{BatchOutcome, BatchSource};

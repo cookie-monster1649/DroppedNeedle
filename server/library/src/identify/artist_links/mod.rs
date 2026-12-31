@@ -38,6 +38,15 @@ mod manual;
 mod proofs;
 mod settle;
 
+// Fork: provider (Deezer) artist links.
+pub use manual::{
+    ProviderLinkOutcome, hand_over_stand_in, set_from_provider_link, set_from_provider_link_by,
+};
+pub use settle::{
+    LINK_BULK_EXACT_NAME, LINK_DEEZER_ONLY, LINK_FROM_ALBUMS, LINK_FROM_COARTIST, LINK_FROM_DEEZER,
+    LINK_FROM_DEEZER_TRACKS, LINK_FROM_ISRC, LINK_FROM_LABEL, LINK_SOLE_NAME_DEEZER,
+};
+
 pub use manual::{
     ArtistLink, ArtistLinkError, LinkRefusal, LinkSource, StoredLink, artist_link, clear_by_person,
     set_by_person,

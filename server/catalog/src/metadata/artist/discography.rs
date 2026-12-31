@@ -431,6 +431,11 @@ impl Catalog {
         offset: u32,
         limit: u32,
     ) -> Result<ArtistReleases, CatalogError> {
+        // Fork: a stand-in artist's discography is the library's.
+        if droppedneedle_providers::virtual_ids::is_virtual(mbid) {
+            let local = self.source_discography(mbid).await?;
+            return Ok(paged(local, offset, limit, true, CatalogSource::Library));
+        }
         let listed = self
             .release_groups(mbid, RequestPriority::UserInitiated)
             .await
@@ -465,6 +470,40 @@ impl Catalog {
         raw_mbid: &str,
     ) -> Result<OwnedReleases, CatalogError> {
         let mbid = self.checked_artist_mbid(raw_mbid).await?;
+        // Fork: a stand-in artist owns what the library holds by it.
+        if droppedneedle_providers::virtual_ids::is_virtual(&mbid) {
+            let local = self.source_discography(&mbid).await?;
+            let all: Vec<&ReleaseItem> = local
+                .albums
+                .iter()
+                .chain(&local.eps)
+                .chain(&local.singles)
+                .collect();
+            let ids: Vec<String> = all.iter().map(|item| item.id.clone()).collect();
+            let (owned, _) = self.album_flags(view, &ids).await;
+            // Fork: the catalogue lists albums not held, too; only what
+            // the server holds is owned.
+            let items = all
+                .into_iter()
+                .filter_map(|item| {
+                    let held = owned.get(&item.id.to_ascii_lowercase())?;
+                    Some(OwnedRelease {
+                        id: item.id.clone(),
+                        title: item.title.clone(),
+                        primary_type: item.release_type.clone(),
+                        secondary_types: Vec::new(),
+                        year: item.year,
+                        place: held.place,
+                        local_album_id: held.local_id.clone(),
+                    })
+                })
+                .collect();
+            return Ok(OwnedReleases {
+                items,
+                complete: true,
+                service_status: None,
+            });
+        }
         let (listed, context) =
             scoped(self.release_groups(&mbid, RequestPriority::UserInitiated)).await;
         let Ok(list) = listed else {

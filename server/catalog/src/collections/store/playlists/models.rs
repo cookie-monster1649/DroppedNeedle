@@ -137,9 +137,12 @@ pub struct NewEntry {
     /// The recording `source_type` gave for this entry, lowercase, when
     /// known.
     pub recording_mbid: Option<String>,
-    /// The ISRC a playlist file gave for an entry the library lacked,
-    /// uppercased.
+    /// Fork: the provider's track id, when the entry came from Spotify.
+    pub spotify_track_id: Option<String>,
+    /// Fork: the track's ISRC, upper case, when the provider gave one.
     pub isrc: Option<String>,
+    /// Fork: the Spotify album the track is on.
+    pub spotify_album_id: Option<String>,
 }
 
 /// What a playlist's source said about one song's album, kept with the

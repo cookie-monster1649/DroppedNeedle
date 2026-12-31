@@ -405,3 +405,82 @@ fn live_date_ignores_release_publication_date_and_dated_ancestor_folders() {
     let built = crate::identify::evidence::local_album(&facts, &HashMap::new());
     assert_eq!(built.folder.as_deref(), Some("Live at Brixton"));
 }
+
+/// Fork: a joint album whose files credit one of its artists agrees
+/// when the title agrees and every file pairs; a file the release does
+/// not carry, or another album title, still disagrees.
+#[test]
+fn a_joint_album_agrees_with_one_credited_artist() {
+    let credit = |name: &str, join: &str| crate::matching::CreditedArtist {
+        name: name.to_owned(),
+        join: join.to_owned(),
+        ..crate::matching::CreditedArtist::default()
+    };
+    let release = Release {
+        title: "Heavy Is the Crown".to_owned(),
+        artists: vec![credit("Anderson .Paak", " & "), credit("Cordae", "")],
+        ..release_of(&[("58th Floor", 175), ("Airbender", 89)])
+    };
+    let file = |n: u32, title: &str, secs: f64| LocalTrack {
+        id: format!("t{n}"),
+        title: title.to_owned(),
+        track_number: n,
+        disc_number: 1,
+        duration_secs: Some(secs),
+        ..LocalTrack::default()
+    };
+    let album = |title: &str, tracks: Vec<LocalTrack>| LocalAlbum {
+        title: title.to_owned(),
+        artist: "Anderson .Paak".to_owned(),
+        tracks,
+        ..LocalAlbum::default()
+    };
+    let both = || vec![file(1, "58th Floor", 175.0), file(2, "Airbender", 89.0)];
+    let agree = |local: &LocalAlbum| match_release(local, &release, &HashMap::new()).names_agree;
+    assert!(agree(&album("Heavy Is the Crown", both())));
+    assert!(!agree(&album("Malibu", both())));
+    let mut extra = both();
+    extra.push(file(3, "Come Down", 175.0 + 60.0));
+    assert!(!agree(&album("Heavy Is the Crown", extra)));
+    let other = LocalAlbum {
+        artist: "Cordae Tribute Band".to_owned(),
+        ..album("Heavy Is the Crown", both())
+    };
+    assert!(!agree(&other));
+}
+
+/// Fork: a release credited in another script (a Japanese edition's
+/// "ビリー・アイリッシュ") agrees with files tagged with the artist's own
+/// name, which MusicBrainz's sort name spells; another artist still
+/// disagrees.
+#[test]
+fn a_release_credited_in_another_script_agrees_with_the_artists_own_name() {
+    let release = Release {
+        title: "Happier Than Ever".to_owned(),
+        artists: vec![crate::matching::CreditedArtist {
+            name: "ビリー・アイリッシュ".to_owned(),
+            sort_name: Some("Eilish, Billie".to_owned()),
+            ..crate::matching::CreditedArtist::default()
+        }],
+        ..release_of(&[("Getting Older", 244), ("Lost Cause", 212)])
+    };
+    assert_eq!(release.artist_own_text().as_deref(), Some("Billie Eilish"));
+    let album = |artist: &str| LocalAlbum {
+        title: "Happier Than Ever".to_owned(),
+        artist: artist.to_owned(),
+        tracks: vec![LocalTrack {
+            id: "t7".to_owned(),
+            title: "Lost Cause".to_owned(),
+            track_number: 7,
+            disc_number: 1,
+            duration_secs: Some(213.0),
+            ..LocalTrack::default()
+        }],
+        ..LocalAlbum::default()
+    };
+    let agree = |local: &LocalAlbum| match_release(local, &release, &HashMap::new()).names_agree;
+    assert!(agree(&album("Billie Eilish")));
+    assert!(agree(&album("ビリー・アイリッシュ")));
+    assert!(!agree(&album("Lorde")));
+    assert!(release_artist_dist("Billie Eilish", &release) <= NAME_GATE);
+}

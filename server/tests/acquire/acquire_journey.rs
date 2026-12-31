@@ -448,6 +448,7 @@ async fn an_album_lands_for_whoever_waits_for_it() {
                 quality_waived: false,
                 picker,
                 searched_at: now_s(),
+                edition: None,
             };
             store.pick(&job_id, picked).await.unwrap().unwrap()
         }

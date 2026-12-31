@@ -11,6 +11,7 @@ use super::{
     automatic_blocklist, blocklist, check_before_enqueue, client_error, resolve_target, task_row,
 };
 use crate::client_error::ClientError;
+use crate::dispatch::DispatchOrigin;
 use crate::downloads::TrackPosition;
 use crate::downloads::journal::Journal;
 use crate::downloads::source_tag::SourceTag;
@@ -520,14 +521,17 @@ impl SlskdSource {
             let keep = |hit: &crate::slskd::SearchResult| {
                 !blocked.blocks_file(&hit.username, &hit.filename) && !tried.contains(&hit.username)
             };
-            soulseek::choose(self.repo.as_ref(), &target, keep)
-                .await
-                .map_err(|miss| match miss {
-                    SoulseekMiss::Search(error) => client_error(error),
-                    SoulseekMiss::Nothing { reason, detail } => {
-                        SourceError::rejected(reason, detail)
-                    }
-                })?
+            soulseek::choose(
+                self.repo.as_ref(),
+                &target,
+                task.origin == DispatchOrigin::Upgrade,
+                keep,
+            )
+            .await
+            .map_err(|miss| match miss {
+                SoulseekMiss::Search(error) => client_error(error),
+                SoulseekMiss::Nothing { reason, detail } => SourceError::rejected(reason, detail),
+            })?
         }
         .into_iter()
         .filter(|choice| {

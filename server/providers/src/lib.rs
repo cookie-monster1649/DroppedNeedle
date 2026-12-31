@@ -68,9 +68,11 @@ pub mod skiddle;
 pub mod sonos;
 pub mod soundiiz;
 pub mod spotify;
+// Fork: stand-in ids for non-MusicBrainz metadata sources.
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod ticketmaster;
+pub mod virtual_ids;
 pub mod web_address;
 pub mod wikidata;
 pub mod youtube;
@@ -115,6 +117,8 @@ pub struct ProviderEndpoints {
     pub discogs: String,
     /// iTunes Search endpoint.
     pub itunes: String,
+    /// Fork: Deezer API origin, for the fork's Deezer catalog reads.
+    pub deezer: String,
     /// LRCLIB origin.
     pub lrclib: String,
     /// Wikidata origin.
@@ -319,7 +323,11 @@ impl Providers {
         );
         let itunes =
             itunes::ITunesClient::new(executor(&itunes::SPEC, itunes::SOURCE), &endpoints.itunes);
-        let previews = preview::PreviewClient::new(itunes.clone());
+        let previews = preview::PreviewClient::new(
+            itunes.clone(),
+            executor(&preview::DEEZER_SPEC, preview::DEEZER),
+            &endpoints.deezer,
+        );
         let lrclib = lrclib::LrclibClient::new(
             executor(&lrclib::SPEC, lrclib::SOURCE),
             executor(&lrclib::CUSTOM_SPEC, lrclib::CUSTOM_SOURCE),

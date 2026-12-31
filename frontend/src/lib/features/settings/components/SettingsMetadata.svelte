@@ -7,7 +7,9 @@
 		'audiodb_api_key',
 		'audiodb_name_search_fallback',
 		'direct_remote_images_enabled',
-		'prefer_local_cover_art'
+		'prefer_local_cover_art',
+		// Fork: the Deezer search switch.
+		'deezer_search_enabled'
 	];
 </script>
 
@@ -60,7 +62,12 @@
 				owns: (field) => IMAGE_FIELDS.includes(field as keyof AdvancedSettings),
 				read: () => readAgain(() => advancedQuery.refetch())
 			},
-			rowOf: (field) => (field === 'prefer_local_cover_art' ? 'local-covers' : 'artist-images')
+			rowOf: (field) =>
+				field === 'prefer_local_cover_art'
+					? 'local-covers'
+					: field === 'deezer_search_enabled'
+						? 'deezer-search'
+						: 'artist-images'
 		}
 	);
 	const cleanLyrics = (draft: LyricsSettings): LyricsSettings => {
@@ -188,6 +195,15 @@
 					field="prefer_local_cover_art"
 					label="Local covers first"
 				/>
+			{/snippet}
+		</SettingsRow>
+		<!-- Fork: Deezer beside MusicBrainz in search. -->
+		<SettingsRow
+			block="deezer-search"
+			note="Albums and artists MusicBrainz does not have, marked Deezer."
+		>
+			{#snippet control()}
+				<SettingsSwitch section={images} field="deezer_search_enabled" label="Search Deezer" />
 			{/snippet}
 		</SettingsRow>
 		<SettingsRow

@@ -70,6 +70,7 @@
 	} from '$lib/features/library/queries/LibraryQueries.svelte';
 	import SongPlaceActions from '$lib/features/library/components/SongPlaceActions.svelte';
 	import LocalAlbumPage from './LocalAlbumPage.svelte';
+	import MergeCopiesButton from './MergeCopiesButton.svelte';
 	import {
 		getRatingsQuery,
 		ratingOf,
@@ -638,6 +639,18 @@
 								>
 									Merge copies...
 								</Button>
+								<!-- Fork: fold every copy into one, keeping the best file of each song. -->
+								<MergeCopiesButton
+									copies={localCopies}
+									onmerged={() => {
+										void localAlbumQuery.refetch();
+										void localCopiesQuery.refetch();
+										void goto(albumHref(album.musicbrainz_id), {
+											replaceState: true,
+											noScroll: true
+										});
+									}}
+								/>
 							{/if}
 						{/snippet}
 					</SectionHead>

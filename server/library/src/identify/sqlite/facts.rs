@@ -115,8 +115,23 @@ pub(crate) fn album_facts_on(
         }
         tracks.push(track);
     }
+    drop(stmt);
     if tracks.is_empty() {
         return Ok(None);
+    }
+    // Fork: ISRCs linked to the tracks outside their tags count too.
+    let mut isrcs = conn.prepare(crate::identify::sql::ALBUM_FACT_ISRCS.text())?;
+    let linked = isrcs.query_map(params![local_album_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for link in linked {
+        let (track_id, isrc) = link?;
+        if let Some(track) = tracks
+            .iter_mut()
+            .find(|track| track.local_track_id == track_id)
+        {
+            track.isrcs.push(isrc.trim().to_ascii_uppercase());
+        }
     }
     // In the same read as the facts, so a seal can tell whether the
     // files moved after they were read.

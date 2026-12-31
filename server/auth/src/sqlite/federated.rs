@@ -10,6 +10,7 @@ use super::{AuthDb, is_write_conflict, op_error, sql, store_unavailable};
 use crate::federated::FederatedError;
 use crate::federated::users::{
     NewFederatedUser, ProviderBinding, ROLE_ADMIN, RoleSyncPolicy, StoredUser,
+    new_federated_user_role,
 };
 use crate::times::secs_to_ms;
 use crate::users::models::LibraryMode;
@@ -216,7 +217,13 @@ impl FederatedUsers {
                     return Ok(None);
                 }
                 let role = if has_users {
-                    row.initial_role.as_str()
+                    // Fork: OIDC_NEW_USER_ROLE=trusted lifts a plain user
+                    // role from an OIDC sign-in; a mapped role stays.
+                    if row.initial_role == Role::User {
+                        new_federated_user_role(&row.provider)
+                    } else {
+                        row.initial_role.as_str()
+                    }
                 } else {
                     ROLE_ADMIN
                 };

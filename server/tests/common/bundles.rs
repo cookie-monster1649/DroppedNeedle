@@ -749,7 +749,6 @@ pub fn media_at(
         &providers,
         Arc::new(droppedneedle_acquire::requests::mix::MixGrantHooks::new(
             acquire.mixer.clone(),
-            acquire.spotify_sync.store().clone(),
         )),
         Arc::new(droppedneedle_media::playback::listening_routes::NoTimezoneHooks),
         playback,

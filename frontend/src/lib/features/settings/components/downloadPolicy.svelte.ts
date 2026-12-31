@@ -36,6 +36,8 @@ function toDraft(view: DownloadPolicyView): PolicyDraft {
 	return {
 		...view,
 		search_review: view.search_review ?? 'when_unsure',
+		// Fork: the ceiling an upgrade looks for, open by default.
+		upgrade_quality_max: view.upgrade_quality_max ?? 'lossless',
 		recipe: recipeFromPolicy(view).recipe
 	};
 }
@@ -69,6 +71,7 @@ const ROWS: Partial<Record<keyof PolicyDraft, SettingsBlockId>> = {
 	flac_md5_check: 'audio-verification',
 	protect_dynamic_range: 'audio-verification',
 	dynamic_range_drop_threshold: 'audio-verification',
+	upgrade_quality_max: 'upgrades',
 	search_review: 'picking-a-copy',
 	preflight_score_auto_accept: 'download-behaviour',
 	preflight_score_manual_min: 'download-behaviour',

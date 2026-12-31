@@ -140,6 +140,8 @@ impl PersonalMixBuilder {
     /// asked about before. ListenBrainz names a song by its recording; one
     /// without cannot be told apart from the songs already taken and is
     /// left out.
+    // Fork: only upstream's playlist sync (not built) reads these.
+    #[allow(dead_code)]
     pub(crate) async fn synced_songs(
         &self,
         user_id: &str,
@@ -177,11 +179,13 @@ impl PersonalMixBuilder {
     }
 
     /// Whether ListenBrainz may be read on this server.
+    #[allow(dead_code)]
     pub(crate) fn reads_on(&self) -> bool {
         self.sources.reads_on()
     }
 
     /// Whether `user_id` has connected ListenBrainz.
+    #[allow(dead_code)]
     pub(crate) async fn linked(&self, user_id: &str) -> bool {
         self.sources.identity(user_id).await.is_some()
     }
@@ -220,6 +224,7 @@ impl PersonalMixBuilder {
 }
 
 /// Why a sync's read of a ListenBrainz playlist gave no songs.
+#[allow(dead_code)] // Fork: only upstream's playlist sync (not built) reads this.
 #[derive(Debug)]
 pub(crate) enum SyncReadError {
     /// The owner has not connected ListenBrainz.

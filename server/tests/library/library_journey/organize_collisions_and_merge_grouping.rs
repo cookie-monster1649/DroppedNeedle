@@ -148,6 +148,7 @@ async fn plant_and_confirm_single_track(
             absolute_position: track_number,
             length_ms: len_ms,
             isrcs: Vec::new(),
+            links: Vec::new(),
             genres: Vec::new(),
         }],
         ..Release::default()
@@ -942,6 +943,7 @@ async fn cross_album_audio_sidecar_collisions_and_held_album_no_ghost_claims() {
                 absolute_position: 1,
                 length_ms: len_b,
                 isrcs: Vec::new(),
+                links: Vec::new(),
                 genres: Vec::new(),
             },
             ReleaseTrack {
@@ -954,6 +956,7 @@ async fn cross_album_audio_sidecar_collisions_and_held_album_no_ghost_claims() {
                 absolute_position: 2,
                 length_ms: len_b,
                 isrcs: Vec::new(),
+                links: Vec::new(),
                 genres: Vec::new(),
             },
         ],
@@ -1271,6 +1274,7 @@ fn three_track_release(len_ms: u64) -> Release {
                 absolute_position: n,
                 length_ms: Some(len_ms),
                 isrcs: Vec::new(),
+                links: Vec::new(),
                 genres: Vec::new(),
             })
             .collect(),
@@ -1910,6 +1914,7 @@ async fn shared_folder_sidecars_and_multidisc_album_root_cover() {
                 absolute_position: 1,
                 length_ms: md_len,
                 isrcs: Vec::new(),
+                links: Vec::new(),
                 genres: Vec::new(),
             },
             ReleaseTrack {
@@ -1922,6 +1927,7 @@ async fn shared_folder_sidecars_and_multidisc_album_root_cover() {
                 absolute_position: 2,
                 length_ms: md_len,
                 isrcs: Vec::new(),
+                links: Vec::new(),
                 genres: Vec::new(),
             },
         ],

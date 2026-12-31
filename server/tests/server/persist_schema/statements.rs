@@ -215,7 +215,6 @@ fn state_columns() -> Vec<StateColumn> {
     use droppedneedle_acquire::requests::ledger::{ApprovalState, RequestStatus, WatchKind, WatchState};
     use droppedneedle_acquire::requests::models::RequestKind;
     use droppedneedle_acquire::search_jobs::store::JobStatus;
-    use droppedneedle_acquire::spotify_sync::models::{SyncFailure, SyncHold};
     use droppedneedle_auth::federated::password_import::HashScheme;
     use droppedneedle_auth::session::store::SessionKind;
     use droppedneedle_auth::users::models::{ApiKeyScope, LibraryMode};
@@ -296,18 +295,33 @@ fn state_columns() -> Vec<StateColumn> {
 
     vec![
         // acquire
+        state(
+            "acquire_bulk_items",
+            "state",
+            &droppedneedle_acquire::bulk_requests::ItemState::ALL,
+            droppedneedle_acquire::bulk_requests::ItemState::as_str,
+        ),
+        state(
+            "acquire_bulk_runs",
+            "state",
+            &droppedneedle_acquire::bulk_requests::RunState::ALL,
+            droppedneedle_acquire::bulk_requests::RunState::as_str,
+        ),
         state("acquire_discovery_batch_items", "outcome", &BatchOutcome::ALL, BatchOutcome::as_str),
         state("acquire_discovery_batches", "made_from", &MadeFrom::ALL, MadeFrom::as_str),
         state("acquire_discovery_batches", "request_kind", &RequestKind::ALL, RequestKind::as_str),
         state("acquire_discovery_batches", "source", &BatchSource::ALL, BatchSource::as_str),
         state("acquire_held_entries", "origin", &EntryOrigin::ALL, EntryOrigin::as_str),
+        state(
+            "acquire_want_identities",
+            "provider",
+            &droppedneedle_acquire::requests::identities::WantIdentityProvider::ALL,
+            droppedneedle_acquire::requests::identities::WantIdentityProvider::as_str,
+        ),
         state("acquire_held_entries", "state", &EntryState::ALL, EntryState::as_str),
         state("acquire_held_files", "reason", &Reason::HELD, Reason::code),
         state("acquire_held_files", "root", &HeldRoot::ALL, HeldRoot::as_str),
         state("acquire_held_files", "state", &FileState::ALL, FileState::as_str),
-        state("acquire_playlist_syncs", "failure", &SyncFailure::ALL, SyncFailure::as_str),
-        state("acquire_playlist_syncs", "grant_state", &ApprovalState::ALL, ApprovalState::as_str),
-        state("acquire_playlist_syncs", "hold", &SyncHold::ALL, SyncHold::as_str),
         state("auto_download_approvals", "state", &ApprovalState::ALL, ApprovalState::as_str),
         state("download_attempts", "disposition", &AttemptDisposition::ALL, AttemptDisposition::as_str),
         state("download_attempts", "state", &AttemptState::ALL, AttemptState::as_str),
@@ -417,6 +431,48 @@ fn state_columns() -> Vec<StateColumn> {
         state("auth_users", "role", &Role::ALL, Role::as_str),
         // library
         state("library_album_match_state", "state", &MatchFlagState::ALL, MatchFlagState::as_str),
+        state(
+            "library_album_provider_matches",
+            "match_state",
+            &droppedneedle_library::provider_match::ProviderMatchState::ALL,
+            droppedneedle_library::provider_match::ProviderMatchState::as_str,
+        ),
+        state(
+            "library_album_provider_matches",
+            "provider",
+            &droppedneedle_library::provider_match::MatchProvider::ALL,
+            droppedneedle_library::provider_match::MatchProvider::as_str,
+        ),
+        state(
+            "source_identities",
+            "provider",
+            &droppedneedle_library::provider_match::MatchProvider::ALL,
+            droppedneedle_library::provider_match::MatchProvider::as_str,
+        ),
+        state(
+            "source_identities",
+            "kind",
+            &droppedneedle_providers::virtual_ids::Kind::ALL,
+            |kind| kind.as_str(),
+        ),
+        state(
+            "source_links",
+            "via",
+            &droppedneedle_library::sources::links::LinkVia::ALL,
+            droppedneedle_library::sources::links::LinkVia::as_str,
+        ),
+        state(
+            "source_promotion_checks",
+            "outcome",
+            &droppedneedle_library::sources::CheckOutcome::ALL,
+            droppedneedle_library::sources::CheckOutcome::as_str,
+        ),
+        state(
+            "library_artist_suggestions",
+            "suggestion_state",
+            &droppedneedle_library::artist_match::SuggestionState::ALL,
+            droppedneedle_library::artist_match::SuggestionState::as_str,
+        ),
         state("library_album_takeovers", "cause", &Cause::ALL, Cause::as_str),
         state("library_artist_credit_proofs", "subject_kind", &ProofSubject::ALL, ProofSubject::as_str),
         state("library_artist_reconciliation_state", "state", &CreditState::ALL, CreditState::as_str),
@@ -519,6 +575,21 @@ const DOWNLOAD_SOURCE: &str = "a download source; a plugin's is plugin:<name>";
 /// something else, or a set with no end.
 #[rustfmt::skip]
 const NOT_STATE: &[(&str, &str, &str)] = &[
+    (
+        "acquire_playlist_syncs",
+        "failure",
+        "fork: upstream's playlist sync table, which the fork never writes (its own sync is acquire_spotify_playlist_syncs)",
+    ),
+    (
+        "acquire_playlist_syncs",
+        "grant_state",
+        "fork: upstream's playlist sync table, which the fork never writes (its own sync is acquire_spotify_playlist_syncs)",
+    ),
+    (
+        "acquire_playlist_syncs",
+        "hold",
+        "fork: upstream's playlist sync table, which the fork never writes (its own sync is acquire_spotify_playlist_syncs)",
+    ),
     ("acquire_held_files", "source", DOWNLOAD_SOURCE),
     ("auth_oidc_states", "state", "a random sign-in token"),
     ("auto_download_approvals", "source", "a label for what filed the ask, carried from v2 as written"),
@@ -969,6 +1040,14 @@ const PLAYLIST_FILE_LINKS: &[(&str, &str)] = &[
     (
         "droppedneedle_catalog::collections::sql::LINK_LIBRARY_COPY",
         "link_library_copies hands the entries it linked to hold_listed_albums",
+    ),
+    (
+        "droppedneedle_catalog::collections::sql::LINK_LIBRARY",
+        "fork: link_library hands the entries it linked (RETURNING) to hold_listed_albums",
+    ),
+    (
+        "droppedneedle_catalog::collections::sql::LINK_ENTRY",
+        "fork: link_library hands the entries it linked (RETURNING) to hold_listed_albums",
     ),
     (
         "droppedneedle_library::corrections::sql::REPOINT_PLAYLIST_ROWS",

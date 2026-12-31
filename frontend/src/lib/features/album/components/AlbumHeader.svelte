@@ -54,6 +54,7 @@
 	} from '$lib/features/library/components/edition/editionSheetState.svelte';
 	import AlbumDownloadButton from './AlbumDownloadButton.svelte';
 	import AsyncButton from '$lib/ui/AsyncButton.svelte';
+	import RequestRestButton from './RequestRestButton.svelte';
 	import Button from '$lib/ui/Button.svelte';
 	import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
 	import RatingStars from '$lib/ui/RatingStars.svelte';
@@ -595,6 +596,13 @@
 				</StatusChip>
 			{:else if libraryComplete || !editionCounts}
 				<StatusChip tone="action" size="md" icon={Check}>In your library</StatusChip>
+			{:else if authStore.isTrusted && downloadClientConfigured}
+				<RequestRestButton
+					mbid={releaseGroupMbid || album.musicbrainz_id}
+					copyId={localCopies[0]?.id}
+					kept={editionCounts.kept}
+					total={editionCounts.total}
+				/>
 			{:else}
 				<StatusChip tone="warning" size="md" icon={Check}>
 					In your library<span aria-hidden="true">

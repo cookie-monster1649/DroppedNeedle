@@ -504,6 +504,20 @@ impl<P: SpaceProbe> PublishRun<'_, P> {
                             })?;
                         captured_raw_header = Some((snap, raw_blob));
                         saved
+                    } else if item.adopt.is_some() {
+                        // Fork: a file coming in may have its old tag rewritten.
+                        crate::publish::staging::stage_tags_import(
+                            &temp,
+                            &source,
+                            &item.managed_updates,
+                            pictures.as_deref(),
+                            original_bytes,
+                        )
+                        .map_err(|error| {
+                            error
+                                .track(&item.track_id)
+                                .file(&item.source_root, &item.source_rel)
+                        })?
                     } else {
                         let is_existing_vorbis = item.adopt.is_none()
                             && matches!(

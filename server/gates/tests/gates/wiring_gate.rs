@@ -67,6 +67,10 @@ const RULES: &[Rule] = &[
             GENRES,
             PLACEHOLDER_COVERS,
             (
+                "providers/src/virtual_ids.rs",
+                "Fork: the stand-in id source, filled once when the library is built; the providers are assembled before the library whose data answers it, and an empty slot reads every stand-in id as missing, never as a request",
+            ),
+            (
                 "kernel/src/runtime_config/store.rs",
                 "a settings entry's decrypted value, cached for that one revision; a write replaces the entry whole",
             ),
@@ -94,6 +98,10 @@ const RULES: &[Rule] = &[
                 "sound/src/front.rs",
                 "immutable FFT plan, Hann window, and Slaney mel filter bank built once from compile-time constants",
             ),
+            (
+                "providers/src/spotify.rs",
+                "fork: the reason of the last Spotify 429, handed from the spec's plain classify fn to the caller, which takes it right after the refused call",
+            ),
         ],
     },
     Rule {
@@ -111,7 +119,16 @@ const RULES: &[Rule] = &[
         patterns: &[
             r"(?s)\bfn\s+(?:set|attach)\w*\s*(?:<[^>]*>)?\s*\(\s*&self\s*,\s*\w+\s*:\s*(?:Option<\s*)?(?:(?:\w+::)*Arc<|Box<\s*dyn\b|&\s*(?:'\w+\s+)?dyn\b|impl\b)",
         ],
-        allowed: &[],
+        allowed: &[
+            (
+                "providers/src/virtual_ids.rs",
+                "Fork: fills the stand-in id slot, once, when the library is built (see the OnceLock entry)",
+            ),
+            (
+                "providers/src/musicbrainz/client.rs",
+                "Fork: hands the library's stand-in id source to the client's slot, once, when the library is built",
+            ),
+        ],
     },
     Rule {
         what: "a slot's filled-twice warning",
@@ -196,6 +213,11 @@ fn nothing_is_wired_after_construction() {
 /// parameter or field), each with its reason. An entry covers one site: a
 /// file with two sites of one name lists it twice.
 const LATE_ALLOWED: &[(&str, &str, &str)] = &[
+    (
+        "acquire/src/playlist_import/mod.rs",
+        "public",
+        "the public-playlist match, on only when the environment names a Spotify source",
+    ),
     (
         "acquire/src/probes.rs",
         "sabnzbd",

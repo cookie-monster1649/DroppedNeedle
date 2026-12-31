@@ -15,21 +15,6 @@ vi.mock('$app/navigation', async () => ({
 
 import PlaylistsPage from './+page.svelte';
 
-type Sync = RouteData<'GET /api/v3/playlists/{playlist_id}/sync'>;
-
-const SYNC_OK: Sync = {
-	source: 'spotify',
-	enabled: true,
-	whole_albums: false,
-	grant: 'not_needed',
-	progress: 'caught_up',
-	songs_left: 0,
-	hold: null,
-	failure: null,
-	source_off: false,
-	checked_at: null
-};
-
 // Monday 30 November 2026, 00:00 UTC.
 const NEXT = 1_795_996_800;
 
@@ -63,8 +48,7 @@ const LISTS: PlaylistListItemV3[] = [
 	playlist('indie', 'Indie summer', {
 		kind: 'imported',
 		source_ref: 'spotify:abc',
-		updated_at: 1_767_000_000,
-		sync_attention: { kind: 'playlist_gone', stopped: true }
+		updated_at: 1_767_000_000
 	}),
 	playlist('mix', 'Your Weekly Mix', { kind: 'weekly_mix', source_ref: 'weekly_mix:u1' }),
 	playlist('added', 'Added recently', {
@@ -103,9 +87,7 @@ function routes(
 		'GET /api/v3/me/connections': {
 			connections: spotifyLinked ? [{ service: 'spotify', enabled: true, username: 'me' }] : []
 		},
-		'GET /api/v3/me/rotation': { enabled: true, next_change_at: NEXT, waiting: [], thin: [] },
-		'GET /api/v3/playlists/{playlist_id}/sync': (request) =>
-			request.params.playlist_id === 'indie' ? { ...SYNC_OK, failure: 'playlist_gone' } : SYNC_OK
+		'GET /api/v3/me/rotation': { enabled: true, next_change_at: NEXT, waiting: [], thin: [] }
 	});
 }
 
@@ -144,12 +126,8 @@ describe('the Playlists page', () => {
 		await expect.element(region('Your playlists').getByText('Road trip')).toBeVisible();
 		expect(rowNames()).toEqual(['Road trip', 'Liked Songs', 'Indie summer']);
 
-		// The source shows on an import; a sync shows only when it needs a look.
+		// The source shows on an import.
 		await expect.element(region('Your playlists').getByText('Spotify').first()).toBeVisible();
-		await expect
-			.element(region('Your playlists').getByText('Sync stopped', { exact: true }))
-			.toBeVisible();
-		expect(region('Your playlists').getByText('Sync stopped').elements()).toHaveLength(1);
 
 		const shared = region('Shared with you');
 		await expect.element(shared.getByText('Wedding')).toBeVisible();
@@ -237,7 +215,6 @@ describe('the Playlists page', () => {
 			'GET /api/v3/smart-playlists': () => smart,
 			'GET /api/v3/me/connections': { connections: [] },
 			'GET /api/v3/me/rotation': { enabled: true, next_change_at: NEXT, waiting: [], thin: [] },
-			'GET /api/v3/playlists/{playlist_id}/sync': SYNC_OK,
 			'GET /api/v3/library/tracks': { items: [], total: 142, next: null },
 			'POST /api/v3/smart-playlists/import': ({
 				body
@@ -688,25 +665,5 @@ describe('the Playlists page', () => {
 		await expect
 			.element(page.getByRole('heading', { name: 'Made for you' }))
 			.not.toBeInTheDocument();
-	});
-
-	it('shows inline Sync stopped wording for a ListenBrainz playlist', async () => {
-		routes([
-			playlist('lb-sync', 'LB Mix', {
-				kind: 'imported',
-				source_ref: 'listenbrainz:11111111-1111-4111-8111-111111111111',
-				sync_attention: { kind: 'not_linked', stopped: true }
-			})
-		]);
-		await renderWithQuery(PlaylistsPage, {});
-
-		const yours = region('Your playlists');
-		await expect.element(yours.getByText('LB Mix')).toBeVisible();
-		await expect.element(yours.getByText('Sync stopped', { exact: true })).toBeVisible();
-		await expect
-			.element(
-				yours.getByText(": ListenBrainz isn't connected. Connect it in Profile > Scrobbling.")
-			)
-			.toBeInTheDocument();
 	});
 });

@@ -490,6 +490,96 @@ impl Locator {
         }
     }
 
+    /// Fork: slskd's collision copies of one fetched file, for removal.
+    /// slskd never overwrites: a file whose name is already taken in its
+    /// folder lands as `{stem}_{ticks}.{ext}`, which the exact-name lookup
+    /// never sees. Only with a known size and only copies of exactly that
+    /// size (copies of one transfer are the same bytes), only in the
+    /// folders the file can land in, never through a link.
+    pub fn collision_copies_for_removal(
+        &self,
+        username: &str,
+        remote_filename: &str,
+        size: Option<i64>,
+    ) -> std::io::Result<Vec<PathBuf>> {
+        let Some(expected_size) = size
+            .filter(|size| *size > 0)
+            .and_then(|size| u64::try_from(size).ok())
+        else {
+            return Ok(Vec::new());
+        };
+        let parts: Vec<&str> = remote_filename
+            .split(['/', '\\'])
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect();
+        if parts.is_empty() || parts.contains(&"..") || parts.iter().any(|part| part.contains('\0'))
+        {
+            return Ok(Vec::new());
+        }
+        let mount = match self.downloads.resolve() {
+            Ok(real) => real,
+            Err(FolderFault::Unresolved) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "slskd downloads folder could not be resolved",
+                ));
+            }
+            Err(FolderFault::Link) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "slskd downloads subfolder is a symbolic link",
+                ));
+            }
+        };
+        let basename = normalised_filename(parts[parts.len() - 1]);
+        let mounts = [self.downloads.clone()];
+
+        let mut roots = vec![mount.clone()];
+        if is_plain_segment(username) {
+            roots.push(mount.join(username));
+        }
+        let mut directories: Vec<PathBuf> = Vec::new();
+        for root in &roots {
+            if parts.len() >= 3 {
+                directories.push(
+                    root.join(parts[parts.len() - 3])
+                        .join(parts[parts.len() - 2]),
+                );
+            }
+            if parts.len() >= 2 {
+                directories.push(root.join(parts[parts.len() - 2]));
+            }
+        }
+        if parts.len() == 1 {
+            directories.push(mount.clone());
+        }
+
+        let mut found: Vec<PathBuf> = Vec::new();
+        for directory in directories {
+            let Some(real_dir) = real_dir_beneath(&directory, &mounts)? else {
+                continue;
+            };
+            for child in sorted_children(&real_dir)? {
+                let Some(name) = child.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if !is_collision_copy(&normalised_filename(name), &basename) {
+                    continue;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&child) else {
+                    continue;
+                };
+                if meta.file_type().is_file()
+                    && meta.len() == expected_size
+                    && !found.contains(&child)
+                {
+                    found.push(child);
+                }
+            }
+        }
+        Ok(found)
+    }
+
     /// Resolve an enqueued file inside the mounted slskd downloads directory
     /// for post-settle deletion.
     ///
@@ -852,6 +942,33 @@ impl Locator {
         }
         aliased.into_iter().next()
     }
+}
+
+/// Digits slskd appends to a name already taken in its folder (the
+/// transfer's start time in .NET ticks, 18 digits today).
+const COLLISION_DIGITS: std::ops::RangeInclusive<usize> = 15..=20;
+
+/// Whether `name` is `basename` as slskd renames it when the folder already
+/// holds a file of that name: `{stem}_{digits}.{ext}`.
+fn is_collision_copy(name: &str, basename: &str) -> bool {
+    let (stem, extension) = match basename.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, Some(extension)),
+        _ => (basename, None),
+    };
+    let Some(rest) = name
+        .strip_prefix(stem)
+        .and_then(|rest| rest.strip_prefix('_'))
+    else {
+        return false;
+    };
+    let digits = match extension {
+        Some(extension) => match rest.rsplit_once('.') {
+            Some((digits, found)) if found.eq_ignore_ascii_case(extension) => digits,
+            _ => return false,
+        },
+        None => rest,
+    };
+    COLLISION_DIGITS.contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 enum RemovalLookup {

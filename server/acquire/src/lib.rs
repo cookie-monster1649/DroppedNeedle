@@ -34,6 +34,11 @@
 //! [`downloads::sources::DownloadSource`] in the worker's list, and so on)
 //! and assemble the [`wiring::AcquireSetup`] bundle the app mounts.
 
+// Fork: the requests area's `sql!` block (with the fork's statements)
+// expands one level per statement.
+#![recursion_limit = "256"]
+
+pub mod bulk_requests;
 pub mod client_error;
 pub mod clients;
 pub mod db;
@@ -54,6 +59,7 @@ pub mod landing;
 pub mod library_ready;
 pub mod library_removal;
 pub mod notifications_port;
+pub mod playlist_import;
 pub mod playlist_requests;
 pub mod plugin_events;
 pub mod plugin_source;
@@ -67,7 +73,8 @@ pub mod settings;
 pub mod setup_folders;
 pub mod slskd;
 pub mod sources;
-pub mod spotify_sync;
+// Fork: stand-in albums linked to their MusicBrainz group.
+pub mod stand_ins;
 pub mod target;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

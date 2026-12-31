@@ -304,6 +304,7 @@ fn build_release(track_count: usize, duration_ms: u64) -> Release {
             disc: 1,
             length_ms: Some(duration_ms),
             artists: vec![artist.clone()],
+            links: Vec::new(),
             genres: Vec::new(),
             isrcs: Vec::new(),
         })

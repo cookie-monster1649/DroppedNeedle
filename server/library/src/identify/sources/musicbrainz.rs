@@ -147,6 +147,24 @@ impl ReleaseSource for MusicBrainzView {
         })
     }
 
+    fn search_isrc<'a>(
+        &'a self,
+        isrc: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ReleaseHit>, SourceError>> {
+        Box::pin(async move {
+            let isrc: String = isrc.chars().filter(char::is_ascii_alphanumeric).collect();
+            if isrc.len() != 12 {
+                return Ok(Vec::new());
+            }
+            let query = format!("isrc:{}", isrc.to_ascii_uppercase());
+            let page = self
+                .search_recordings_query(&query, RECORDING_LIMIT, Criticality::IdentityCritical)
+                .await
+                .map_err(|error| SourceError(error.to_string()))?;
+            Ok(recording_release_hits(page.items))
+        })
+    }
+
     fn release<'a>(&'a self, mbid: &'a str) -> BoxFuture<'a, Result<Option<Release>, SourceError>> {
         Box::pin(async move {
             fetch_release(self, mbid)
@@ -670,6 +688,13 @@ impl ReleaseSource for CachedMusicBrainz {
                 .await?;
             Ok(cached.unwrap_or_default())
         })
+    }
+
+    fn search_isrc<'a>(
+        &'a self,
+        isrc: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ReleaseHit>, SourceError>> {
+        self.view.search_isrc(isrc)
     }
 
     fn release<'a>(&'a self, mbid: &'a str) -> BoxFuture<'a, Result<Option<Release>, SourceError>> {

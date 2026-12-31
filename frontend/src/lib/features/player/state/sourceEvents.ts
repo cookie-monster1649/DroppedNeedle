@@ -51,6 +51,10 @@ export interface SourceSubscriptionDeps {
 	hasSharedQueue(): boolean;
 	applyResetState(): void;
 	handleTrackError(gen: number, error: { code: string; message: string }): void;
+	/** Fork: the current original "ended" before any of it was heard (never read). */
+	endedUnread(): boolean;
+	/** Fork: the error code that reloads a track as a transcode. */
+	unplayableCode: string;
 }
 
 export function subscribePlaybackSource(
@@ -78,6 +82,13 @@ export function subscribePlaybackSource(
 		}
 		if (state === 'buffering') deps.transition.hold();
 		if (state === 'ended') {
+			// Fork: an original that "ends" before a second of it was heard
+			// was never read (a browser can give up on a file this way,
+			// e.g. one with a malformed cover block): reload it transcoded.
+			if (deps.endedUnread()) {
+				deps.handleTrackError(gen, { code: deps.unplayableCode, message: 'ended before playing' });
+				return;
+			}
 			if (deps.transition.ended()) return;
 			void deps.session.end(deps.getProgress());
 			deps.pickEnd((next) => {

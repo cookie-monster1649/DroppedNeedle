@@ -46,8 +46,12 @@ mod bulk;
 mod recheck_exec;
 mod tend;
 
+// Fork: a file imported by hand onto a still-hunting song.
+mod manual;
+pub use self::manual::{KnownLink, ManualFetch, ManualFetchState, ManualFetches, ManualTask};
+
 pub(crate) use tend::spawn_held_prune;
-use tend::{Asker, refused, touches};
+use tend::{Asker, is_want_entry, refused, touches};
 pub use tend::{
     imports_in_bulk, is_retry, is_unpaired_local_retry_entry, rechecks, retries_by_itself,
 };
@@ -336,6 +340,16 @@ pub struct HeldService {
     /// Entries a restart found claimed: the action on them stopped part
     /// way, and the prune finishes them once the library's writes settle.
     pub(super) cut_off: Mutex<Vec<i64>>,
+    /// Fork: held want files already put to AcoustID, so one it cannot
+    /// place is not looked up again on every pass. Lives as long as the
+    /// service; a file AcoustID couldn't be reached for is taken back out.
+    pub(super) heard_asked: Mutex<std::collections::HashSet<i64>>,
+    /// Fork: weak album matches already tried by the app itself, with the
+    /// held files they had: tried again only once that count changes (or
+    /// after a restart).
+    pub(super) weak_tried: Mutex<HashMap<i64, i64>>,
+    /// Fork: fetches from a link for a still-hunting song (`manual`).
+    pub(super) manual_fetches: ManualFetches,
     /// In-flight detached HTTP held actions tracked for graceful shutdown.
     actions: Mutex<HeldActions>,
     /// Signalled when `actions.active` reaches zero.
@@ -366,6 +380,9 @@ impl HeldService {
             queue,
             bulk_tracker: HeldBulkTracker::default(),
             cut_off: Mutex::new(Vec::new()),
+            heard_asked: Mutex::new(std::collections::HashSet::new()),
+            weak_tried: Mutex::new(HashMap::new()),
+            manual_fetches: ManualFetches::default(),
             actions: Mutex::new(HeldActions::default()),
             actions_done: tokio::sync::Notify::new(),
             spectrogram_cache: SpectrogramCache::new(),
@@ -649,6 +666,7 @@ impl HeldService {
         asker: Asker,
     ) -> Result<Acted, HeldError> {
         let entry = self.claim(viewer, entry_id).await?;
+        let want = is_want_entry(&entry);
         let chosen = Self::chosen(&entry, file_ids.as_deref());
         // A person's explicit file pick may overrule AcoustID's doubt only
         // when every named file is one such an override covers. An empty
@@ -692,14 +710,42 @@ impl HeldService {
                     })
                     .map_err(HeldError::from)
             }
+            // Fork: a song asked for by name goes in once: the paired copy
+            // (the one that agreed with the ask), else the first picked.
+            Ok(mut files) if want && files.len() > 1 => {
+                let keep = files.iter().position(HeldFile::is_paired).unwrap_or(0);
+                let one = files.swap_remove(keep);
+                self.place(&entry, vec![one], actor, asker, None).await
+            }
             Ok(files) => self.place(&entry, files, actor, asker, None).await,
             Err(error) => Err(error),
         };
         self.release(entry_id).await;
         let acted = result?;
+        if want && acted.imported > 0 {
+            self.discard_leftovers(viewer, entry_id).await;
+        }
         match acted.held.first() {
             Some(reason) if acted.imported == 0 => Err(refused(*reason)),
             _ => Ok(acted),
+        }
+    }
+
+    /// Fork: once a song asked for by name went in, its other held copies
+    /// (other peers' downloads of the same song) are discarded: one song,
+    /// one copy. A failure leaves them listed.
+    async fn discard_leftovers(&self, viewer: &Viewer, entry_id: i64) {
+        let left = match self.get(viewer, entry_id).await {
+            Ok(entry) if !entry.files.is_empty() => {
+                entry.files.iter().map(|file| file.id).collect::<Vec<_>>()
+            }
+            _ => return,
+        };
+        match self.discard(viewer, entry_id, Some(left)).await {
+            Ok(_) => tracing::info!(entry_id, "other copies of the filed song discarded"),
+            Err(error) => {
+                tracing::warn!(entry_id, %error, "other copies of the filed song left held");
+            }
         }
     }
 
@@ -720,7 +766,10 @@ impl HeldService {
         }
         let entry = self.claim(viewer, entry_id).await?;
         let result = match Self::chosen(&entry, file_ids.as_deref()) {
-            Ok(files) if files.is_empty() => Ok(Acted::default()),
+            // Fork: a match that would do nothing says so.
+            Ok(files) if files.is_empty() => Err(HeldError::Invalid(
+                "None of the chosen files are held any more, so nothing was matched.".to_owned(),
+            )),
             Ok(files) => match entry.origin {
                 EntryOrigin::Upload | EntryOrigin::ImportFolder => self
                     .drops
@@ -734,13 +783,105 @@ impl HeldService {
                     })
                     .map_err(HeldError::from),
                 EntryOrigin::Download => {
-                    self.match_download(&entry, files, &group, actor, viewer.admin)
+                    self.match_download(&entry, files, &group, Some(actor), viewer.admin, None)
                         .await
                 }
             },
             Err(error) => Err(error),
         };
         self.release(entry_id).await;
+        result
+    }
+
+    /// Fork: songs from the entry owner's Spotify playlists the entry's
+    /// files could be matched to, searched by `query` (the entry's artist
+    /// and title when empty).
+    pub async fn spotify_candidates(
+        &self,
+        viewer: &Viewer,
+        entry_id: i64,
+        query: Option<String>,
+    ) -> Result<Vec<super::spotify_match::SpotifyCandidate>, HeldError> {
+        let entry = self.get(viewer, entry_id).await?;
+        let owner = entry
+            .user_id
+            .clone()
+            .unwrap_or_else(|| viewer.user_id.clone());
+        let query = query
+            .map(|query| query.trim().to_owned())
+            .filter(|query| !query.is_empty())
+            .or_else(|| {
+                entry.files.iter().find_map(|file| {
+                    file.evidence_title
+                        .clone()
+                        .or(file.pairing.track_title.clone())
+                })
+            })
+            .or(entry.album_title.clone())
+            .unwrap_or_default();
+        self.read("held.spotify_candidates", move |rows| {
+            rows.spotify_candidates(&owner, &query)
+        })
+        .await
+    }
+
+    /// Fork: import an entry's files as a song from the owner's Spotify
+    /// playlists, on a release made from Spotify's metadata.
+    pub async fn match_spotify(
+        &self,
+        viewer: &Viewer,
+        entry_id: i64,
+        candidate: &str,
+        file_ids: Option<Vec<i64>>,
+        actor: &str,
+    ) -> Result<Acted, HeldError> {
+        let current = self.get(viewer, entry_id).await?;
+        let owner = current
+            .user_id
+            .clone()
+            .unwrap_or_else(|| viewer.user_id.clone());
+        let id = candidate.trim().to_owned();
+        let song = self
+            .read("held.spotify_candidate", move |rows| {
+                rows.spotify_candidate(&owner, &id)
+            })
+            .await?
+            .ok_or_else(|| {
+                HeldError::Invalid(
+                    "That Spotify song is not in your playlists any more.".to_owned(),
+                )
+            })?;
+        let entry = self.claim(viewer, entry_id).await?;
+        let result = match Self::chosen(&entry, file_ids.as_deref()) {
+            Ok(files) if files.is_empty() => Ok(Acted::default()),
+            Ok(files) => {
+                let mut acted = Acted::default();
+                let release = song.ask();
+                match self
+                    .place_group(
+                        &entry,
+                        files,
+                        Some(actor),
+                        Asker::Person {
+                            admin: viewer.admin,
+                            overrules: false,
+                        },
+                        None,
+                        Some(release),
+                        &mut acted,
+                    )
+                    .await
+                {
+                    Ok(()) => Ok(acted),
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        self.release(entry_id).await;
+        if result.as_ref().is_ok_and(|acted| acted.imported > 0) && is_want_entry(&current) {
+            self.discard_leftovers(viewer, entry_id).await;
+        }
         result
     }
 

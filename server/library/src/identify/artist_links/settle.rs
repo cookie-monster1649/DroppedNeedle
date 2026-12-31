@@ -51,6 +51,34 @@ pub const LINK_NOT_PROVEN: &str = "ARTIST_LINK_NOT_PROVEN";
 pub const LINK_GAVE_WAY: &str = "ARTIST_LINK_GAVE_WAY";
 pub const LINK_SET_BY_PERSON: &str = "ARTIST_LINK_SET_BY_PERSON";
 pub const LINK_CLEARED_BY_PERSON: &str = "ARTIST_LINK_CLEARED_BY_PERSON";
+/// Fork: the app linked an unlinked row to the one MusicBrainz artist that
+/// links to the Deezer artist of the row's accepted album matches.
+pub const LINK_FROM_DEEZER: &str = "ARTIST_LINK_FROM_DEEZER";
+/// Fork: the app linked an unlinked row to the one MusicBrainz artist its
+/// matched albums' release credits name under the row's name.
+pub const LINK_FROM_ALBUMS: &str = "ARTIST_LINK_FROM_ALBUM_CREDITS";
+/// Fork: the app linked an unlinked row to the only MusicBrainz artist of
+/// its name, which MusicBrainz also links to the row's Deezer artist.
+pub const LINK_SOLE_NAME_DEEZER: &str = "ARTIST_LINK_SOLE_NAME_AND_DEEZER";
+/// Fork: an administrator accepted the row's exact-name best guess in bulk.
+pub const LINK_BULK_EXACT_NAME: &str = "ARTIST_LINK_BULK_EXACT_NAME";
+/// Fork: the app linked an unlinked row to the one MusicBrainz artist its
+/// tracks' ISRCs credit under the row's name.
+pub const LINK_FROM_ISRC: &str = "ARTIST_LINK_FROM_ISRC";
+/// Fork: the app linked an unlinked row to the one MusicBrainz artist that
+/// links to the Deezer artist its tracks or albums link to.
+pub const LINK_FROM_DEEZER_TRACKS: &str = "ARTIST_LINK_FROM_DEEZER_TRACKS";
+/// Fork: the app linked an unlinked row to the one MusicBrainz artist of
+/// its name who shares a recording or release with an artist the row
+/// shares credits with here.
+pub const LINK_FROM_COARTIST: &str = "ARTIST_LINK_FROM_COARTIST";
+/// Fork: the app linked an unlinked row to the one MusicBrainz artist of
+/// its name with a release on its albums' label.
+pub const LINK_FROM_LABEL: &str = "ARTIST_LINK_FROM_LABEL";
+/// Fork: MusicBrainz has no artist of the row's name, so the app linked it
+/// to the stand-in of the one Deezer artist of the name whose catalogue
+/// holds the row's albums or tracks.
+pub const LINK_DEEZER_ONLY: &str = "ARTIST_LINK_DEEZER_ONLY";
 
 /// The ids row `artist` is proven to be, when it is a row that can be:
 /// live, not a sentinel and not a Various Artists row.

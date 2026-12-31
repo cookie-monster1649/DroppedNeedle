@@ -948,6 +948,9 @@ fn best_of(
     policy: &UsenetPolicy,
     add: AddFor,
 ) -> Option<Bitrate> {
+    // Fork: an upgrade works to the recipe capped at upgrade_quality_max.
+    let capped = policy.for_task(add.upgrade);
+    let policy = &capped;
     let mut usable = candidates
         .filter(|bitrate| account.streams(*bitrate))
         .filter(|bitrate| !add.upgrade || tier(*bitrate) >= policy.quality_cutoff)

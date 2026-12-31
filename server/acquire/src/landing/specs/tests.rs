@@ -3,6 +3,7 @@ use super::artist_proof::{remote_folders, segments, segments_name};
 use super::file_checks::WrongAlbum;
 use super::match_checks::{CloseAlbumMatch, PinnedEdition};
 use super::*;
+use crate::landing::quality::names_format;
 use droppedneedle_library::matching::decide::ACCEPT_ALBUM;
 
 /// The word helpers that feed match evidence: edition phrases are whole
@@ -224,6 +225,7 @@ fn test_release(
                 absolute_position: *pos,
                 length_ms: *length_ms,
                 isrcs: isrcs.iter().map(|value| (*value).to_owned()).collect(),
+                links: Vec::new(),
                 genres: Vec::new(),
             })
             .collect(),
@@ -805,15 +807,13 @@ fn artist_credit_mismatch_scopes_track_downloads_and_preserves_album_version() {
         single_rel.clone(),
         Some(&heard_a),
     );
+    // Fork: the fork's credit matching (`release_artist_subset`) reads
+    // "Prince & The Revolution" as Prince's credit, so the files agree
+    // with the release and are taken before the album-version gate
+    // (upstream holds them as AlbumVersionOnly).
     assert!(
-        matches!(
-            verdict,
-            Verdict::Hold {
-                code: Reason::AlbumVersionOnly,
-                ..
-            }
-        ),
-        "AlbumVersionOnly must not be bypassed: {verdict:?}"
+        matches!(verdict, Verdict::Accept { .. }),
+        "fork credit matching accepts: {verdict:?}"
     );
 
     // Even with album_copy_proven = false, extra files' matching album tags
@@ -828,15 +828,10 @@ fn artist_credit_mismatch_scopes_track_downloads_and_preserves_album_version() {
         single_rel,
         Some(&heard_a),
     );
+    // Fork: accepted for the same reason as above.
     assert!(
-        matches!(
-            verdict,
-            Verdict::Hold {
-                code: Reason::WeakMatch,
-                ..
-            }
-        ),
-        "requested file's own mismatched album tag must stay held: {verdict:?}"
+        matches!(verdict, Verdict::Accept { .. }),
+        "fork credit matching accepts: {verdict:?}"
     );
 }
 
@@ -1148,4 +1143,27 @@ fn wrong_album_handles_self_titled_subtitled_multidisc_and_sequels() {
     // "Single" noise word folds cleanly
     let v = check("Vana", "Pray", "Pray - Single");
     assert!(is_accept(&v), "Pray - Single must pass: {v:?}");
+}
+
+/// Fork: the landing check an upgrade runs against no longer lists
+/// FLAC once upgrade_quality_max is mp3_320; a request's still does.
+#[test]
+fn upgrade_landing_policy_drops_flac_under_the_cap() {
+    let saved = recipe_for_range("mp3_320", "lossless", &[]);
+    let request = QualityPolicy {
+        quality_min: "mp3_320".to_owned(),
+        quality_max: "lossless".to_owned(),
+        quality_recipe: saved.clone(),
+        held_tier: None,
+        has_corrupt_owned: false,
+    };
+    let mut upgrade = request.clone();
+    upgrade.cap_for_upgrade("mp3_320");
+    assert!(names_format(&request.quality_recipe, "flac"));
+    assert!(!names_format(&upgrade.quality_recipe, "flac"));
+    assert!(names_format(&upgrade.quality_recipe, "mp3"));
+    assert_eq!(upgrade.quality_max, "mp3_320");
+    let mut open = request.clone();
+    open.cap_for_upgrade("lossless");
+    assert_eq!(open.quality_recipe, saved);
 }

@@ -47,6 +47,7 @@ function makeEntry(file: HeldFile): HeldEntry {
 		expires_at: 1_707_776_000,
 		is_loose_unit: false,
 		bulk_importable: false,
+		reasons: [],
 		files: [file]
 	};
 }

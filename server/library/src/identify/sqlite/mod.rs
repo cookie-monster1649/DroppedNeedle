@@ -16,6 +16,7 @@
 
 mod facts;
 mod queue;
+pub(crate) use queue::keep_release_in;
 
 pub(crate) use facts::album_facts_on;
 pub(crate) use queue::{retarget_marks, retarget_references, review_item};

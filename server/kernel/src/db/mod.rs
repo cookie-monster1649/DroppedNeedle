@@ -82,6 +82,7 @@ pub mod cache;
 pub mod checkpoint;
 pub mod datalock;
 pub mod error;
+pub mod extend;
 pub mod factory;
 pub mod fold;
 pub mod fs;

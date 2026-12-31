@@ -349,6 +349,10 @@ pub struct HeldFile {
     pub file_size: Option<i64>,
     pub file_modified_at: Option<i64>,
     pub created_at: i64,
+    /// Fork: the song its track download asked for, and that song's
+    /// length, to set beside what the file is.
+    pub requested_title: Option<String>,
+    pub requested_duration_seconds: Option<f64>,
 }
 
 impl HeldFile {
@@ -391,6 +395,8 @@ impl HeldFile {
                 md5_mismatch: row.get::<_, Option<i64>>(31)?.map(|v| v != 0),
                 spectral_profile: row.get(32)?,
             },
+            requested_title: row.get(33)?,
+            requested_duration_seconds: row.get(34)?,
         })
     }
 
@@ -591,6 +597,8 @@ mod tests {
             file_size: None,
             file_modified_at: None,
             created_at: 1,
+            requested_title: None,
+            requested_duration_seconds: None,
         }
     }
 

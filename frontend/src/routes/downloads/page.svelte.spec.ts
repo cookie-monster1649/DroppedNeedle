@@ -74,6 +74,7 @@ const held: HeldEntry = {
 	created_at: 1,
 	expires_at: null,
 	bulk_importable: true,
+	reasons: [],
 	files: [file(1), file(2)]
 };
 

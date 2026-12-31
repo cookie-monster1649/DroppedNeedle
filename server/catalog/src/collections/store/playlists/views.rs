@@ -76,6 +76,29 @@ impl EditablePlaylists<'_> {
             .await
     }
 
+    /// Fork: replace every entry with `entries`, in order, in one
+    /// transaction (the fork's Spotify import): a write that fails leaves
+    /// the old entries in place.
+    pub async fn replace_entries(
+        &self,
+        playlist_id: &str,
+        entries: Vec<NewEntry>,
+    ) -> Result<Written<()>, StoreError> {
+        let (user_id, playlist_id) = (self.user_id.to_owned(), playlist_id.to_owned());
+        let (now, owner_only) = (self.store.db.now_ms(), self.owner_only);
+        self.store
+            .db
+            .write("playlists.replace_entries", move |tx| {
+                if !touch_editable(tx, &playlist_id, &user_id, owner_only, now)? {
+                    return Ok(Written::Missing);
+                }
+                tx.execute(sql::CLEAR_ENTRIES.text(), params![playlist_id])?;
+                insert_entries(tx, &playlist_id, None, &entries, now)?;
+                Ok(Written::Done(()))
+            })
+            .await
+    }
+
     /// Remove entries by id, skipping unknown ids. Returns how many went.
     pub async fn remove(
         &self,

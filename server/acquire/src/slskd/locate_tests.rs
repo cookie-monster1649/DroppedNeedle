@@ -3,6 +3,59 @@ use super::*;
 
 #[cfg(unix)]
 #[test]
+fn collision_copies_for_removal_takes_same_size_ticks_copies_only() {
+    let scratch =
+        droppedneedle_kernel::test_support::ScratchDir::new("locate-collision").expect("scratch");
+    let mount = scratch
+        .path()
+        .canonicalize()
+        .expect("scratch path")
+        .join("downloads");
+    std::fs::create_dir_all(mount.join("Album")).expect("leaf dir");
+    std::fs::create_dir_all(mount.join("Other")).expect("other dir");
+    let original = mount.join("Album/01 Song.mp3");
+    let copy = mount.join("Album/01 Song_639319206349759210.mp3");
+    let second = mount.join("Album/01 Song_639319207314807025.mp3");
+    let other_size = mount.join("Album/01 Song_639319208000000000.mp3");
+    let short_digits = mount.join("Album/01 Song_2024.mp3");
+    let other_song = mount.join("Album/01 Song Two_639319206349759210.mp3");
+    let other_folder = mount.join("Other/01 Song_639319206349759210.mp3");
+    std::fs::write(&original, b"older-copy").expect("original");
+    std::fs::write(&copy, b"fetched").expect("copy");
+    std::fs::write(&second, b"fetched").expect("second");
+    std::fs::write(&other_size, b"a different version").expect("other size");
+    std::fs::write(&short_digits, b"fetched").expect("short digits");
+    std::fs::write(&other_song, b"fetched").expect("other song");
+    std::fs::write(&other_folder, b"fetched").expect("other folder");
+    let link = mount.join("Album/01 Song_639319209000000000.mp3");
+    std::os::unix::fs::symlink(&copy, &link).expect("link");
+
+    let locator = Locator::new(mount.clone(), None);
+    assert_eq!(
+        locator
+            .collision_copies_for_removal("alice", r"@@music\Album\01 Song.mp3", Some(7))
+            .expect("copies"),
+        vec![copy, second]
+    );
+    // Without a known size nothing is taken.
+    assert!(
+        locator
+            .collision_copies_for_removal("alice", r"@@music\Album\01 Song.mp3", None)
+            .expect("copies")
+            .is_empty()
+    );
+    // A folder the file never named is left alone.
+    assert!(
+        locator
+            .collision_copies_for_removal("alice", r"@@music\Nowhere\01 Song.mp3", Some(7))
+            .expect("copies")
+            .is_empty()
+    );
+    assert!(original.exists() && other_folder.exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn locate_for_removal_matches_exact_leaf_disc_peer_flat_and_unique_sanitized() {
     let scratch =
         droppedneedle_kernel::test_support::ScratchDir::new("locate-removal").expect("scratch");

@@ -5,13 +5,14 @@ use std::collections::{HashMap, HashSet};
 use super::super::matching::{FoundRelease, album_tag, file_name_parts, is_various};
 use super::super::probe::{LandedFile, Landing};
 use super::match_checks::{artist_conflicts, words_within, wrong_track};
-use super::{Target, folded_words};
+use super::{Subject, Target, folded_words};
 use droppedneedle_library::matching::decide::{ACCEPT_ALBUM, ACCEPT_TRACK};
 use droppedneedle_library::matching::score::{
-    LENGTH_GRACE_SECS, LIBRARY_EXCLUDED, NAME_GATE, Support, TrackPair,
+    LENGTH_GRACE_SECS, LIBRARY_EXCLUDED, NAME_GATE, Support, TrackPair, release_artist_dist,
+    release_artist_subset,
 };
 use droppedneedle_library::matching::strings::{
-    artist_dist, artist_subset, fold, isrc_key, string_dist, strip_edition_words,
+    artist_dist, artist_subset, fold, isrc_key, string_dist, strip_edition_words, undecorated,
 };
 
 /// Words in an artist tag that mark a tribute, cover, or karaoke release
@@ -275,6 +276,191 @@ pub(in crate::landing) fn normalized_isrcs(raw: &[String]) -> HashSet<String> {
     raw.iter().filter_map(|value| isrc_key(value)).collect()
 }
 
+/// Fork: why the file paired with the requested song of a track download
+/// is that song, whatever album it says it comes from: at the track's
+/// length ([`wrong_track`] finds nothing), and AcoustID heard the requested
+/// recording, or its album tag names the release and its title tag (else
+/// file name) and track artist tag agree with the track and the release's
+/// artist.
+pub(super) fn the_song_itself(subject: &Subject<'_>, found: &FoundRelease) -> Option<String> {
+    if !subject.target.is_track {
+        return None;
+    }
+    let pair = found.requested_pair(subject.target)?;
+    if pair.distance > ACCEPT_TRACK
+        || wrong_track(found, pair, subject.landing).is_some()
+        || tribute_file(subject.landing, found, pair.local)
+    {
+        return None;
+    }
+    if heard_requested(subject, found) {
+        return Some("AcoustID heard the requested recording".to_owned());
+    }
+    let file = subject.landing.audio.get(pair.local)?;
+    let track = found.release.tracks.get(pair.track)?;
+    let title = match file.tag.title.trim() {
+        "" => file_name_parts(file).2,
+        tagged => tagged.to_owned(),
+    };
+    let artist = file.tag.artist.trim();
+    // The album tag must name this release: a copy from another album
+    // (the album's version of a single) is the person's call
+    // ([`album_version`]).
+    let same_album = string_dist(
+        &strip_edition_words(album_tag(file)),
+        &strip_edition_words(&found.release.title),
+    ) <= NAME_GATE;
+    let same_title = string_dist(&title, &track.title) <= NAME_GATE
+        || string_dist(&undecorated(&title), &undecorated(&track.title)) <= NAME_GATE;
+    let same_artist = !artist.is_empty()
+        && (release_artist_dist(artist, &found.release) <= NAME_GATE
+            || release_artist_subset(artist, &found.release));
+    if !(same_title && same_artist) {
+        return None;
+    }
+    if same_album {
+        return Some(format!(
+            "the song '{}' by {artist}, at its length",
+            track.title
+        ));
+    }
+    // Fork: from another release (a compilation, a DJ mix, a label
+    // sampler), at the requested length within a few seconds: title, track
+    // artist and length together name the song. The artist's own album
+    // copy, shown to be the song's album, stays the person's call
+    // ([`album_version`]).
+    if subject.target.album_copy_proven
+        && album_version(subject.target, subject.landing, found).is_some()
+    {
+        return None;
+    }
+    let (Some(length_ms), Some(seconds)) = (track.length_ms, file.header.duration_seconds) else {
+        return None;
+    };
+    let expected = length_ms as f64 / 1000.0;
+    ((seconds - expected).abs() <= ALBUM_COPY_DRIFT_SECS).then(|| {
+        format!(
+            "the song '{}' by {artist}, {seconds:.0}s against the requested {expected:.0}s",
+            track.title
+        )
+    })
+}
+
+/// Fork: the title a landed file names itself by: its title tag, else its
+/// file name.
+fn own_title(file: &LandedFile) -> String {
+    match file.tag.title.trim() {
+        "" => file_name_parts(file).2,
+        tagged => tagged.to_owned(),
+    }
+}
+
+/// Fork: why the file paired with the requested track of a track download
+/// is plainly another song: its title (tag, else file name) neither agrees
+/// with the requested title nor contains it, and nothing else names it as
+/// the song (AcoustID, its recording tag). Such a file is no decision for
+/// a person: the next source is tried.
+pub(super) fn another_song(
+    subject: &Subject<'_>,
+    found: &FoundRelease,
+    pair: &TrackPair,
+) -> Option<String> {
+    let file = subject.landing.audio.get(pair.local)?;
+    let track = found.release.tracks.get(pair.track)?;
+    let wanted = subject
+        .target
+        .track_title
+        .as_deref()
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or(&track.title);
+    let title = own_title(file);
+    let (have, want) = (undecorated(&title), undecorated(wanted));
+    if have.is_empty() || want.is_empty() {
+        return None;
+    }
+    if string_dist(&title, wanted) <= NAME_GATE
+        || string_dist(&have, &want) <= NAME_GATE
+        || fold(&have).contains(&fold(&want))
+        || fold(&want).contains(&fold(&have))
+    {
+        return None;
+    }
+    if heard_requested(subject, found) {
+        return None;
+    }
+    if let (Some(tagged), Some(asked)) = (
+        file.tag.musicbrainz_recording_id.as_deref(),
+        subject.target.recording_mbid.as_deref(),
+    ) && tagged.trim().eq_ignore_ascii_case(asked)
+    {
+        return None;
+    }
+    Some(format!(
+        "the file is '{title}', not the requested '{wanted}'"
+    ))
+}
+
+/// Fork: how close a file's length must be to the requested track for its
+/// album's copy to stand for the song.
+pub const ALBUM_COPY_DRIFT_SECS: f64 = 3.0;
+
+/// Fork: why the file paired with the requested track is the requested
+/// song though it comes from another album: its MusicBrainz recording tag
+/// is the requested recording, or its length is within
+/// [`ALBUM_COPY_DRIFT_SECS`] of the track's.
+pub(super) fn proven_album_copy(subject: &Subject<'_>, found: &FoundRelease) -> Option<String> {
+    let pair = found.requested_pair(subject.target)?;
+    let file = subject.landing.audio.get(pair.local)?;
+    if let (Some(tagged), Some(wanted)) = (
+        file.tag.musicbrainz_recording_id.as_deref(),
+        subject.target.recording_mbid.as_deref(),
+    ) && tagged.trim().eq_ignore_ascii_case(wanted)
+    {
+        return Some("its recording tag is the requested recording".to_owned());
+    }
+    let track = found.release.tracks.get(pair.track)?;
+    let (Some(length_ms), Some(seconds)) = (track.length_ms, file.header.duration_seconds) else {
+        return None;
+    };
+    let expected = length_ms as f64 / 1000.0;
+    ((seconds - expected).abs() <= ALBUM_COPY_DRIFT_SECS)
+        .then(|| format!("{seconds:.0}s against the requested {expected:.0}s"))
+}
+
+/// Fork: whether the landed file at `local` is credited to a tribute,
+/// cover, or karaoke artist the release's own credit does not name.
+fn tribute_file(landing: &Landing, found: &FoundRelease, local: usize) -> bool {
+    let release_artist_words = folded_words(&found.release.artist_text());
+    landing.audio.get(local).is_some_and(|file| {
+        has_unwanted_tribute_marker(&file.tag.artist, &release_artist_words)
+            || file
+                .tag
+                .album_artist
+                .as_deref()
+                .is_some_and(|aa| has_unwanted_tribute_marker(aa, &release_artist_words))
+    })
+}
+
+/// Fork: whether AcoustID heard the requested recording in the file paired
+/// with the requested track.
+pub fn heard_requested(subject: &Subject<'_>, found: &FoundRelease) -> bool {
+    let (Some(heard), Some(wanted)) = (subject.heard, subject.target.recording_mbid.as_deref())
+    else {
+        return false;
+    };
+    let Some(pair) = found.requested_pair(subject.target) else {
+        return false;
+    };
+    // A tribute, cover, or karaoke artist is never the song asked for,
+    // whatever AcoustID heard (upstream's artist-credit guard).
+    if tribute_file(subject.landing, found, pair.local) {
+        return false;
+    }
+    heard
+        .get(&pair.local.to_string())
+        .is_some_and(|ids| ids.iter().any(|id| id.eq_ignore_ascii_case(wanted)))
+}
+
 /// For a track download whose files miss the release only because they
 /// come from another one: the requested track is there, close to its
 /// track, named as it (the title tag, else the file name, within the name
@@ -321,10 +507,9 @@ pub fn album_version(target: &Target, landing: &Landing, found: &FoundRelease) -
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .unwrap_or(tag.artist.trim());
-    let release_artist = found.release.artist_text();
     let same_artist = !artist.is_empty()
-        && (string_dist(artist, &release_artist) <= NAME_GATE
-            || artist_subset(artist, &release_artist));
+        && (release_artist_dist(artist, &found.release) <= NAME_GATE
+            || release_artist_subset(artist, &found.release));
     same_artist.then(|| album.to_owned())
 }
 

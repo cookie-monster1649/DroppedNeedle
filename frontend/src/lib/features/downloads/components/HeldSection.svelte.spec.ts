@@ -55,6 +55,7 @@ function entry(id: number, reason: Reason): HeldEntry {
 		release_group_mbid: null,
 		recording_mbid: null,
 		drop_item_id: id,
+		reasons: [],
 		artist_name: 'Artist',
 		album_title: `Album ${id}`,
 		created_at: 1,

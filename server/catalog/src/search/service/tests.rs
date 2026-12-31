@@ -148,3 +148,36 @@ fn equal_ranks_go_by_title_and_show_the_ranked_score() {
         ]
     );
 }
+
+fn hit(mbid: String) -> RemoteHit {
+    RemoteHit {
+        kind: RemoteKind::Album,
+        mbid,
+        title: "Typewritten".to_owned(),
+        artist: None,
+        year: None,
+        disambiguation: None,
+        type_info: None,
+        score: 90,
+        releases: None,
+        track: None,
+    }
+}
+
+#[test]
+fn deezer_hits_ride_past_the_musicbrainz_cut() {
+    use droppedneedle_providers::virtual_ids::{Kind, mint};
+    let mut hits: Vec<RemoteHit> = (0..25)
+        .map(|n| hit(format!("00000000-0000-4000-8000-{n:012}")))
+        .collect();
+    hits.push(hit(mint("deezer", Kind::ReleaseGroup, "1")));
+    hits.push(hit(mint("deezer", Kind::ReleaseGroup, "2")));
+    let kept = keep_first(hits, 20);
+    assert_eq!(kept.len(), 22);
+    assert_eq!(
+        kept.iter()
+            .filter(|hit| droppedneedle_providers::virtual_ids::is_virtual(&hit.mbid))
+            .count(),
+        2
+    );
+}

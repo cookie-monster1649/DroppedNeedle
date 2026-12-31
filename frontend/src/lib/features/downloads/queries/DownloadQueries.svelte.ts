@@ -7,7 +7,7 @@ import { authStore } from '$lib/stores/authStore.svelte';
 import type { components } from '$lib/api/v3/openapi';
 
 import { DownloadQueryKeyFactory } from './DownloadQueryKeyFactory';
-import { hasActiveTask } from './downloadStatus';
+import { hasActiveTask, withQueuedTasks } from './downloadStatus';
 import { STALE_LIVE } from '$lib/queries/staleTime';
 
 type DownloadListResponse = components['schemas']['DownloadListResponse'];
@@ -48,8 +48,8 @@ const PAGE_SIZE = 100;
 export const getDownloadsQueryOptions = () => ({
 	queryKey: DownloadQueryKeyFactory.tasks(authStore.user?.id),
 	initialPageParam: 1,
-	queryFn: ({ pageParam, signal }: { pageParam: number; signal?: AbortSignal }) =>
-		api.v3.GET(
+	queryFn: async ({ pageParam, signal }: { pageParam: number; signal?: AbortSignal }) => {
+		const recent = await api.v3.GET(
 			v3('/api/v3/downloads/tasks', {
 				query: {
 					page: pageParam,
@@ -57,7 +57,19 @@ export const getDownloadsQueryOptions = () => ({
 				}
 			}),
 			{ signal }
-		),
+		);
+		if (pageParam !== 1) return recent;
+		// Fork: the first page also lists every queued task however old. The
+		// activity summary counts all queued tasks; without this a batch that
+		// newer tasks pushed past the first page was counted but never listed.
+		const queued = await api.v3.GET(
+			v3('/api/v3/downloads/tasks', {
+				query: { status: 'queued', page: 1, page_size: PAGE_SIZE }
+			}),
+			{ signal }
+		);
+		return withQueuedTasks(recent, queued);
+	},
 	getNextPageParam: (lastPage: DownloadListResponse) =>
 		lastPage.has_more ? lastPage.page + 1 : undefined
 });

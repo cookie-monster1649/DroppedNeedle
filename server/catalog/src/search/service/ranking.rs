@@ -305,9 +305,24 @@ pub(super) fn remote_hits(bucket: Option<RemoteBucket>) -> Vec<RemoteHit> {
 /// "see all" page ends where the next one starts, so ranking past the cut
 /// would drop hits no page shows, and suggest keeps its shares.
 pub(super) fn first_hits(bucket: Option<RemoteBucket>, limit: u32) -> Vec<RemoteHit> {
-    let mut hits = remote_hits(bucket);
-    hits.truncate(limit as usize);
-    hits
+    keep_first(remote_hits(bucket), limit)
+}
+
+/// The first `limit` MusicBrainz hits, and every hit another source added
+/// (stand-in ids, merged in only for what MusicBrainz lacks): MusicBrainz
+/// answers a wide page, so cutting the lot at `limit` would drop them all.
+pub(super) fn keep_first(hits: Vec<RemoteHit>, limit: u32) -> Vec<RemoteHit> {
+    let mut kept = 0usize;
+    hits.into_iter()
+        .filter(|hit| {
+            // Fork: Deezer hits ride past the MusicBrainz cut.
+            if droppedneedle_providers::virtual_ids::is_virtual(&hit.mbid) {
+                return true;
+            }
+            kept += 1;
+            kept <= limit as usize
+        })
+        .collect()
 }
 
 /// One MusicBrainz hit as an unflagged search row.

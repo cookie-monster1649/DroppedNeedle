@@ -8,8 +8,8 @@ use droppedneedle_library::identify::sources::HeardAudio;
 use droppedneedle_library::matching::Release;
 
 use super::tend::{
-    Asker, Decided, asking_owner, job_source, probe_files, probe_held, read_release, refused,
-    staging_name, track_on,
+    Asker, AutoMatch, Decided, asking_owner, clear_album_match, job_source, probe_files,
+    probe_held, read_release, refused, staging_name, track_on, want_ask,
 };
 use super::{Acted, HeldError, HeldService};
 use crate::dispatch::DispatchOrigin;
@@ -48,26 +48,33 @@ impl HeldService {
         }
         let mut acted = Acted::default();
         for group in groups {
-            self.place_group(entry, group, actor, asker, preheard, &mut acted)
+            self.place_group(entry, group, actor, asker, preheard, None, &mut acted)
                 .await?;
         }
         Ok(acted)
     }
 
-    async fn place_group(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn place_group(
         &self,
         entry: &Entry,
         files: Vec<HeldFile>,
         actor: Option<&str>,
         asker: Asker,
         preheard: Option<&HashMap<i64, HeardAudio>>,
+        chosen: Option<(
+            crate::held::want_shape::Ask,
+            Vec<droppedneedle_library::matching::SourceLink>,
+        )>,
         acted: &mut Acted,
     ) -> Result<(), HeldError> {
         let library = self.library();
-        if matches!(
-            entry.origin,
-            EntryOrigin::Upload | EntryOrigin::ImportFolder
-        ) && files.iter().any(|file| !file.is_paired())
+        if chosen.is_none()
+            && matches!(
+                entry.origin,
+                EntryOrigin::Upload | EntryOrigin::ImportFolder
+            )
+            && files.iter().any(|file| !file.is_paired())
         {
             return Err(HeldError::Refused(
                 "These files are not paired with any track yet. Pick the album with Match."
@@ -85,9 +92,45 @@ impl HeldService {
         }
         let first = &files[0];
         let (task, target) = self.task_target(first).await?;
-        let (release, join) = self
-            .release_for(&library, entry, first, target.as_ref(), asker)
-            .await?;
+        // Fork: a track asked for by name has no release to place it on;
+        // its files go in as tagged, on a release made from the ask.
+        // Fork: a release a person chose outside MusicBrainz (a Spotify
+        // song) takes the files one per track, as a want's does.
+        // Fork: a want's file AcoustID placed on a MusicBrainz release
+        // goes onto that release, as a track of its album.
+        let on_release = first
+            .pairing
+            .release_track_mbid
+            .as_deref()
+            .is_some_and(|id| !id.is_empty());
+        let want = chosen.is_some()
+            || !on_release
+                && entry.origin == EntryOrigin::Download
+                && entry
+                    .recording_mbid
+                    .as_deref()
+                    .is_some_and(crate::requests::ledger::is_want_key);
+        // Fork: a want's (or a chosen Spotify song's) release is shaped
+        // from the ask and the files' own tags, read below.
+        let mut shape = if let Some(chosen) = chosen {
+            Some(chosen)
+        } else if want {
+            let key = entry.recording_mbid.clone().unwrap_or_default();
+            let (links, asked) = self
+                .read("held.want_ask", move |rows| {
+                    Ok((rows.want_links(&key)?, rows.want_ask(&key)?))
+                })
+                .await?;
+            Some((want_ask(entry, target.as_ref(), asked), links))
+        } else {
+            None
+        };
+        let (mut release, join) = if shape.is_some() {
+            (Release::default(), None)
+        } else {
+            self.release_for(&library, entry, first, target.as_ref(), asker)
+                .await?
+        };
         let mut batch_files = Vec::with_capacity(files.len());
         let mut pairing = intake::Pairing::default();
         for (index, (file, path)) in files.iter().zip(&paths).enumerate() {
@@ -100,7 +143,12 @@ impl HeldService {
                         .to_owned(),
                 ));
             };
-            let track = track_on(&release, &file.pairing).ok_or_else(|| {
+            let track = if want {
+                Some(index)
+            } else {
+                track_on(&release, &file.pairing)
+            };
+            let track = track.ok_or_else(|| {
                 HeldError::Refused(
                     "This track is not on the edition chosen for the album. Choose the edition \
                      it belongs to on the album page, or discard the file."
@@ -121,6 +169,45 @@ impl HeldService {
             // Every file is compared with the library's copies of its
             // track; with none there, it is placed as it is.
             pairing.owned.push((index, track));
+        }
+        // Fork: the library's copy of a want's song, in any folder or
+        // edition. The held list's own retry never adds a second one.
+        let mut held_copy: Option<&'static str> = None;
+        if let Some((ask, links)) = shape.take() {
+            if want && asker.gate() == Gate::HeldRetry {
+                let (artist, title) = (ask.artist.clone(), ask.title.clone());
+                held_copy = self
+                    .read("held.song_copy", move |rows| {
+                        rows.song_copy(&artist, &title)
+                    })
+                    .await?
+                    .map(|(format, rate, depth)| {
+                        crate::landing::quality::tier_for(
+                            &format,
+                            rate.and_then(|rate| u32::try_from(rate).ok()),
+                            depth.and_then(|depth| u8::try_from(depth).ok()),
+                        )
+                    });
+            }
+            let tags: Vec<&droppedneedle_library::tags::read::AudioTag> =
+                batch_files.iter().map(|file| &file.file.tag).collect();
+            release = crate::held::want_shape::release(&ask, &tags, &links);
+            // A song joining an album the library has takes its year, so
+            // the naming script files it in that album's folder.
+            let artist = release
+                .artists
+                .first()
+                .map(|a| a.name.clone())
+                .unwrap_or_default();
+            let title = release.title.clone();
+            if let Some(year) = self
+                .read("held.album_year", move |rows| {
+                    rows.library_album_year(&artist, &title)
+                })
+                .await?
+            {
+                release.date = year.filter(|year| *year > 0).map(|year| year.to_string());
+            }
         }
         let folder = match entry.origin {
             EntryOrigin::ImportFolder => Some(self.import_folder_of(entry).await?),
@@ -233,39 +320,80 @@ impl HeldService {
                 })
                 .collect::<Option<HashMap<String, HeardAudio>>>()
         });
-        let placement = match intake::place(library.as_ref(), &batch, pairing, heard).await {
-            Ok(placement) => placement,
-            Err(deferred) => {
-                tracing::warn!(
-                    entry_id = entry.id,
-                    detail = %deferred.detail,
-                    code = deferred.reason.code(),
-                    "held import refused"
-                );
-                if deferred.reason == Reason::JournalUnreadable {
-                    return Err(HeldError::Busy("held import".to_owned()));
-                }
-                if deferred.reason != Reason::LibraryChanged {
-                    return Err(refused(deferred.reason));
-                }
-                // The library changed under the import twice: the files
-                // stay held with the publisher's words, to try again.
-                let ids: Vec<i64> = files.iter().map(|file| file.id).collect();
-                let detail = deferred.detail.clone();
-                self.write("held.rehold", move |rows, _| {
-                    for id in &ids {
-                        rows.rehold(*id, Reason::LibraryChanged, Some(&detail))?;
+        // A copy no better than the library's is settled as owned; a better
+        // one waits for a person, who decides which copy stays.
+        let synthetic: Option<Vec<Outcome>> = held_copy.map(|copy| {
+            batch
+                .files
+                .iter()
+                .enumerate()
+                .map(|(index, file)| {
+                    if crate::landing::quality::beats(file.file.tier(), copy) {
+                        Outcome::Held {
+                            track: Some(index),
+                            reason: Reason::OwnedElsewhere,
+                            detail: format!(
+                                "the library already has this song ({copy}); this file is {}",
+                                file.file.tier()
+                            ),
+                            evidence: None,
+                            forensics: Default::default(),
+                        }
+                    } else {
+                        Outcome::AlreadyOwned { track: index }
                     }
-                    Ok(())
                 })
-                .await?;
-                acted
-                    .held
-                    .extend(std::iter::repeat_n(Reason::LibraryChanged, files.len()));
-                return Ok(());
-            }
+                .collect()
+        });
+        let placement = match synthetic {
+            Some(outcomes) => intake::Placement {
+                held: outcomes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, outcome)| matches!(outcome, Outcome::Held { .. }))
+                    .map(|(index, _)| index)
+                    .collect(),
+                outcomes,
+                paths: Vec::new(),
+                tags_kept: 0,
+                fingerprint: None,
+                rejected: None,
+            },
+            None => match intake::place(library.as_ref(), &batch, pairing, heard).await {
+                Ok(placement) => placement,
+                Err(deferred) => {
+                    tracing::warn!(
+                        entry_id = entry.id,
+                        detail = %deferred.detail,
+                        code = deferred.reason.code(),
+                        "held import refused"
+                    );
+                    if deferred.reason == Reason::JournalUnreadable {
+                        return Err(HeldError::Busy("held import".to_owned()));
+                    }
+                    if deferred.reason != Reason::LibraryChanged {
+                        return Err(refused(deferred.reason));
+                    }
+                    // The library changed under the import twice: the files
+                    // stay held with the publisher's words, to try again.
+                    let ids: Vec<i64> = files.iter().map(|file| file.id).collect();
+                    let detail = deferred.detail.clone();
+                    self.write("held.rehold", move |rows, _| {
+                        for id in &ids {
+                            rows.rehold(*id, Reason::LibraryChanged, Some(&detail))?;
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                    acted
+                        .held
+                        .extend(std::iter::repeat_n(Reason::LibraryChanged, files.len()));
+                    return Ok(());
+                }
+            },
         };
         let mut imported: Vec<i64> = Vec::new();
+        let mut owned: Vec<i64> = Vec::new();
         let mut reheld: Vec<(
             i64,
             Reason,
@@ -276,6 +404,16 @@ impl HeldService {
         for (file, outcome) in files.iter().zip(&placement.outcomes) {
             match outcome {
                 Outcome::Imported { .. } => imported.push(file.id),
+                // Fork: the held list's own retry found the song in its
+                // place in the library: the copy is settled as owned.
+                Outcome::AlreadyOwned { .. } if batch.gate == Gate::HeldRetry => {
+                    tracing::info!(
+                        entry_id = entry.id,
+                        file_id = file.id,
+                        "held file: the library already has it"
+                    );
+                    owned.push(file.id);
+                }
                 Outcome::Held {
                     reason,
                     detail,
@@ -314,9 +452,10 @@ impl HeldService {
         let entry_origin = entry.origin;
         let count = imported.len();
         let done = imported.clone();
+        let settled = owned.clone();
         let went_in: Vec<HeldFile> = files
             .iter()
-            .filter(|file| imported.contains(&file.id))
+            .filter(|file| imported.contains(&file.id) || owned.contains(&file.id))
             .cloned()
             .collect();
         let mut pending_removals: Vec<String> =
@@ -341,6 +480,7 @@ impl HeldService {
                     }
                 }
                 rows.resolve(entry_id, &done, FileState::Imported, now)?;
+                rows.resolve(entry_id, &settled, FileState::AlreadyOwned, now)?;
                 for (id, reason, detail, evidence, forensics) in &reheld {
                     rows.rehold_with_evidence(
                         *id,
@@ -355,6 +495,7 @@ impl HeldService {
             .await
             .map_err(|error| self.record_failed(entry_id, error))?;
         acted.imported += count;
+        acted.owned += owned.len();
         let consume_sidecars = if count > 0 {
             import_sidecar_rels.as_slice()
         } else {
@@ -417,7 +558,7 @@ impl HeldService {
     /// details and plan. `None` when the file names no download, or the
     /// download is gone. A plan that does not read is an error, never an
     /// empty plan: that would lose the copy the file joins.
-    async fn task_target(
+    pub(super) async fn task_target(
         &self,
         file: &HeldFile,
     ) -> Result<(Option<TaskRow>, Option<specs::Target>), HeldError> {
@@ -523,10 +664,11 @@ impl HeldService {
         entry: &Entry,
         files: Vec<HeldFile>,
         group: &str,
-        actor: &str,
+        actor: Option<&str>,
         admin: bool,
+        by_itself: Option<AutoMatch>,
     ) -> Result<Acted, HeldError> {
-        let actor = Some(actor);
+        let auto = by_itself.is_some();
         let library = self.library();
         let mut groups: Vec<Vec<HeldFile>> = Vec::new();
         for file in files {
@@ -539,6 +681,7 @@ impl HeldService {
             }
         }
         let mut acted = Acted::default();
+        let mut gone = 0usize;
         for files in groups {
             let mut paths = Vec::with_capacity(files.len());
             let mut kept = Vec::with_capacity(files.len());
@@ -549,9 +692,21 @@ impl HeldService {
                 }
             }
             if kept.is_empty() {
+                gone += 1;
                 continue;
             }
-            let landing = probe_files(library.as_ref(), paths).await;
+            let mut landing = probe_files(library.as_ref(), paths).await;
+            // Fork: the app matching an album download by itself keeps the
+            // best copy of each track; the other copies stay held.
+            // Files held as they are scored as they were: only a set with
+            // copies to set aside is worth scoring again.
+            let set_aside = match by_itself {
+                Some(_) => crate::landing::matching::set_aside_copies(&mut landing, |_| true),
+                None => Vec::new(),
+            };
+            if by_itself == Some(AutoMatch::Copies) && set_aside.is_empty() {
+                return Err(refused(Reason::WeakMatch));
+            }
             // Files that no longer read are left as they are.
             let files: Vec<HeldFile> = kept
                 .into_iter()
@@ -568,9 +723,27 @@ impl HeldService {
                         .to_owned(),
                 ));
             }
-            let summary = match identify::assigned(library.as_ref(), &landing, group).await {
+            // Fork: the edition the download asked for, when the person
+            // matched the files to that same album.
+            let (task, asked) = self.task_target(&files[0]).await?;
+            let asked = asked
+                .filter(|asked| asked.release_group_mbid.eq_ignore_ascii_case(group))
+                .and_then(|asked| asked.release_mbid);
+            let summary = match identify::assigned(
+                library.as_ref(),
+                &landing,
+                group,
+                asked.as_deref(),
+            )
+            .await
+            {
                 identify::Outcome::Matched(summary) => summary,
-                identify::Outcome::Review { reason, .. } => return Err(refused(reason)),
+                identify::Outcome::Review { reason, detail } => {
+                    return Err(HeldError::Refused(crate::reason::refusal(
+                        reason,
+                        detail.as_deref(),
+                    )));
+                }
                 identify::Outcome::Busy | identify::Outcome::Closed => {
                     return Err(HeldError::Busy("held match edition read".to_owned()));
                 }
@@ -582,6 +755,12 @@ impl HeldService {
                     return Err(refused(Reason::AcoustidUnavailable));
                 }
             };
+            // Fork: by itself, the app takes only a clear match (see
+            // `clear_album_match`); anything less waits for a person.
+            if auto && let Err(why) = clear_album_match(&summary) {
+                tracing::info!(entry_id = entry.id, why, "held album left for a person");
+                return Err(refused(Reason::WeakMatch));
+            }
             let Some((found, _, pairing)) =
                 crate::drop_import::album_pairing(&summary, landing.audio.len(), true, false)
             else {
@@ -589,7 +768,6 @@ impl HeldService {
             };
             let release = found.release.clone();
             let first = &files[0];
-            let (task, _) = self.task_target(first).await?;
             let holders = held_import_holders(
                 &self.journal,
                 actor.map(|actor| (actor, admin)),
@@ -621,7 +799,11 @@ impl HeldService {
                     read_only_tag_reason: None,
                 },
                 origin: self.origin_of(entry, first, task.as_ref(), None),
-                gate: Gate::PersonChoseAlbum,
+                gate: if auto {
+                    Gate::Automatic
+                } else {
+                    Gate::PersonChoseAlbum
+                },
                 owner: actor.map(str::to_owned),
                 holders,
                 sidecars: Vec::new(),
@@ -733,6 +915,26 @@ impl HeldService {
             .await
             .map_err(|error| self.record_failed(entry_id, error))?;
             self.consume(entry, &consumed, &[]).await;
+            // Fork: files asked for as a stand-in album went in under a
+            // MusicBrainz album: link the two, so the stand-in's request
+            // and page follow.
+            if !consumed.is_empty() {
+                let mut asked: Vec<(String, String)> = Vec::new();
+                if let Some(group) = entry.release_group_mbid.clone() {
+                    asked.push((group, entry.album_title.clone().unwrap_or_default()));
+                }
+                if let Some(task) = task.as_ref() {
+                    asked.push((task.release_group_mbid.clone(), task.album_title.clone()));
+                }
+                crate::stand_ins::link_after_match(
+                    &self.db,
+                    self.drops.ticks().as_ref(),
+                    asked,
+                    release.release_group_id.clone(),
+                    release.title.clone(),
+                )
+                .await;
+            }
             if let Some(task) = task
                 && acted.imported > 0
             {
@@ -741,6 +943,15 @@ impl HeldService {
             if !consumed.is_empty() {
                 self.worker.wake();
             }
+        }
+        // Fork: every file was gone from disk, so nothing was matched: say
+        // so rather than answer as if it worked.
+        if gone > 0 && acted.imported == 0 && acted.owned == 0 && acted.held.is_empty() {
+            return Err(HeldError::Refused(
+                "The held files are no longer on disk, so nothing was matched. Discard the \
+                 entry, or fetch the album again."
+                    .to_owned(),
+            ));
         }
         Ok(acted)
     }

@@ -2645,8 +2645,11 @@ fn migration_files() -> Vec<(String, Vec<u8>)> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
     let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(&dir)
         .unwrap()
-        .map(|entry| {
-            let path = entry.unwrap().path();
+        .map(|entry| entry.unwrap().path())
+        // Extension chains keep their files in folders of their own
+        // (`kernel::schema::extensions`).
+        .filter(|path| path.is_file())
+        .map(|path| {
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             (name, std::fs::read(&path).unwrap())
         })
@@ -5913,6 +5916,214 @@ fn discover_app_playlists_upgrade_reads_everyone_as_on(step: UpgradeStep<'_>) {
         "UPDATE catalog_discover_prefs SET app_playlists = NULL",
     ] {
         assert!(connection.execute_batch(refused).is_err(), "{refused}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extension chains (fork): schema beside the upstream chain, counted apart.
+// ---------------------------------------------------------------------------
+
+mod extension_chains {
+    use droppedneedle_kernel::db::extend::{ExtensionChain, apply, count};
+    use droppedneedle_kernel::db::{Migration, SchemaError};
+    use rusqlite::Connection;
+
+    static FIRST: ExtensionChain = ExtensionChain {
+        name: "test",
+        migrations: &[Migration {
+            version: 1,
+            name: "one",
+            sql: "CREATE TABLE test_one (id INTEGER PRIMARY KEY) STRICT;",
+        }],
+    };
+    static SECOND: ExtensionChain = ExtensionChain {
+        name: "test",
+        migrations: &[
+            Migration {
+                version: 1,
+                name: "one",
+                sql: "CREATE TABLE test_one (id INTEGER PRIMARY KEY) STRICT;",
+            },
+            Migration {
+                version: 2,
+                name: "two",
+                sql: "CREATE TABLE test_two (id INTEGER PRIMARY KEY) STRICT;",
+            },
+        ],
+    };
+    static BROKEN: ExtensionChain = ExtensionChain {
+        name: "broken",
+        migrations: &[Migration {
+            version: 1,
+            name: "bad",
+            sql: "CREATE TABLE test_bad (id INTEGER PRIMARY KEY) STRICT; NOT SQL;",
+        }],
+    };
+
+    /// Each file runs once, the count grows with the chain, and the
+    /// upstream stamp is never touched.
+    #[test]
+    fn a_chain_runs_each_file_once_and_never_touches_user_version() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection.pragma_update(None, "user_version", 142).unwrap();
+        apply(&mut connection, &[&FIRST]).unwrap();
+        apply(&mut connection, &[&FIRST]).unwrap();
+        assert_eq!(count(&connection, "test").unwrap(), 1);
+        apply(&mut connection, &[&SECOND]).unwrap();
+        assert_eq!(count(&connection, "test").unwrap(), 2);
+        assert_eq!(super::scalar(&connection, "PRAGMA user_version"), 142);
+    }
+
+    /// A count past the binary refuses to serve; a file that fails leaves
+    /// neither its tables nor its count.
+    #[test]
+    fn a_count_past_the_binary_refuses_and_a_failed_file_leaves_nothing() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        apply(&mut connection, &[&SECOND]).unwrap();
+        assert!(matches!(
+            apply(&mut connection, &[&FIRST]),
+            Err(SchemaError::ExtensionTooNew {
+                found: 2,
+                latest: 1,
+                ..
+            })
+        ));
+        assert!(apply(&mut connection, &[&BROKEN]).is_err());
+        assert_eq!(count(&connection, "broken").unwrap(), 0);
+        assert_eq!(
+            super::scalar(
+                &connection,
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'test_bad'"
+            ),
+            0
+        );
+    }
+
+    /// A shipped extension file never changes, like an upstream one.
+    #[test]
+    fn shipped_extension_files_keep_their_bytes() {
+        use sha2::{Digest, Sha256};
+        let shipped = [
+            (
+                "catalog",
+                "catalog/0001_want_identities.sql",
+                "2a2c94efa770f1f25bf86c93d67a338140d2e1477c20c8e99d0b6da77048b70b",
+            ),
+            (
+                "catalog",
+                "catalog/0002_playlist_entry_identities.sql",
+                "b402f82f51857771b8a5e0340f421b0112643b1b14bd6292565d4038dde11218",
+            ),
+            (
+                "catalog",
+                "catalog/0003_spotify_playlist_syncs.sql",
+                "3f2a909f68a965f9283ef3363815d82f085534c926d2c1488884a424e3820bc7",
+            ),
+            (
+                "catalog",
+                "catalog/0004_entry_spotify_album.sql",
+                "2e2c2322fcd5068feef993610354fd9715a338e4e8d4b34af4d26be9fa8abbb8",
+            ),
+            (
+                "catalog",
+                "catalog/0005_playlist_declines.sql",
+                "512c4c4015380aea638b9625ee6cb9cf0089513de2e21f6a65eaca1ee6b899fa",
+            ),
+            (
+                "catalog",
+                "catalog/0006_album_provider_matches.sql",
+                "1c73dfa1bf770a7550a84c52107158587c6ee177752ab600697f62d1da25ca18",
+            ),
+            (
+                "catalog",
+                "catalog/0007_artist_suggestions.sql",
+                "7bb517c50f257212a2c6f4ff5492c6e479ab173766174076c934f3eacc4bc246",
+            ),
+            (
+                "catalog",
+                "catalog/0008_artist_deezer_links.sql",
+                "b34a5566d0a4c4a47cd14356c59081e67f53b2f4b7c81a1920f729414fb22bb8",
+            ),
+            (
+                "catalog",
+                "catalog/0009_want_positions.sql",
+                "1456e328241855b583dca1965c79fd9b358249ae3eaf8261457c068a8ca114e5",
+            ),
+            (
+                "catalog",
+                "catalog/0010_source_identities.sql",
+                "e9c51224441e16b4be5cdedd121cdc37cb44178e991b862f67526af92fb5611c",
+            ),
+            (
+                "catalog",
+                "catalog/0011_source_editions.sql",
+                "939178c9c3222a78e757ae31787edde85a22dfa6ac9d441821c653cd3f87401d",
+            ),
+            (
+                "catalog",
+                "catalog/0012_source_catalogue.sql",
+                "e88c569950b6fecb7f728e659c2009af5d30dcb19d956eb9dcbf413451324db3",
+            ),
+            (
+                "catalog",
+                "catalog/0013_source_artists.sql",
+                "c2d0ad8fcb588259429a9b574879c98afb19039ba5bbadb7b61d768d034eb0d9",
+            ),
+            (
+                "catalog",
+                "catalog/0014_spotify_library.sql",
+                "a55ce785503ed1231aebc261186f42e53ff6e524d530876d0dd7ab6f404b06cb",
+            ),
+            (
+                "catalog",
+                "catalog/0015_spotify_rate_limits.sql",
+                "43d2ed3d031b353c281442b3cfed59cc2947768e97664d0e7cca5ce5ef03310c",
+            ),
+            (
+                "catalog",
+                "catalog/0016_spotify_quota.sql",
+                "aa61add1e5ed61051afdd1e496a682903b36ae6d22d38653a8658ee0e71bdae0",
+            ),
+            (
+                "catalog",
+                "catalog/0017_source_links.sql",
+                "6d1b098d5d485ad3969096047fc399ba9e269ee49bf29e916cc9f7c4d7ccd12f",
+            ),
+            (
+                "catalog",
+                "catalog/0018_artist_suggestion_candidates.sql",
+                "a25e14e026b4427c4d35027e69229e62e19141bf2868646f5fee13ec9034b4ac",
+            ),
+            (
+                "catalog",
+                "catalog/0019_artist_evidence_ladder.sql",
+                "47de225ec77acbdfd519e6d83b17862268f40012c17c8c68e99eb01e56521265",
+            ),
+            (
+                "catalog",
+                "catalog/0020_bulk_requests.sql",
+                "711500c6153dbf69fa63383a9f6b3d85a93ec412845c3e99729e04122988cbf6",
+            ),
+            (
+                "catalog",
+                "catalog/0021_spotify_liked_hearts.sql",
+                "612b4d1610c95b3696e86e2a7fdfc3c594a371bd3e766309459f85b262b20b7c",
+            ),
+        ];
+        for chain in droppedneedle_kernel::schema::extensions::EXTENSIONS {
+            for migration in chain.migrations {
+                let pinned = shipped
+                    .iter()
+                    .find(|(name, file, _)| *name == chain.name && *file == migration.name)
+                    .unwrap_or_else(|| panic!("pin {} in this test", migration.name));
+                let digest = hex::encode(Sha256::digest(migration.sql.as_bytes()));
+                assert_eq!(
+                    digest, pinned.2,
+                    "{} changed after shipping",
+                    migration.name
+                );
+            }
+        }
     }
 }
 

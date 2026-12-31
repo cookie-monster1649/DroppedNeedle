@@ -568,12 +568,59 @@ pub struct WaitingAlbumView {
     /// The identity's row revision, 0 when the album has none. "That's
     /// right" echoes it.
     pub identity_revision: i64,
-    /// What "That's right" confirms, for a best guess.
+    /// What "That's right" confirms, for a best guess. For an album
+    /// nothing fits (`unmatched`), its closest candidate, to suggest.
     pub guess: Option<WaitingGuessView>,
     /// Indexed files the album holds.
     pub file_count: u32,
     /// How many people marked the match "Looks wrong".
     pub looks_wrong_count: u32,
+    /// Fork: for an album nothing on MusicBrainz fits, the best guess from
+    /// another catalogue (Deezer), when one was found.
+    pub provider_guess: Option<ProviderGuessView>,
+}
+
+/// Fork: an album's best guess from another catalogue.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ProviderGuessView {
+    /// `deezer`.
+    pub provider: String,
+    pub provider_album_id: String,
+    pub title: String,
+    pub artist_name: String,
+    pub year: Option<i32>,
+    /// `album`, `ep`, `single` or `compile`.
+    pub record_type: Option<String>,
+    /// The provider's cover, to show beside the guess.
+    pub cover_url: Option<String>,
+    /// The album's page on the provider.
+    pub url: String,
+    /// Tracks on the provider's album.
+    pub track_count: u32,
+    /// The album's files its track list accounts for.
+    pub matched_files: u32,
+    /// 0 to 1.
+    pub score: f64,
+}
+
+impl ProviderGuessView {
+    pub(super) fn of(found: &crate::provider_match::ProviderMatch, matched_files: u32) -> Self {
+        Self {
+            provider: found.provider.clone(),
+            provider_album_id: found.provider_album_id.clone(),
+            title: found.title.clone(),
+            artist_name: found.artist_name.clone(),
+            year: found.year(),
+            record_type: found.record_type.clone(),
+            cover_url: found.cover_url.clone(),
+            url: found.link_url.clone().unwrap_or_else(|| {
+                crate::provider_match::deezer_url("album", &found.provider_album_id)
+            }),
+            track_count: u32::try_from(found.tracks.len()).unwrap_or(u32::MAX),
+            matched_files,
+            score: found.score,
+        }
+    }
 }
 
 /// The guess an album holds, as its row in the list names it.
@@ -585,6 +632,9 @@ pub struct WaitingGuessView {
     pub release_mbid: Option<String>,
     /// Files the guess accounts for closely.
     pub matched_files: u32,
+    /// Fork: how close the guess is, 0 to 1 (`1 - distance`). On the same
+    /// scale as a provider guess's score, so the stronger of the two leads.
+    pub score: f64,
 }
 
 impl From<WaitingAlbum> for WaitingAlbumView {
@@ -597,9 +647,11 @@ impl From<WaitingAlbum> for WaitingAlbumView {
                 artist_name: guess.album_artist_name,
                 release_group_mbid: guess.release_group_mbid,
                 release_mbid: guess.release_mbid,
+                score: guess.score,
             }),
             file_count: album.file_count,
             looks_wrong_count: album.looks_wrong,
+            provider_guess: None,
             album_id: album.local_album_id,
             title: album.title,
             artist_name: album.artist_name,

@@ -15679,6 +15679,7 @@ fn adopted_normalize_tags_verifies_planned_before() {
             set_aside: false,
             holders: Vec::new(),
             copy_seal: None,
+            links: Vec::new(),
         });
         item
     };

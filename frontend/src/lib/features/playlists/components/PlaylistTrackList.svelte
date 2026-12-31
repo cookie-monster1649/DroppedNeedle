@@ -5,17 +5,11 @@
 		createRemovePlaylistTrackV3Mutation,
 		createRemovePlaylistTracksV3Mutation,
 		createReorderPlaylistTrackV3Mutation,
-		createKeepSpotifyAlbumMutation,
-		createRequestPlaylistMissingMutation,
-		createRequestPlaylistSongMutation,
-		createRequestPlaylistTracksMutation,
 		createUpdatePlaylistTrackV3Mutation
 	} from '$lib/features/playlists/queries/PlaylistV3Mutations.svelte';
-	import { getPlaylistRequestStateQuery } from '$lib/features/playlists/queries/PlaylistV3Queries.svelte';
-	import { ENTRY_CHIPS, pressMessage, trackPressMessage } from './requestStates';
-	import { refusalMessage } from './syncStates';
 	import StatusChip from '$lib/ui/StatusChip.svelte';
-	import { createUuid } from '$lib/utils/uuid';
+	import PlaylistRowStatus from '$lib/features/playlists/components/PlaylistRowStatus.svelte';
+	import type { PlaylistRowState } from '$lib/api/playlists';
 	import { readonlySet } from '$lib/utils/collections';
 	import { toPageTrack } from '$lib/features/playlists/queries/playlistV3Adapter';
 	import {
@@ -27,7 +21,6 @@
 	import { useIntegrationStatus } from '$lib/features/home/queries/home.svelte';
 	import { soundTrackMenuItems } from '$lib/features/sound/state/soundMenu';
 	import { toastStore } from '$lib/stores/toast';
-	import { isAlreadyInLibrary } from '$lib/api/errors';
 	import type { QueueItem, SourceType } from '$lib/features/player/playback/types';
 	import { formatDurationSec, isValidMbid } from '$lib/utils/formatting';
 	import {
@@ -37,7 +30,6 @@
 		resolveEventTarget
 	} from '$lib/utils/keyboard';
 	import { withBasePath } from '$lib/utils/basePath';
-	import { outsideLink } from '$lib/ui/outsideLink';
 	import AlbumImage from '$lib/media/AlbumImage.svelte';
 	import TrackPlayCell from '$lib/media/TrackPlayCell.svelte';
 	import ContextMenu from '$lib/ui/ContextMenu.svelte';
@@ -52,16 +44,7 @@
 	import SourcePickerDropdown from '$lib/features/playlists/components/SourcePickerDropdown.svelte';
 	import PlaylistSelectionBar from './PlaylistSelectionBar.svelte';
 	import { createPlaylistTrackFavorites } from './playlistTrackFavorites.svelte';
-	import {
-		Undo2,
-		Trash2,
-		GripVertical,
-		Heart,
-		Plus,
-		Download,
-		Music,
-		ExternalLink
-	} from 'lucide-svelte';
+	import { Trash2, GripVertical, Heart, Plus } from 'lucide-svelte';
 	import PlaceMark from '$lib/features/album/components/PlaceMark.svelte';
 	import {
 		createAddSongsToLibraryMutation,
@@ -80,10 +63,10 @@
 		onsourcechange?: () => void;
 		onplaytrack?: (index: number) => void;
 		readonly?: boolean;
-		/** The owner or an editor: missing songs show what they wait for and can be asked for. */
-		canRequest?: boolean;
-		/** The owner: a song the sync moved can be put back on Spotify's album. */
-		isOwner?: boolean;
+		/** Fork: where each song the library doesn't play stands (by track id). */
+		rowStates?: Map<string, PlaylistRowState>;
+		/** Fork: request one song. */
+		onrequesttrack?: (track: PlaylistTrack) => Promise<void>;
 	}
 
 	let {
@@ -93,8 +76,8 @@
 		onsourcechange,
 		onplaytrack,
 		readonly = false,
-		canRequest = false,
-		isOwner = false
+		rowStates,
+		onrequesttrack
 	}: Props = $props();
 
 	function updatePlaylist(
@@ -109,71 +92,12 @@
 		if (patch.total_duration !== undefined) playlist.total_duration = patch.total_duration;
 	}
 
-	// The banner polls this answer; the rows read the same one.
-	const requestState = getPlaylistRequestStateQuery(
-		() => playlist.id,
-		() => canRequest,
-		false
-	);
-	const pressMutation = createRequestPlaylistMissingMutation();
-	const songMutation = createRequestPlaylistSongMutation();
-	const tracksMutation = createRequestPlaylistTracksMutation();
-	const keepMutation = createKeepSpotifyAlbumMutation();
 	const addAlbum = createAddToLibraryMutation();
 	const addSongs = createAddSongsToLibraryMutation();
-	// Keyed on the entry, so only the rows the server names carry a state.
-	const entries = $derived(
-		new Map((requestState.data?.entries ?? []).map((entry) => [entry.entry_id, entry]))
-	);
 
-	function requestFailed(error: unknown, fallback: string) {
-		toastStore.fromError(error, fallback);
-	}
-
-	async function requestAlbum(track: PlaylistTrack) {
-		try {
-			const result = await pressMutation.mutateAsync({
-				playlistId: playlist.id,
-				idempotencyKey: createUuid(),
-				entryId: track.id
-			});
-			toastStore.show({ message: pressMessage(result), type: 'success' });
-		} catch (error) {
-			requestFailed(error, "Couldn't ask for that album");
-		}
-	}
-
-	async function keepSpotifyAlbum(track: PlaylistTrack) {
-		try {
-			await keepMutation.mutateAsync({ playlistId: playlist.id, entryId: track.id });
-			toastStore.show({
-				message: `${track.track_name} is back on Spotify's album.`,
-				type: 'success'
-			});
-		} catch (error) {
-			toastStore.fromError(error, "Couldn't move that song back", {
-				message: refusalMessage(error)
-			});
-		}
-	}
-
-	async function requestSong(track: PlaylistTrack) {
-		try {
-			const result = await songMutation.mutateAsync({
-				playlistId: playlist.id,
-				entryId: track.id
-			});
-			toastStore.show({
-				message:
-					result.status === 'awaiting_approval'
-						? `Asked for ${track.track_name}, waiting for approval.`
-						: `Asked for ${track.track_name}.`,
-				type: 'success'
-			});
-		} catch (error) {
-			if (isAlreadyInLibrary(error)) toastStore.show({ message: error.message, type: 'info' });
-			else requestFailed(error, "Couldn't ask for that song");
-		}
+	// Fork: a row nothing can play shows its state instead of an "Unknown" source.
+	function unplayable(track: PlaylistTrack): boolean {
+		return !track.library_file_id && !(track.available_sources ?? []).some(Boolean);
 	}
 
 	let dragIndex = $state<number | null>(null);
@@ -215,31 +139,6 @@
 	let lastClickedIndex = $state<number | null>(null);
 	let bulkRemoving = $state(false);
 	let selectionMode = $derived(selectedIds.size > 0);
-	const selectedRequestableIds = $derived(
-		canRequest
-			? [...selectedIds].filter((id) => {
-					const state = entries.get(id)?.state;
-					return state === 'requestable' || state === 'album_in_library';
-				})
-			: []
-	);
-
-	async function requestSelectedTracks() {
-		if (tracksMutation.isPending || selectedRequestableIds.length === 0) return;
-		const entryIds = [...selectedRequestableIds];
-		try {
-			const result = await tracksMutation.mutateAsync({
-				playlistId: playlist.id,
-				idempotencyKey: createUuid(),
-				entryIds
-			});
-			clearSelection();
-			toastStore.show({ message: trackPressMessage(result), type: 'success' });
-		} catch (error) {
-			requestFailed(error, "Couldn't ask for those songs");
-		}
-	}
-
 	const removeTrackMutation = createRemovePlaylistTrackV3Mutation();
 	const removeTracksMutation = createRemovePlaylistTracksV3Mutation();
 	const updateTrackMutation = createUpdatePlaylistTrackV3Mutation();
@@ -545,19 +444,6 @@
 		}, 400);
 	}
 
-	/**
-	 * Harmony opened on a song's Spotify album, where a person can add the
-	 * album, or its ISRCs, to MusicBrainz: the song finds its album once
-	 * MusicBrainz has it.
-	 */
-	function harmonyLink(albumId: string | null | undefined): string | undefined {
-		if (!albumId) return undefined;
-		const album = `https://open.spotify.com/album/${encodeURIComponent(albumId)}`;
-		return outsideLink(
-			`https://harmony.pulsewidth.org.uk/release?url=${encodeURIComponent(album)}`
-		);
-	}
-
 	const integrations = useIntegrationStatus();
 
 	function getTrackMenuItems(track: PlaylistTrack): MenuItem[] {
@@ -603,37 +489,6 @@
 				label: addWord() === 'Ask' ? 'Ask to add album' : 'Add album',
 				icon: Plus,
 				onclick: () => addAlbum.mutate([albumId])
-			});
-		}
-		const entry = entries.get(track.id);
-		const state = entry?.state;
-		if (state === 'requestable') {
-			items.push({
-				label: 'Request album',
-				icon: Download,
-				onclick: () => void requestAlbum(track)
-			});
-		}
-		if (state === 'requestable' || state === 'album_in_library') {
-			items.push({
-				label: 'Request just this song',
-				icon: Music,
-				onclick: () => void requestSong(track)
-			});
-		}
-		const harmony = harmonyLink(entry?.spotify_album_id);
-		if (harmony) {
-			items.push({
-				label: 'Add to MusicBrainz',
-				icon: ExternalLink,
-				onclick: () => window.open(harmony, '_blank', 'noopener,noreferrer')
-			});
-		}
-		if (isOwner && entry?.listed_on) {
-			items.push({
-				label: "Use Spotify's album",
-				icon: Undo2,
-				onclick: () => void keepSpotifyAlbum(track)
 			});
 		}
 		// Non-owners (public read-only view) cannot mutate the playlist.
@@ -724,8 +579,7 @@
 						{@const isCurrentlyPlaying = isCurrentTrack && playerStore.isPlaying}
 						{@const isCurrentlyPaused = isCurrentTrack && !playerStore.isPlaying}
 						{@const albumLinked = isValidMbid(track.album_id)}
-						{@const entry = entries.get(track.id)}
-						{@const chip = entry ? ENTRY_CHIPS[entry.state] : null}
+						{@const rowState = unplayable(track) ? rowStates?.get(track.id) : undefined}
 						{@const waits = track.place === 'waiting'}
 						<div
 							data-track-index={i}
@@ -737,6 +591,7 @@
 							class:opacity-50={dragIndex === i}
 							class:pl-row--drop={dragOverIndex === i && dragIndex !== null && dragIndex !== i}
 							class:pl-row--waiting={waits}
+							class:pl-row--absent={unplayable(track) && dragIndex !== i}
 							draggable={!selectionMode && !readonly}
 							ondragstart={(e) => handleDragStart(e, i)}
 							ondragover={(e) => handleDragOver(e, i)}
@@ -808,10 +663,6 @@
 								{/if}
 								{#if waits}
 									<StatusChip look="waiting" class="self-start">Waiting for approval</StatusChip>
-								{:else if chip}
-									<StatusChip tone={chip.tone} size="xs" class="self-start">
-										{chip.label}
-									</StatusChip>
 								{/if}
 								<span class="pl-row__sub">
 									{#if track.artist_id}
@@ -837,14 +688,17 @@
 								{#if track.place === 'on_server'}
 									<PlaceMark place="on_server" quiet class="md:hidden" />
 								{/if}
-								{#if entry?.listed_on}
-									<span class="pl-row__listed pl-row__listed--phone">
-										Spotify lists it on {entry.listed_on}
-									</span>
-								{/if}
 							</span>
 
-							{#if !readonly}
+							{#if !readonly && rowState && rowState !== 'owned'}
+								<span class="pl-row__source">
+									<PlaylistRowStatus
+										status={rowState}
+										title={track.track_name}
+										onrequest={onrequesttrack ? () => onrequesttrack(track) : undefined}
+									/>
+								</span>
+							{:else if !readonly}
 								<span class="pl-row__source">
 									<!-- A song with no source yet has none to show or switch. -->
 									{#if track.source_type}
@@ -869,9 +723,6 @@
 								{/if}
 								{#if track.place === 'on_server'}
 									<PlaceMark place="on_server" quiet />
-								{/if}
-								{#if entry?.listed_on}
-									<span class="pl-row__listed">Spotify lists it on {entry.listed_on}</span>
 								{/if}
 							</span>
 
@@ -922,11 +773,11 @@
 	{#if selectionMode}
 		<PlaylistSelectionBar
 			selectedCount={selectedIds.size}
-			requestableCount={selectedRequestableIds.length}
-			{canRequest}
-			requesting={tracksMutation.isPending}
+			requestableCount={0}
+			canRequest={false}
+			requesting={false}
 			removing={bulkRemoving}
-			onrequest={() => void requestSelectedTracks()}
+			onrequest={() => {}}
 			onclear={clearSelection}
 			onremove={() => void removeSelectedTracks()}
 		/>
@@ -1067,21 +918,6 @@
 			display: block;
 		}
 	}
-	/* where Spotify files a song the sync asks for on the artist's own album */
-	.pl-row__listed {
-		display: block;
-		overflow: hidden;
-		font-size: 0.75rem;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-		color: var(--dn-muted);
-	}
-	@media (min-width: 768px) {
-		.pl-row__listed--phone {
-			display: none;
-		}
-	}
-
 	/* the source column keeps one width, so the album column lines up */
 	.pl-row__source {
 		display: flex;
@@ -1156,5 +992,10 @@
 		.pl-row--head .pl-row__time {
 			width: 3rem;
 		}
+	}
+	/* Fork: a song the library doesn't play reads quieter, as on the album page. */
+	.pl-row--absent .pl-row__art,
+	.pl-row--absent .pl-row__title {
+		opacity: 0.6;
 	}
 </style>

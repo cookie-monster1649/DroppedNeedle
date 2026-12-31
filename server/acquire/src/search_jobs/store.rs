@@ -174,6 +174,9 @@ pub struct PickedTask {
     /// When the job was made, unix seconds: its owner's own ask when
     /// someone else picks.
     pub searched_at: f64,
+    /// Fork: the other edition the person took the copy as; a parked
+    /// request switches to it.
+    pub edition: Option<String>,
 }
 
 /// Why a pick was refused inside its transaction.
@@ -657,7 +660,26 @@ impl JobStore {
                 let store = DownloadStore::new(tx);
                 let store_error = |error| PickError::Db(store_failed("search_jobs.pick", error));
                 let task_id = match parked {
-                    Some(task_id) => task_id,
+                    Some(task_id) => {
+                        if let Some(edition) = picked.edition.as_deref() {
+                            // Fork: the request becomes the edition the copy
+                            // holds; the old edition's tracklist goes with it.
+                            let mut details = store.task_details(&task_id).map_err(store_error)?;
+                            details.release_mbid = Some(edition.to_owned());
+                            store
+                                .set_task_details(&task_id, &details, at)
+                                .map_err(store_error)?;
+                            let mut plan = store.task_plan(&task_id).map_err(store_error)?;
+                            plan.release_mbid = Some(edition.to_owned());
+                            plan.edition_mode = Some(crate::edition::EditionMode::Pinned);
+                            plan.expected_tracks.clear();
+                            plan.album_wanted.clear();
+                            store
+                                .set_task_plan(&task_id, &plan, at)
+                                .map_err(store_error)?;
+                        }
+                        task_id
+                    }
                     None => {
                         if !picked.task.release_group_mbid.is_empty()
                             && store

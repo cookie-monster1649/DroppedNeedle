@@ -7,7 +7,8 @@ use super::super::matching::{
 };
 use super::super::probe::Landing;
 use super::artist_proof::{
-    ArtistProof, NAME_STOP_WORDS, album_version, artist_mismatch_proof, artist_proof,
+    ArtistProof, NAME_STOP_WORDS, album_version, another_song, artist_mismatch_proof, artist_proof,
+    heard_requested, proven_album_copy, the_song_itself,
 };
 use super::{Disposition, ImportSpec, Subject, Target, Verdict, folded_words};
 use crate::downloads::quarantine::QuarantineReason;
@@ -22,6 +23,18 @@ use droppedneedle_library::matching::strings::{artist_subset, string_dist, strip
 // Match checks.
 // ---------------------------------------------------------------------------
 
+/// Fork: why every landed file of a want is plainly another song, when
+/// each one is (`want::plainly_other`).
+fn want_other(subject: &Subject<'_>) -> Option<String> {
+    crate::landing::want::want_key(subject.target)?;
+    let mut why = None;
+    for file in &subject.landing.audio {
+        let other = crate::landing::want::plainly_other(subject.target, file)?;
+        why.get_or_insert(other);
+    }
+    why
+}
+
 /// A release of the requested group must be found to check against.
 pub(super) struct ReleaseFound;
 
@@ -33,10 +46,17 @@ impl ImportSpec for ReleaseFound {
     fn check(&self, subject: &Subject<'_>) -> Verdict {
         match subject.matched.map(|matched| &matched.state) {
             None | Some(MatchState::Matched) | Some(MatchState::Contradictory) => Verdict::accept(),
-            Some(MatchState::NoCandidate) => Verdict::hold(
-                Reason::NoRelease,
-                "MusicBrainz has no release of the requested album to check the files against",
-            ),
+            // Fork: a want whose every file is plainly another song is no
+            // decision for a person: the next source is tried.
+            Some(MatchState::NoCandidate) => match want_other(subject) {
+                Some(detail) => {
+                    Verdict::reject(Reason::WrongTrack, Disposition::Permanent, None, detail)
+                }
+                None => Verdict::hold(
+                    Reason::NoRelease,
+                    "MusicBrainz has no release of the requested album to check the files against",
+                ),
+            },
             Some(MatchState::Unavailable(detail)) => Verdict::reject(
                 Reason::MusicbrainzUnavailable,
                 Disposition::Temporary,
@@ -184,6 +204,8 @@ impl ImportSpec for PinnedEdition {
         };
         // The album copy of a single the person chose to take from its
         // album names the album's release, not another edition.
+        // Fork: so does a sibling edition's copy set aside to pair with the
+        // pin (`matching::take_sibling_copies`); the album gates judge it.
         let album_copy = |index: &usize| {
             subject.matched.is_some_and(|matched| {
                 matched.album_copies.contains_key(index) || matched.set_aside.contains_key(index)
@@ -261,6 +283,61 @@ impl ImportSpec for IdsAgree {
     }
 }
 
+/// Fork: an album download that is mostly songs by other artists, none of
+/// them a track of the release (a mixed compilation), is the wrong release:
+/// the source is skipped and another tried, instead of holding another
+/// artist's songs under the album ([`super::foreign`]).
+pub(super) struct ForeignArtists;
+
+impl ImportSpec for ForeignArtists {
+    fn name(&self) -> &'static str {
+        "foreign_artists"
+    }
+
+    fn check(&self, subject: &Subject<'_>) -> Verdict {
+        if subject.target.is_track {
+            return Verdict::accept();
+        }
+        let Some(found) = subject.matched.and_then(MatchSummary::best) else {
+            return Verdict::accept();
+        };
+        let total = subject.landing.audio.len();
+        let foreign =
+            crate::landing::foreign::foreign_files(subject.target, subject.landing, &found.release);
+        if foreign.is_empty() {
+            return Verdict::accept();
+        }
+        let named = crate::landing::foreign::foreign_artists(subject.landing, &foreign)
+            .iter()
+            .take(3)
+            .map(|(name, count)| format!("{name} ({count})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let artist = if subject.target.artist_name.trim().is_empty() {
+            found.release.artist_text()
+        } else {
+            subject.target.artist_name.clone()
+        };
+        if total >= 2 && foreign.len() * 2 > total {
+            return Verdict::reject(
+                Reason::WrongAlbum,
+                Disposition::Permanent,
+                Some(QuarantineReason::VerifyFailed),
+                format!(
+                    "{} of the {total} files are songs by other artists ({named}), not {artist}, \
+                     and none of them is a track of '{}'",
+                    foreign.len(),
+                    found.release.title
+                ),
+            );
+        }
+        Verdict::note(format!(
+            "{} file(s) by other artists ({named}) are not part of the album and were left out",
+            foreign.len()
+        ))
+    }
+}
+
 /// Lidarr's `CloseAlbumMatch`: the album as a whole must be close, and
 /// its title and artist must agree with the release. A single found only
 /// as its album's track, shown to be that album's copy, is held with its
@@ -323,13 +400,36 @@ impl ImportSpec for CloseAlbumMatch {
         } else {
             return Verdict::accept();
         };
+        // Fork: a song asked for, found at its length and named as it: by
+        // AcoustID hearing the requested recording, or by its own title and
+        // track artist tags. The album names (a label in the album artist
+        // tag, another release's title) are no reason to hold it.
+        if let Some(why) = the_song_itself(subject, found) {
+            return Verdict::note(why);
+        }
         // A single whose only copy is its album's track waits for the
         // person, who can choose to take it from the album. An album tag
         // alone ("Singles 2020") does not show that: the next source is
         // tried.
         if let Some(album) = album_version(subject.target, subject.landing, found) {
+            // Fork: AcoustID heard the requested recording itself: the song
+            // asked for, from another release of it (another edition of the
+            // soundtrack, a compilation).
+            if heard_requested(subject, found) {
+                return Verdict::note(format!(
+                    "AcoustID heard the requested recording, from '{album}'"
+                ));
+            }
             if subject.target.album_version {
                 return Verdict::note(format!("the track from '{album}', taken as this song"));
+            }
+            // Fork: the album's copy shown to be the song asked for: its
+            // own recording tag names it, or it plays within a few seconds
+            // of the requested track (title and artist already agree).
+            if subject.target.playlist_song
+                && let Some(why) = proven_album_copy(subject, found)
+            {
+                return Verdict::note(format!("the track from '{album}': {why}"));
             }
             if subject.target.album_copy_proven {
                 return Verdict::hold(
@@ -579,7 +679,9 @@ impl ImportSpec for RightTrack {
         let Some(pair) = found.requested_pair(target) else {
             return wrong("no landed file is the requested track".to_owned());
         };
-        match wrong_track(found, pair, subject.landing) {
+        match wrong_track(found, pair, subject.landing)
+            .or_else(|| another_song(subject, found, pair))
+        {
             Some(detail) => wrong(detail),
             None => Verdict::accept(),
         }

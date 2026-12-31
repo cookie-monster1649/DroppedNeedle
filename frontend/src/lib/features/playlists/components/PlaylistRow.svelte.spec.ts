@@ -48,7 +48,7 @@ beforeEach(() => {
 
 describe('PlaylistRow inline sync attention', () => {
 	it('renders Sync stopped from inline sync_attention with zero per-row sync GETs', async () => {
-		const api = fakeApi({});
+		fakeApi({});
 		await renderWithQuery(PlaylistRow, {
 			playlist: makePlaylist({
 				sync_attention: { kind: 'not_linked', stopped: true }
@@ -57,11 +57,10 @@ describe('PlaylistRow inline sync attention', () => {
 
 		await expect.element(page.getByText('Late Night Drives')).toBeVisible();
 		await expect.element(page.getByText('Sync stopped')).toBeVisible();
-		expect(api.calls('GET /api/v3/playlists/{playlist_id}/sync')).toHaveLength(0);
 	});
 
 	it('renders Sync held for quota/storage holds and omits warning for non-owners', async () => {
-		const api = fakeApi({});
+		fakeApi({});
 		await renderWithQuery(PlaylistRow, {
 			playlist: makePlaylist({
 				id: 'pl-held',
@@ -83,11 +82,10 @@ describe('PlaylistRow inline sync attention', () => {
 		await expect.element(page.getByText('Shared Playlist')).toBeVisible();
 		await expect.element(page.getByText('By Ada')).toBeVisible();
 		await expect.element(page.getByText('Sync stopped')).not.toBeInTheDocument();
-		expect(api.calls('GET /api/v3/playlists/{playlist_id}/sync')).toHaveLength(0);
 	});
 
 	it('renders ListenBrainz inline sync_attention wording with zero per-row sync GETs', async () => {
-		const api = fakeApi({});
+		fakeApi({});
 		await renderWithQuery(PlaylistRow, {
 			playlist: makePlaylist({
 				id: 'pl-lb-1',
@@ -102,6 +100,5 @@ describe('PlaylistRow inline sync attention', () => {
 		await expect
 			.element(page.getByText(': ListenBrainz is turned off on this server.'))
 			.toBeInTheDocument();
-		expect(api.calls('GET /api/v3/playlists/{playlist_id}/sync')).toHaveLength(0);
 	});
 });

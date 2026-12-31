@@ -59,6 +59,7 @@ import {
 } from './recovery';
 import { subscribePlaybackSource } from './sourceEvents';
 import { audioFocus } from './audioFocus.svelte';
+import { UNPLAYABLE_ERROR } from '$lib/features/player/playback/NativeAudioSource';
 
 export { REPEAT_LABELS } from './repeat.svelte';
 export type { UnplayableReason };
@@ -66,6 +67,8 @@ export type { UnplayableReason };
 const MAX_HISTORY_LENGTH = 3;
 const SESSION_REPORT_INTERVAL_MS = 10_000;
 const MAX_SESSION_REPORT_FAILURES = 3;
+/** Fork: a track this long that ends unheard was not read. */
+const ENDED_AT_ONCE_MIN_S = 5;
 
 function createPlayerStore() {
 	let currentSource = $state<PlaybackSource | null>(null);
@@ -638,7 +641,19 @@ function createPlayerStore() {
 			advance,
 			hasSharedQueue: () => sharing.queue !== null,
 			applyResetState,
-			handleTrackError
+			handleTrackError,
+			endedUnread: () => {
+				const item = queue[currentIndex];
+				return Boolean(
+					item &&
+					item.sourceType !== 'youtube' &&
+					!item.isPreview &&
+					!recovery.transcoded &&
+					(item.duration ?? 0) > ENDED_AT_ONCE_MIN_S &&
+					recovery.heard < 1
+				);
+			},
+			unplayableCode: UNPLAYABLE_ERROR
 		});
 	}
 
